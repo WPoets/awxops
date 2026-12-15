@@ -1,6 +1,6 @@
 # 1 GB RAM Benchmark & Best-of-Breed Configuration Blueprint
 
-This document defines the exact OS, Nginx, PHP-FPM, MariaDB, and Redis configurations that `awxops` generates for its **1 GB RAM (1024 MiB) baseline benchmark**. When provisioned on servers with **more RAM (2 GB, 4 GB, 8 GB, 16 GB+)**, `awxops` automatically scales buffer pools, PHP workers, OPcache, FastCGI tmpfs, and Redis `maxmemory` using the formulas and tier tables in **[06-SCALING-MARIADB-REDIS.md](06-SCALING-MARIADB-REDIS.md)**.
+This document defines the exact OS, Nginx, PHP-FPM, MariaDB, and Redis configurations that `awxops` generates for its **1 GB RAM (1024 MiB) baseline benchmark**. When provisioned on servers with **more RAM (2 GB, 4 GB, 8 GB, 16 GB+)**, `awxops` automatically scales buffer pools, PHP workers, OPcache, FastCGI cache size, and Redis `maxmemory` using the formulas and tier tables in **[06-SCALING-MARIADB-REDIS.md](06-SCALING-MARIADB-REDIS.md)**.
 
 These configs synthesize battle-tested practices from **WordOps**, **SlickStack**, **SpinupWP**, and **CentminMod**, tuned for sub-30 ms cached TTFB without OOM kills.
 
@@ -95,16 +95,13 @@ http {
     include /etc/nginx/mime.types;
     default_type application/octet-stream;
 
-    # Modern TLS 1.2 / 1.3 + OCSP Stapling
+    # Modern TLS 1.2 / 1.3
+    # No OCSP stapling: Let's Encrypt shut down OCSP in Aug 2025 and its certs carry no OCSP URL.
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers off;
     ssl_session_cache shared:SSL:10m;   # ~40,000 TLS sessions in 10MB
     ssl_session_timeout 1d;
     ssl_session_tickets off;            # Forward secrecy best practice
-    ssl_stapling on;
-    ssl_stapling_verify on;
-    resolver 1.1.1.1 8.8.8.8 valid=300s;
-    resolver_timeout 5s;
 
     # Compression: Gzip (universal on upstream nginx.org & distro builds; Brotli enabled if ngx_brotli is present)
     gzip on;
@@ -122,7 +119,18 @@ http {
     # FastCGI Cache Zone (Default: SSD /var/cache/nginx + Linux Page Cache; max_size=256m on 1GB)
     # Optional `--cache-storage=tmpfs` uses dedicated /var/cache/nginx-tmpfs systemd mount (never /var/run!)
     fastcgi_cache_path {{ fastcgi_cache_dir }} levels=1:2 keys_zone=WORDPRESS:{{ keys_zone_size }} max_size={{ fastcgi_max_size }} inactive={{ fastcgi_inactive }} use_temp_path=off;
-    fastcgi_cache_key "$scheme$request_method$host$request_uri";
+    # Cache key ignores tracking-only query strings (utm_*, fbclid, gclid, msclkid).
+    # $request_path = URI without its query string. $clean_args = "" when every arg is a tracking arg.
+    # Built from $request_uri, not $uri: $uri becomes /index.php after try_files and would collapse every page into one key.
+    # Defined inline (not in conf.d/) because the maps must exist before fastcgi_cache_key uses them.
+    map $request_uri $request_path {
+        "~^(?<p>[^?]*)" $p;
+    }
+    map $args $clean_args {
+        default $args;
+        "~^(?:(?:utm_[a-z_]+|fbclid|gclid|msclkid)=[^&]*(?:&|$))+$" "";
+    }
+    fastcgi_cache_key "$scheme$request_method$host$request_path$clean_args";
     fastcgi_cache_use_stale error timeout invalid_header updating http_500 http_503;
     fastcgi_cache_lock on;
     fastcgi_cache_lock_timeout 5s;
@@ -136,7 +144,7 @@ http {
     include /etc/nginx/sites-enabled/*;
 }
 ```
-> **Option 2A Note (`fastcgi_cache_path`):** Defaulting to SSD-backed `/var/cache/nginx` (`max_size=256m` on 1 GB) lets the Linux kernel Page Cache hold hot HTML in free RAM dynamically while releasing it instantly under memory pressure—avoiding fixed `tmpfs` OOM/overflow risks. Users on slow SD-card SBCs can opt into `--cache-storage=tmpfs`, which mounts a dedicated bounded `/var/cache/nginx-tmpfs` unit (isolated from `/run`).
+> **Why disk, not tmpfs (`fastcgi_cache_path`):** Defaulting to SSD-backed `/var/cache/nginx` (`max_size=256m` on 1 GB) lets the Linux kernel Page Cache hold hot HTML in free RAM dynamically while releasing it instantly under memory pressure—avoiding fixed `tmpfs` OOM/overflow risks. Users on slow SD-card SBCs can opt into `--cache-storage=tmpfs`, which mounts a dedicated bounded `/var/cache/nginx-tmpfs` unit (isolated from `/run`).
 
 ### 2.2 Security Headers Snippet (`/etc/nginx/snippets/security-headers.conf`)
 **Critical SpinupWP Lesson:** In Nginx, any `location` block that uses `add_header` (such as `add_header X-Cache-Status` inside `location ~ \.php$`) **drops all server-level `add_header` directives**.  
@@ -155,9 +163,9 @@ Combines WordOps + SpinupWP + WooCommerce bypass rules:
 ```nginx
 set $skip_cache 0;
 
-# Never cache POST or query-string URLs (except harmless UTM/fbclid stripped or handled via map)
+# Never cache POST, or URLs with real query args (tracking-only args are ignored via $clean_args)
 if ($request_method = POST) { set $skip_cache 1; }
-if ($query_string != "") { set $skip_cache 1; }
+if ($clean_args != "") { set $skip_cache 1; }
 
 # Never cache admin, login, feeds, sitemaps, or WooCommerce dynamic routes
 if ($request_uri ~* "/wp-admin/|/wp-json/|/xmlrpc.php|wp-.*\.php|^/feed/|/index\.php|sitemap(_index)?\.xml|/cart/|/checkout/|/my-account/|/addons/") {
@@ -178,7 +186,7 @@ location ~ \.php$ {
     include fastcgi_params;
     fastcgi_index index.php;
     fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-    fastcgi_pass unix:/run/php/php8.3-fpm-{{ site_slug }}.sock;
+    fastcgi_pass unix:/run/php/php{{ php_version }}-fpm-{{ site_slug }}.sock;
 
     # FastCGI Cache Directives
     fastcgi_cache WORDPRESS;
@@ -196,7 +204,7 @@ location ~ \.php$ {
     add_header X-Cache-Status $upstream_cache_status always;
 }
 ```
-> **Optional Pro Enhancement (`map` query-string stripping):** `awxops` includes a global `map $args $clean_args` in `conf.d/tracking-strip.conf` (optional/default-on) so requests with `?utm_source=...`, `?fbclid=...`, `?gclid=...` still hit the FastCGI cache instead of bypassing to PHP!
+> **Tracking parameters:** the two `map` blocks in `nginx.conf` (§2.1) let requests with only `?utm_*=`, `?fbclid=`, `?gclid=` or `?msclkid=` hit the cache. A URL with any other argument still bypasses the cache. Trade-off: plugins that read UTM values server-side won't see them on cached hits (JavaScript analytics are unaffected).
 
 ### 2.4 WordPress Hardening Rules (`/etc/nginx/common/wp-security.conf`)
 Included in every WordPress site vhost:
@@ -226,7 +234,7 @@ location = /wp-login.php {
     limit_req_status 429;
     include fastcgi_params;
     fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-    fastcgi_pass unix:/run/php/php8.3-fpm-{{ site_slug }}.sock;
+    fastcgi_pass unix:/run/php/php{{ php_version }}-fpm-{{ site_slug }}.sock;
     include /etc/nginx/snippets/security-headers.conf;
 }
 
@@ -251,7 +259,7 @@ location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
 
 ## 3. PHP-FPM & OPcache Tuning (1 GB Profile)
 
-### 3.1 `php.ini` Overrides (`/etc/php/8.3/fpm/conf.d/99-awxops.ini`)
+### 3.1 `php.ini` Overrides (`/etc/php/<ver>/fpm/conf.d/99-awxops.ini`)
 ```ini
 [PHP]
 memory_limit = 128M                   ; Hard per-request cap (256M only if --woo flag used)
@@ -263,8 +271,7 @@ post_max_size = 64M
 expose_php = Off
 cgi.fix_pathinfo = 0
 
-; Disable dangerous functions commonly abused in webshells (keep proc_open if WP-CLI/plugins need carefully, or tune)
-disable_functions = exec,passthru,shell_exec,system,popen,show_source
+; disable_functions is set per pool (§3.2), not here, so one site can be relaxed without relaxing all.
 
 [opcache]
 opcache.enable = 1
@@ -279,20 +286,20 @@ opcache.jit = tracing
 opcache.jit_buffer_size = 16M         ; Modest JIT buffer safe for 1GB RAM
 ```
 
-### 3.2 PHP-FPM Pool (`/etc/php/8.3/fpm/pool.d/<site_slug>.conf`)
+### 3.2 PHP-FPM Pool (`/etc/php/<ver>/fpm/pool.d/<site_slug>.conf`)
 ```ini
 [{{ site_slug }}]
 user = {{ site_user }}
 group = {{ site_user }}
 
-listen = /run/php/php8.3-fpm-{{ site_slug }}.sock
+listen = /run/php/php{{ php_version }}-fpm-{{ site_slug }}.sock
 listen.owner = {{ site_user }}
 listen.group = www-data
 listen.mode = 0660
 
 ; 1GB RAM optimization: ondemand spawns 0 workers when idle, caps peak strictly
 pm = ondemand
-pm.max_children = 6                   ; ~35-45MB each => ~240MB max peak
+pm.max_children = {{ pm_max_children }} ; from the global worker budget (7 at 1 GB, see 02 §4.1)
 pm.process_idle_timeout = 10s
 pm.max_requests = 500                 ; Recycles workers to prevent plugin memory leaks
 
@@ -303,17 +310,25 @@ request_terminate_timeout = 120s
 request_slowlog_timeout = 10s
 slowlog = /var/www/{{ domain }}/logs/php-slow.log
 
-; Security sandboxing (note: /var/www/{{ domain }}/tmp MUST be created 0750 and included in open_basedir!)
-php_admin_value[open_basedir] = /var/www/{{ domain }}/htdocs:/var/www/{{ domain }}/tmp:/tmp:/usr/share/php
+; Security sandboxing. Each site gets its own temp dir (0750, owned by the site user).
+; Shared /tmp is deliberately excluded: it would let one site read another's sessions and in-progress uploads.
+php_admin_value[open_basedir] = /var/www/{{ domain }}/htdocs:/var/www/{{ domain }}/tmp:/usr/share/php
 php_admin_value[session.save_path] = /var/www/{{ domain }}/tmp
+php_admin_value[upload_tmp_dir] = /var/www/{{ domain }}/tmp
+php_admin_value[sys_temp_dir] = /var/www/{{ domain }}/tmp
+env[TMPDIR] = /var/www/{{ domain }}/tmp
+
+; Block common shell-execution functions. A speed bump, not a sandbox: the per-site Linux user is the real boundary.
+; WP-CLI is unaffected (it reads the CLI php.ini). A site that needs shell access gets a pool without this line.
+php_admin_value[disable_functions] = exec,passthru,shell_exec,system,popen,proc_open,pcntl_exec,show_source
 ```
-> **Note:** For a single-site high-traffic 1 GB server (`--pm=dynamic`), `awxops` switches to `pm = dynamic`, `pm.start_servers = 2`, `pm.min_spare_servers = 1`, `pm.max_spare_servers = 3`, `pm.max_children = 8` to eliminate cold-spawn latency while staying inside the same RAM ceiling.
+> **Note:** For a single-site high-traffic 1 GB server (`--pm=dynamic`), `awxops` switches to `pm = dynamic`, `pm.start_servers = 2`, `pm.min_spare_servers = 1`, `pm.max_spare_servers = 3`, `pm.max_children = 7` to eliminate cold-spawn latency while staying inside the same RAM ceiling.
 
 ---
 
 ## 4. MariaDB Low-Memory Configuration (`/etc/mysql/mariadb.conf.d/99-awxops.cnf`)
 
-Default MariaDB 10.11/11.4 configurations easily consume **350–450 MB** at idle due to `performance_schema` and oversized buffers. On 1 GB RAM, `awxops` enforces:
+Default MariaDB configurations easily consume **350–450 MB** at idle due to `performance_schema` and oversized buffers. On 1 GB RAM, `awxops` enforces:
 ```ini
 [mysqld]
 # Identity, Charset & Security
@@ -379,12 +394,12 @@ appendonly no
 # Connection & latency hygiene
 timeout 300
 tcp-keepalive 60
-databases 16
+databases 64                          # one database per site, 0 reserved (06 §3.6)
 lazyfree-lazy-eviction yes
 lazyfree-lazy-expire yes
 activedefrag yes                      # Prevents jemalloc memory fragmentation over time
 ```
-> `www-data` and per-site `awx_*` PHP-FPM users are added to the `redis` group so they can connect cleanly over `/run/redis/redis-server.sock` without opening TCP port `6379`.
+> `www-data` and per-site `awx_*` PHP-FPM users are added to the `redis` group so they can connect cleanly over `/run/redis/redis-server.sock` without opening TCP port `6379`. Every site can reach the whole instance: per-site databases keep caches apart, but they are not a security boundary (06 §3.6).
 
 ---
 
@@ -408,4 +423,16 @@ Prevents Nginx, PHP slow logs, MariaDB slow logs, and `awxops` logs from exhaust
 ```
 
 ### 6.2 System WP-Cron (`DISABLE_WP_CRON` + `awxops-wpcron.timer`)
-Visitor-triggered `wp-cron.php` causes unexpected PHP-FPM worker spikes and interferes with FastCGI caching. On WordPress creation, `awxops` sets `define('DISABLE_WP_CRON', true);` in `wp-config.php` and runs `awxops-wpcron.timer` every `5m` (`nice -n 15` sequential `wp cron event run --due-now --path=... --allow-root` across active WP sites, preventing thundering-herd PHP spawns).
+Visitor-triggered `wp-cron.php` causes unexpected PHP-FPM worker spikes and interferes with FastCGI caching. On WordPress creation, `awxops` sets `define('DISABLE_WP_CRON', true);` in `wp-config.php`.
+
+Every `5m`, `awxops-wpcron.timer` starts `awxops-wpcron.service`, which runs `awxops cron run`. That command works through the active WordPress sites one at a time, so PHP spawns never pile up. For each site it drops to the site's own user before calling WP-CLI:
+
+```bash
+runuser -u awx_<slug> -- env HOME=/var/www/<domain>/tmp WP_CLI_CACHE_DIR=/var/www/<domain>/tmp/wp-cli \
+  timeout 300 nice -n 15 wp cron event run --due-now --path=/var/www/<domain>/htdocs
+```
+
+- **Never root.** Cron events run plugin code, so a compromised plugin gets only that site's permissions, the same as it has under PHP-FPM.
+- **No `--allow-root`.** WP-CLI refuses to run as root without that flag, so leaving it out turns any code path that forgets to drop privileges into a loud failure instead of a silent root run.
+- **One stuck site can't block the rest.** `timeout 300` ends it, the failure is logged and alerted, and the loop moves on.
+- Under `--pool=shared`, events run as the shared pool's user.

@@ -15,15 +15,16 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
 - **Nginx Edge Rate Limiting (`limit_req_zone`)**:
   - `/wp-login.php`: `1 req/sec`, `burst=5`, returning HTTP `429` before touching PHP-FPM or MariaDB (stops credential stuffing with near-zero CPU/RAM).
   - `/xmlrpc.php`: Denied (`403`/`444`) by default.
-- **Fail2Ban (Minimal Footprint Mode) or Native `awxops` Log Watcher**:
+- **Fail2Ban (Minimal Footprint Mode)**:
   - Uses `nftables` sets (`banaction = nftables-multiport`) instead of legacy `iptables` chains.
   - Enabled jails: `sshd`, `nginx-http-auth`, `awxops-wplogin` (bans IPs exceeding 8 failed/429 `wp-login.php` hits in 2m), `nginx-botsearch` (blocks high-rate `.env` / `wp-config.php~` / `phpinfo.php` scanners).
 
 ### Layer 3: OS & Site Isolation
 - Each site created with `--pool=isolated` runs under its own unprivileged Linux user (`awx_<slug>`), preventing cross-site file read/write via PHP.
 - `wp-config.php` forced to `0600` (`awx_<slug>:awx_<slug>`).
-- `php_admin_value[open_basedir]` restricts PHP execution strictly to `/var/www/<domain>/htdocs:/tmp:/usr/share/php`.
-- `disable_functions` disables shell execution (`exec,passthru,shell_exec,system,popen,show_source`) inside `/etc/php/8.3/fpm/conf.d/99-awxops.ini`, leaving `/etc/php/8.3/cli/php.ini` (and WP-CLI) unaffected.
+- Site directories are `2750` (setgid), so files PHP creates inherit group `www-data` and stay readable by Nginx.
+- `php_admin_value[open_basedir]` restricts PHP file access to `/var/www/<domain>/htdocs:/var/www/<domain>/tmp:/usr/share/php`. Shared `/tmp` is excluded; sessions, uploads and temp files use the per-site `tmp/` dir.
+- `disable_functions` blocks the common shell-execution functions (`exec,passthru,shell_exec,system,popen,proc_open,pcntl_exec,show_source`). It is set per pool, so one site can be relaxed alone, and WP-CLI is unaffected (it uses the CLI `php.ini`). Treat it as a speed bump: the per-site Linux user is the real boundary.
 
 ### Layer 4: WordPress Application Hardening (`awxops site create` defaults)
 When installing WordPress via WP-CLI, `awxops` automatically configures:
@@ -32,7 +33,7 @@ When installing WordPress via WP-CLI, `awxops` automatically configures:
 3. Strong auto-generated 64-char WP salts.
 4. `wp-content/uploads/*.php` execution blocked in Nginx.
 5. **FastCGI + Redis Object Cache hygiene**: Installs/configures `nginx-helper` (using filesystem FastCGI purge mode for upstream `nginx.org` compatibility) + `redis-cache` pointed at `/run/redis/redis-server.sock`.
-6. **System WP-Cron**: Sets `DISABLE_WP_CRON = true` in `wp-config.php` and schedules `wp cron event run --due-now` via `awxops-wpcron.timer`.
+6. **System WP-Cron**: Sets `DISABLE_WP_CRON = true` in `wp-config.php` and schedules `wp cron event run --due-now` via `awxops-wpcron.timer`, running as the site's own user, never root (see 03 §6.2).
 
 ---
 
@@ -50,13 +51,13 @@ When installing WordPress via WP-CLI, `awxops` automatically configures:
 Instead of waiting for the Linux kernel OOM killer to kill MariaDB randomly:
 - **Warning Threshold (`RAM + ZRAM pressure > 82%` or Swap > 60% for >60s)**:
   - Logs top 5 RSS processes to `/var/log/awxops/monitor.log` + fires warning alert.
-- **Emergency Relief Action (optional opt-in `auto_relief = true`)**:
-  - Gracefully reloads idle PHP-FPM workers (`systemctl reload php8.3-fpm`) to reclaim fragmented worker memory without dropping active DB transactions.
-  - Flushes oversized FastCGI cache entries if cache size exceeds configured `max_size` (and drops Linux page cache cleanly via `sync` if needed).
+- **Emergency Relief Action (opt-in: `auto_relief_php_reload = true`, default `false`)**:
+  - Gracefully reloads PHP-FPM (`systemctl reload php<ver>-fpm`) to reclaim fragmented worker memory. Workers finish their current request first (`process_control_timeout = 10s` keeps the reload from hanging).
+  - Nothing else. Nginx's cache manager already keeps the FastCGI cache under `max_size`, and the kernel frees page cache on its own under pressure, so the daemon touches neither.
 
 ### 2.3 Security & Integrity Audits (`awxops monitor audit` / `awxops secure --wp-audit`)
 Runs without ClamAV's 1 GB RAM signature database:
-1. **WP Core Integrity**: Executes `wp core verify-checksums --allow-root` (or checks SHA256 hashes natively) per WP site; alerts immediately if core files are modified.
+1. **WP Core Integrity**: Checks SHA256 hashes natively, or runs `wp core verify-checksums` as the site user (never with `--allow-root`) per WP site; alerts immediately if core files are modified.
 2. **Suspicious File Detection**: Fast Rust directory walk over `wp-content/uploads/` looking for unexpected `.php` / `.phtml` / `.phar` files, and scanning recently modified `.php` files (<24h) for common webshell signatures (`eval(base64_decode`, `gzinflate(`, `str_rot13(`) with low false-positive reporting.
 3. **Permission Drift Check**: Flags world-writable (`o+w`) files/dirs or readable `wp-config.php` (`> 0640`).
 4. **Auth & Log Anomaly Digest**: Summarizes top blocked scanner IPs, `wp-login.php` 429 bursts, and SSH failed attempts.
@@ -71,7 +72,7 @@ ram_warn_percent = 82
 ram_critical_percent = 92
 disk_warn_percent = 85
 ssl_warn_days = 14
-auto_relief_php_reload = true
+auto_relief_php_reload = false          # Opt-in
 
 [alerts]
 cooldown_secs = 1800                    # Prevent alert storms

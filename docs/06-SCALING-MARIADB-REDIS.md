@@ -10,6 +10,8 @@ Instead of rigid static files, `awxops` uses **continuous formulas bounded by sa
 
 ### Multi-Tier Resource Allocation Matrix
 
+*Memory budgets below are generated from the formulas in the next section. Don't edit them by hand: change the formula.*
+
 | Parameter | **1 GB** *(Benchmark)* | **2 GB** | **4 GB** | **8 GB** | **16 GB+** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **ZRAM (`zstd`)** | 512 MB | 512 MB | 1 GB | 2 GB | 2 GB |
@@ -20,35 +22,50 @@ Instead of rigid static files, `awxops` uses **continuous formulas bounded by sa
 | **Nginx `fastcgi_cache` `max_size`** | `256m` (SSD) | `512m` (SSD) | `1g` (SSD) | `2g` (SSD) | `4g` (SSD) |
 | **Nginx `open_file_cache` `max`** | `5000` | `10000` | `20000` | `50000` | `100000` |
 | **PHP-FPM default `pm`** | `ondemand` | `dynamic` | `dynamic` | `dynamic` | `dynamic` |
-| **PHP-FPM global `max_children`** | `8` | `18` | `36` | `72` | `120+` |
+| **PHP-FPM global `max_children`** | `7` | `14` | `33` | `56` | `154` |
+| **PHP-FPM global `max_children` (WooCommerce present)** | `5` | `10` | `24` | `41` | `112` |
 | **PHP `memory_limit` (WP / Woo)** | `128M` / `256M` | `256M` / `256M` | `256M` / `512M` | `512M` / `512M` | `512M` / `512M` |
 | **PHP OPcache `memory_consumption`** | `96` MB | `128` MB | `192` MB | `256` MB | `512` MB |
 | **PHP OPcache `max_accelerated_files`** | `10000` | `20000` | `32531` | `65407` | `100000` |
 | **PHP OPcache `jit_buffer_size`** | `16M` | `32M` | `64M` | `128M` | `128M` |
-| **MariaDB `innodb_buffer_pool_size`** | `128M` | `384M` | `1024M` (1G) | `2560M` (2.5G) | `5120M` (5G+) |
-| **MariaDB `innodb_log_file_size`** | `32M` | `96M` | `256M` | `512M` | `1024M` |
+| **MariaDB `innodb_buffer_pool_size`** | `128M` | `512M` | `1024M` (1G) | `2560M` (2.5G) | `5120M` (5G) |
+| **MariaDB `innodb_log_file_size`** | `32M` | `128M` | `256M` | `640M` | `1024M` |
 | **MariaDB `max_connections`** | `30` | `60` | `100` | `150` | `250` |
 | **MariaDB `performance_schema`** | `OFF` | `OFF` | `ON` | `ON` | `ON` |
 | **Redis `maxmemory`** | `64mb` | `128mb` | `256mb` | `512mb` | `1024mb` |
-| **Redis `io-threads`** | `1` (disabled) | `1` (disabled) | `2` (if >=4 vCPU) | `4` (if >=4 vCPU) | `4–8` |
+| **Redis `io-threads`** *(by vCPU count)* | `1` (off) | `1` (off) | `2` if ≥4 vCPU | `2` if ≥4 vCPU, `4` if ≥8 vCPU | `2` if ≥4 vCPU, `4` if ≥8 vCPU |
 
-### Continuous Scaling Formula (Non-Standard RAM Sizes like 1.5 GB, 3 GB, 6 GB, 12 GB)
-For any detected physical RAM `R_mb` and CPU cores `C`:
-1. **Reserve OS + Nginx + Monitor**: `OS_mb = clamp(160 + 0.04 * R_mb, 160, 512)`.
-2. **Redis Budget (`redis_maxmemory_mb`)**: `clamp(round_pow2_or_step(0.06 * R_mb), 32, 2048)` (64 MB at 1 GB, ~256 MB at 4 GB).
-3. **MariaDB `innodb_buffer_pool_size`**:
-   - For `R_mb <= 1024`: `128M` (strictly capped to protect PHP-FPM headroom).
-   - For `1024 < R_mb <= 4096`: `~25%` of `R_mb` (rounded to nearest `64M`).
-   - For `R_mb > 4096`: `~30–35%` of `R_mb` (since LEMP co-hosts PHP-FPM + Redis on the same box; `--db-heavy` shifts MariaDB share to `45%`).
-4. **PHP-FPM Global Worker Budget**:
-   - `avail_php_mb = R_mb - OS_mb - redis_maxmemory_mb - (innodb_buffer_pool_mb * 1.25) - optional_tmpfs_mb` *(where `optional_tmpfs_mb = 0` under default SSD disk cache)*
-   - `global_max_children = floor(avail_php_mb / avg_worker_mb)` where `avg_worker_mb = 40 MB` (or `55 MB` if WooCommerce sites exist).
+### Scaling formulas (source of truth)
+
+The profiler (`config/profile.rs`) implements these formulas. A golden test regenerates the table above from the code and fails if the doc and the code disagree. The 16 GB+ column shows values at exactly 16 GB; larger servers keep scaling until the caps.
+
+Settings that aren't memory budgets (`worker_connections`, `max_connections`, `open_file_cache`, OPcache file counts, `io-threads`) are tier lookups: the highest tier at or below the detected RAM.
+
+For detected RAM `R` (MB):
+
+1. **OS reserve** (kernel, systemd, sshd, journald, Nginx, monitor, Fail2Ban): `os_mb = clamp(200 + 0.04·R, 240, 640)`.
+2. **Headroom** (page cache for the FastCGI cache, `apt` and WP-CLI bursts): `head_mb = clamp(0.20·R, 200, 2048)`.
+3. **Redis:** `maxmemory = clamp(nearest_pow2(0.06·R), 32, 2048)`, budgeted as `redis_mb = 1.1 × maxmemory` for allocator overhead.
+4. **MariaDB buffer pool**, rounded to the nearest `64M`:
+   - `R ≤ 1024`: fixed `128M`, to protect PHP headroom.
+   - `1024 < R ≤ 4096`: `25%` of `R`.
+   - `R > 4096`: `31.25%` of `R` (`45%` with `--db-heavy`).
+   - Budgeted as `mariadb_mb = pool + max(64, 0.25 × pool)` for connections, temp tables and the Aria cache.
+   - `innodb_log_file_size` is `25%` of the pool, rounded to `64M`, min `32M`, max `1G`.
+5. **PHP-FPM global worker budget:**
+   - `avail_php_mb = R − head_mb − os_mb − redis_mb − mariadb_mb`
+   - `global_max_children = floor(avail_php_mb / worker_mb)`, with `worker_mb = 40` (`55` if any WooCommerce site exists).
+   - `worker_mb` is PSS (proportional set size): a worker's private memory plus its share of OPcache. That's why OPcache has no separate line.
+
+**Worked example (1 GB):** `1024 − 205 (headroom) − 241 (OS) − 70 (Redis) − 192 (MariaDB) = 316 MB` → `7` workers. With all 7 busy, peak is `241 + 70 + 192 + 7 × 40 ≈ 783 MB`, inside the `790 MB` target.
+
+**Non-standard sizes** use the same formulas, e.g. 1.5 GB → pool `384M`, `10` workers; 3 GB → pool `768M`, `25` workers; 6 GB → pool `1920M`, `44` workers.
 
 ---
 
 ## 2. MariaDB Optimization & Best-Practice Engine (`awxops db`)
 
-MariaDB is the **first-class preferred database** in `awxops` (targeting MariaDB 10.11 LTS and 11.4+ LTS). Every installation and `awxops db tune` run follows production MariaDB + WordPress best practices:
+MariaDB is the **first-class preferred database** in `awxops` (MariaDB 11.8 LTS by default, 12.3 LTS supported; 10.11 and 11.4 are accepted on imported servers). Every installation and `awxops db tune` run follows production MariaDB + WordPress best practices:
 
 ### 2.1 Version-Aware & Hardware-Aware Server Config (`/etc/mysql/mariadb.conf.d/99-awxops.cnf`)
 
@@ -106,6 +123,9 @@ Redis is a **mandatory core component** of the `awxops` stack (installed and wir
 5. **OS Kernel Hygiene for Redis**:
    - `vm.overcommit_memory = 1` and `net.core.somaxconn = 4096` in `99-awxops.conf`.
    - **Transparent Huge Pages (THP) disabled** (`transparent_hugepage=never` via systemd unit/tmpfiles `/sys/kernel/mm/transparent_hugepage/enabled`) to prevent latency spikes.
-6. **Multi-Site Key Isolation (`WP_CACHE_KEY_SALT`)**:
-   - When `awxops site create` sets up WordPress, it automatically injects a unique per-site `WP_CACHE_KEY_SALT` (e.g., `'<slug>_<8char_rand>'`), `WP_REDIS_SCHEME => 'unix'`, and `WP_REDIS_PATH => '/run/redis/redis-server.sock'` into `wp-config.php`, preventing cross-site cache collisions when multiple WordPress sites share one Redis instance!
-   - `awxops clean --redis <domain>` selectively deletes keys matching that site's prefix (`SCAN` + `UNLINK`) without wiping other sites' caches!
+6. **One Redis database per site (`WP_REDIS_DATABASE`)**:
+   - Redis runs with `databases 64`. Database `0` is reserved, so a site that loses its setting lands in an empty database rather than in another site's cache. 63 sites per server is far beyond what a 1–16 GB box hosts, and empty databases cost almost nothing.
+   - `awxops site create` gives each WordPress site the lowest free index from `1` to `63`, stores it in `sites.redis_db`, and writes `WP_REDIS_DATABASE`, `WP_REDIS_SCHEME => 'unix'` and `WP_REDIS_PATH => '/run/redis/redis-server.sock'` into `wp-config.php`. No user, password or key salt is needed: sites never share a keyspace.
+   - `awxops clean --redis <domain>` runs `FLUSHDB` on that site's database only. `awxops site delete` flushes the database before its index is reused.
+   - **Not a security boundary.** Every site's PHP can reach the shared socket and `SELECT` any database, so one compromised site can read other sites' cached objects. This is an accepted trade-off to keep Redis shared and credential-free. Revisit it if one server ever hosts sites from different clients that must not see each other.
+   - **One shared memory limit.** All databases share one `maxmemory` with `allkeys-lru`, so a busy site can push a quieter site's keys out. The cost is a cache miss, not an error.

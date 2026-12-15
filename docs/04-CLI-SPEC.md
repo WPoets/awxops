@@ -9,7 +9,7 @@
   - `--json`: Output structured JSON response (`{ "status": "ok", "data": ..., "warnings": [] }`).
   - `--dry-run`: Print execution plan, config diffs, and package commands without mutating the system.
   - `-y`, `--yes` / `--non-interactive`: Skip confirmation prompts (required for automation/AI agents).
-  - `--profile <512mb|1gb|2gb|4gb|8gb|16gb|auto>`: Override detected hardware RAM/CPU auto-scaling profile (default: `auto`).
+  - `--profile <1gb|2gb|4gb|8gb|16gb|auto>`: Override detected hardware RAM/CPU auto-scaling profile (default: `auto`).
   - `-v`, `--verbose` / `-q`, `--quiet`: Control log verbosity.
 
 ### Standard Exit Codes
@@ -40,20 +40,20 @@ awxops stack tune [FLAGS]
 **Component Flags (`install`, `remove`, `purge`, `upgrade`, `reset`):**
 - *(no flags on `install`)*: Installs the **Optimal Auto-Scaled LEMP + Redis Bundle** (`--nginx`, `--php`, `--mysql`, `--redis`, `--wpcli`, `--ufw`, `--fail2ban`, `--monitor`, plus swap/zram/sysctl tuning scaled to detected RAM, with 1 GB as minimum benchmark). Note: Unlike WordOps, **Netdata, phpMyAdmin, and Adminer are NOT installed by default** to save 200+ MB RAM.
 - `--nginx` : Upstream `nginx.org` (or native distro `nginx`) with HTTP/2, HTTP/3 (`quic`), Gzip, and FastCGI cache zones (`--nginx-repo=nginx_org|distro`).
-- `--php` / `--php82` / `--php83` / `--php84` : PHP-FPM + common WordPress extensions (`curl, gd, imagick, intl, mbstring, mysql, redis, xml, zip, bcmath, opcache`).
+- `--php` / `--php83` / `--php84` / `--php85` : PHP-FPM (default `8.4`) + common WordPress extensions (`curl, gd, imagick, intl, mbstring, mysql, redis, xml, zip, bcmath, opcache`). Older WordOps flags (`--php74` … `--php82`) still parse, but exit `2` with an end-of-life message.
 - `--mysql` / `--mariadb` : **MariaDB** (preferred SQL engine; `--mysql` kept for WordOps parity) + hardware-scaled `99-awxops.cnf` (NVMe/SSD IOPS & RAM auto-tuned).
-- `--redis` : **Redis** (mandatory in default bundle) configured with Unix socket, `activedefrag`, `save ""` cache discipline, and RAM-scaled `maxmemory` (`--redis-persist` enables RDB/AOF on `>= 2 GB`; `--no-redis` explicitly omits if needed).
+- `--redis` : **Redis** (mandatory core component) configured with Unix socket, `activedefrag`, `save ""` cache discipline, and RAM-scaled `maxmemory` (`--redis-persist` enables RDB/AOF on `>= 2 GB`). Redis can't be left out of the stack.
 - `--wpcli` : Latest WP-CLI binary (`/usr/local/bin/wp`).
 - `--composer` : PHP Composer.
 - `--ufw` : Configure UFW / `nftables` firewall (ports `22`, `80`, `443`).
-- `--fail2ban` : Fail2Ban (or lightweight Rust `awxops` ban engine) with SSH + WP login jails.
+- `--fail2ban` : Fail2Ban with SSH + WP login jails, banning through `nftables` sets.
 - `--monitor` : Enable `awxops-monitor.service` (<10 MB RSS telemetry & watchdog).
 - `--adminer` : Install Adminer behind protected backend port `22222` (IP/BasicAuth gated).
 - `--phpmyadmin` : Install phpMyAdmin behind protected backend port `22222`.
 - `--all` : Full stack including Composer + Adminer (on `reset`, regenerates clean configs for Nginx, PHP, MariaDB, and Redis).
 
 **Tuning Flags (`awxops stack tune`, also aliased as `awxops tune`):**
-- `--profile=auto|512mb|1gb|2gb|4gb|8gb|16gb` : Recompute and apply service allocations for current/target RAM.
+- `--profile=auto|1gb|2gb|4gb|8gb|16gb` : Recompute and apply service allocations for current/target RAM.
 - `--cache-valid=<200_ttl,inactive,301_404_ttl>` : Set global FastCGI cache TTLs (e.g., `1h,20m,10m`, adapting Webinoly's cache-valid feature into WordOps flag syntax).
 - `--cache-storage=<disk|tmpfs>` : FastCGI cache backend (`disk` `/var/cache/nginx` default; `tmpfs` dedicated `/var/cache/nginx-tmpfs`).
 - `--db-heavy` / `--strict-acid` / `--redis-persist` / `--no-jit` / `--apply`.
@@ -80,7 +80,7 @@ awxops site clone <source_domain> <target_domain> [--staging]
 - `--php` : Pure PHP site (no DB).
 - `--mysql` : PHP + MariaDB database + user.
 - `--wp` : Standard WordPress (no page cache; OPcache + optional object cache).
-- `--wpfc` : WordPress + **Nginx FastCGI Page Cache** + **Redis Object Cache** *(Option 1A default: filesystem FastCGI purge via `nginx-helper` / `awxops clean --fastcgi` + PHP `php-redis` Unix socket)*.
+- `--wpfc` : WordPress + **Nginx FastCGI Page Cache** + **Redis Object Cache** *(cache purges happen on the filesystem via `nginx-helper` / `awxops clean --fastcgi` + PHP `php-redis` Unix socket)*.
 - `--wpredis` : WordOps compatibility flag. On default upstream `nginx.org` builds (which omit `srcache`/`redis2`), maps cleanly to `--wpfc --redis` with a notice; uses Nginx `srcache`+`redis2` only when a module-enabled Nginx repo is explicitly configured.
 - `--wprocket` : WordPress + WP-Rocket compatible Nginx rules.
 - `--wpce` : WordPress + Cache Enabler compatible Nginx rules.
@@ -90,7 +90,7 @@ awxops site clone <source_domain> <target_domain> [--staging]
 - `--alias=<target_domain>` : 301 redirect alias to an existing site.
 
 **PHP, Cache & Isolation Modifiers:**
-- `--php82` / `--php83` / `--php84` (or `--php=8.3`)
+- `--php83` / `--php84` / `--php85` (or `--php=8.4`)
 - `--pool=<isolated|shared>` : Isolated Linux user + dedicated `ondemand` pool (default) vs shared pool for ultra-dense multi-site.
 - `--pm=<ondemand|dynamic>` : Override pool process manager.
 - `--woo` : Apply WooCommerce profile (`memory_limit=256M`, cart/checkout cache bypasses).
@@ -113,6 +113,7 @@ awxops site clone <source_domain> <target_domain> [--staging]
 - `--title=<site_title>`
 - `--prefix=<wp_prefix>` (default: randomized 5-char prefix `wp_<rand>_` or `wp_` when `--wo-compat`)
 - `--vhostonly` : Provision Nginx vhost + DB without installing WP files (for migrations).
+- `--wo-compat` : Use WordOps defaults where `awxops` differs. Currently this means table prefix `wp_` instead of a random one.
 
 ---
 
@@ -121,7 +122,7 @@ awxops site clone <source_domain> <target_domain> [--staging]
 awxops clean [FLAGS] [<domain>]
 ```
 - `--fastcgi` *(default if no flag given)* : Purge Nginx FastCGI cache (`/var/cache/nginx` or `/var/cache/nginx-tmpfs`, all sites or specific `<domain>`).
-- `--redis` : Flush Redis cache (`FLUSHALL` or site-prefixed keys when `<domain>` is given).
+- `--redis` : Flush Redis cache (`FLUSHALL`, or `FLUSHDB` on the site's own Redis database when `<domain>` is given).
 - `--opcache` : Reset PHP-FPM OPcache cleanly via fastcgi admin socket/endpoint.
 - `--all` : Purge FastCGI + Redis + OPcache.
 
@@ -142,7 +143,7 @@ awxops secure [FLAGS]
 
 ---
 
-### 2.5 `awxops maintenance`, `info`, `log`, `sync`, `db`, `ssl`, `monitor`, `backup`
+### 2.5 `awxops maintenance`, `info`, `log`, `sync`, `db`, `ssl`, `cron`, `monitor`, `backup`
 All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` convention:
 - `awxops maintenance [--security-only] [--sync-repos]`: Safe non-interactive `apt update && apt dist-upgrade` (`--force-confold`), `autoremove`, `autoclean`, plus auto-purge old logs; `--sync-repos` refreshes upstream Nginx/PHP/MariaDB/Redis APT GPG keys and source lists (`amd64` & `arm64`).
 - `awxops info [--nginx] [--php] [--mysql] [--redis] [--ram] [--arch] [--json]`: Snapshot of architecture (`amd64`/`arm64`), page size, versions, RAM usage per service, PHP limits, InnoDB pool, cache hit stats.
@@ -152,6 +153,7 @@ All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` co
 - `awxops db optimize [<domain>] [--convert-innodb] [--clean-transients] [--json]`: Audits `wp_options` autoload bloat, checks indexes, converts MyISAM -> InnoDB, and runs `mariadb-check --optimize`.
 - `awxops db slowlog [<domain>] [--lines=50]`: Summarizes slowest queries from MariaDB slow query log.
 - `awxops ssl renew [<domain>] [--force]`: Automated renewal entrypoint invoked twice daily by `awxops-ssl-renew.timer` (reloads Nginx atomically when certs renew).
+- `awxops cron run [<domain>]`: Runs due WP-Cron events for every active WordPress site (or one), one site at a time, each as its own site user. Invoked every 5 minutes by `awxops-wpcron.timer`; safe to run by hand.
 - `awxops monitor <status|top|daemon|test-alert|audit>`: Live resource dashboard, background watchdog daemon control, and security audit.
 - `awxops backup <create|list|restore> [<domain>] [--dest=<local|s3>]`: Low-I/O `nice -n 19 ionice -c3` DB dump + `zstd` archive.
 - `awxops shell-init`: Outputs a POSIX/bash/zsh shell function (`wo()`/`awxops()`) so `awxops site cd <domain>` can change the parent shell's directory (since a child binary cannot `chdir` its parent shell).
@@ -176,10 +178,11 @@ CREATE TABLE IF NOT EXISTS sites (
     cache_valid_200   TEXT,                         -- e.g. "60m" (NULL = inherit global)
     cache_valid_other TEXT,                         -- e.g. "1m" (NULL = inherit global)
     object_cache      INTEGER NOT NULL DEFAULT 0,   -- 1 if Redis object cache enabled
+    redis_db          INTEGER UNIQUE,               -- Redis database index 1–63 (NULL for non-WordPress sites)
     php_version       TEXT,                         -- e.g. "8.3" or NULL for html/proxy
     pool_mode         TEXT NOT NULL DEFAULT 'isolated', -- isolated | shared
     pm_mode           TEXT NOT NULL DEFAULT 'ondemand', -- ondemand | dynamic
-    pm_max_children   INTEGER NOT NULL DEFAULT 6,
+    pm_max_children   INTEGER NOT NULL,             -- allocated from the global worker budget (02 §4.1)
     woo_profile       INTEGER NOT NULL DEFAULT 0,   -- 1 if WooCommerce memory/cache profile active
     linux_user        TEXT,                         -- e.g. awx_example_com
     webroot           TEXT NOT NULL,                -- /var/www/example.com/htdocs

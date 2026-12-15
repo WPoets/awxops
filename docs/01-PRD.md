@@ -3,8 +3,8 @@
 **Version:** 1.1 (Draft Spec)  
 **Target Implementation Language:** Rust  
 **Baseline Benchmark:** 1 GB RAM Linux VPS (auto-scales dynamically for 2 GB, 4 GB, 8 GB, 16 GB+ servers)  
-**Target OS:** Ubuntu 22.04/24.04 LTS, Debian 12 (`x86_64` & `aarch64`)  
-**Preferred Database & Cache:** MariaDB (10.11 / 11.4+ LTS) + Redis (Mandatory Core Stack)  
+**Target OS:** Ubuntu 22.04/24.04/26.04 LTS, Debian 12 (`x86_64` & `aarch64`)  
+**Preferred Database & Cache:** MariaDB (11.8 LTS default; 12.3 LTS supported) + Redis (Mandatory Core Stack)  
 **Compatibility Baseline:** WordOps (`wo`) CLI grammar and workflows  
 
 ---
@@ -37,8 +37,8 @@ Existing WordPress LEMP builders each excel in one area while falling short in a
 ### Goals
 - **Drop-in WordOps CLI Familiarity**: Mirror WordOps command hierarchy (`stack`, `site`, `clean`, `secure`, `maintenance`, `info`, `log`) with an optional `wo` compatibility symlink.
 - **1 GB RAM Benchmark + Automatic Multi-Tier Scaling**: Guaranteed OOM-safe performance on 1 GB RAM (`<400 MB` idle, zero OOM kills via `zram` + swap + `pm = ondemand` + `performance_schema = OFF` + Redis `save ""` + SSD-backed FastCGI cache using Linux Page Cache), while **automatically scaling** InnoDB buffer pools, PHP-FPM workers, OPcache, FastCGI cache `max_size`, and Redis `maxmemory` when provisioned on `2 GB`, `4 GB`, `8 GB`, or `16 GB+` servers.
-- **MariaDB & Redis as First-Class Core Stack**: MariaDB is the preferred SQL engine with built-in hardware-aware tuning and WordPress DB optimization (`awxops db tune` / `optimize`). Redis is **mandatory/enabled by default** in the core stack via Unix socket + per-site `WP_CACHE_KEY_SALT` isolation.
-- **Single Static/Minimal Rust Binary**: Zero Python, pip, or runtime interpreter dependencies on target servers.
+- **MariaDB & Redis as First-Class Core Stack**: MariaDB is the preferred SQL engine with built-in hardware-aware tuning and WordPress DB optimization (`awxops db tune` / `optimize`). Redis is **mandatory/enabled by default** in the core stack over a Unix socket, with each site in its own Redis database (`WP_REDIS_DATABASE`).
+- **Single Static/Minimal Rust Binary**: `awxops` itself needs no Python, pip, or runtime interpreter. The default stack does install Fail2Ban (Python); that is a deliberate exception.
 - **Safe, Atomic, Idempotent Operations**: Every config change renders deterministically, validates (`nginx -t`, `php-fpm -t`), and rolls back cleanly on failure.
 - **Built-in Low-Overhead Security & Monitoring**: Replace Netdata (~200 MB RAM) with a Rust telemetry/watchdog & security scanner (<10 MB RSS).
 - **Agent & Automation Ready**: Every query/mutation supports `--json`, `--yes`/`--non-interactive`, and `--dry-run`.
@@ -60,11 +60,11 @@ Target server: **1 vCPU / 1024 MiB RAM / 20+ GB SSD** running 1–3 WordPress si
 | Linux Kernel + systemd + sshd + journald | ~120 MB | ~150 MB | `SystemMaxUse=100M` journal cap |
 | `awxops` monitor daemon (optional) | ~6 MB | ~12 MB | Native Rust binary, zero GC |
 | Nginx (1–2 workers, HTTP/2/3, Gzip) | ~18 MB | ~45 MB | SSD `/var/cache/nginx` + Linux Page Cache |
-| MariaDB 10.11 / 11.4 | ~110 MB | ~190 MB | `performance_schema=OFF`, `128M` InnoDB pool |
+| MariaDB 11.8 / 12.3 LTS | ~110 MB | ~190 MB | `performance_schema=OFF`, `128M` InnoDB pool |
 | Redis (Unix socket) | ~12 MB | ~70 MB | `maxmemory 64mb`, `save ""` (no fork spikes) |
-| PHP-FPM 8.3/8.4 (`ondemand` / tuned) | ~35 MB | ~260 MB | `pm.max_children=8`, OPcache `96M` shared |
-| Fail2Ban / `nftables` security layer | ~25 MB | ~35 MB | Minimal jails or native Rust watcher |
-| **Total OS + Stack** | **~326 MB** | **~762 MB** | **~260 MB headroom + ZRAM/Swap safety net** |
+| PHP-FPM 8.4/8.5 (`ondemand` / tuned) | ~35 MB | ~280 MB | 7 workers × ~40 MB PSS (includes each worker's share of OPcache `96M`) |
+| Fail2Ban / `nftables` security layer | ~25 MB | ~35 MB | Minimal jails (`sshd`, `wp-login`, scanners) |
+| **Total OS + Stack** | **~326 MB** | **~782 MB** | **~240 MB headroom + ZRAM/Swap safety net** |
 
 **Acceptance Benchmarks (1 GB VPS):**
 - Cold idle memory usage `< 400 MB` (excluding Linux page cache).
@@ -79,10 +79,10 @@ Target server: **1 vCPU / 1024 MiB RAM / 20+ GB SSD** running 1–3 WordPress si
 | ID | Feature | WordOps Parity | Enhancement Over WordOps |
 | :--- | :--- | :--- | :--- |
 | F1.1 | **OS Preflight & Dynamic RAM/CPU Auto-Scaler** | Partial | Auto-detects exact RAM (`1GB` benchmark up to `16GB+`) & NVMe/SSD IOPS; scales swap/zram, sysctl, Nginx, PHP-FPM, MariaDB, Redis |
-| F1.2 | **`stack install/remove/upgrade/status`** | Yes | Installs upstream Nginx, PHP (8.2/8.3/8.4), **MariaDB** (preferred), **Redis** (mandatory core), WP-CLI, UFW/nftables, ACME |
-| F1.3 | **`site create` (HTML, PHP, MySQL, WP, Proxy, Alias)** | Yes | Supports `--wp`, `--wpfc` (default FastCGI + Redis object cache), `--wpredis` (compat alias or module repo), `--wprocket`, `--wpce`, `--wpsc`, `--wpsubdir`, `--wpsubdomain`; wires Redis Unix socket + `WP_CACHE_KEY_SALT` + system WP-Cron |
+| F1.2 | **`stack install/remove/upgrade/status`** | Yes | Installs upstream Nginx, PHP (8.3/8.4/8.5), **MariaDB** (preferred), **Redis** (mandatory core), WP-CLI, UFW/nftables, ACME |
+| F1.3 | **`site create` (HTML, PHP, MySQL, WP, Proxy, Alias)** | Yes | Supports `--wp`, `--wpfc` (default FastCGI + Redis object cache), `--wpredis` (compat alias or module repo), `--wprocket`, `--wpce`, `--wpsc`, `--wpsubdir`, `--wpsubdomain`; wires Redis Unix socket + a per-site Redis database + system WP-Cron |
 | F1.4 | **PHP-FPM Pool Isolation Options** | No | Per-site Linux user + `pm=ondemand` (`--pool=isolated` default) or shared micro-pool (`--pool=shared`) |
-| F1.5 | **Let's Encrypt SSL (`-le`, wildcard, HSTS, auto-renew)** | Yes | `acme.sh` / Rust ACME client (HTTP-01 & DNS-01), OCSP stapling, systemd renewal timer + `--le=purge` |
+| F1.5 | **Let's Encrypt SSL (`-le`, wildcard, HSTS, auto-renew)** | Yes | `acme.sh` / Rust ACME client (HTTP-01 & DNS-01), systemd renewal timer + `--le=purge` |
 | F1.6 | **Site Lifecycle (`update`, `delete`, `list`, `info`, `enable`, `disable`, `show`, `edit`)** | Yes | Atomic Nginx config validation + rollback + `--json` output |
 | F1.7 | **Cache Management (`clean --fastcgi/--redis/--opcache/--all`)** | Yes | Safe per-site or global FastCGI cache purge + OPcache reset via FPM socket/endpoint |
 | F1.8 | **System Maintenance & Info (`maintenance`, `info`, `log`)** | Yes | Non-interactive APT security/dist-upgrade with pre-upgrade config backup |
@@ -95,14 +95,14 @@ Target server: **1 vCPU / 1024 MiB RAM / 20+ GB SSD** running 1–3 WordPress si
 | F2.2 | **Best-Practice Nginx Security Layer** | Partial | Snippet-included headers in all location blocks (fixes Nginx `add_header` inheritance bug), bad-bot/scanner rules, `uploads/*.php` deny |
 | F2.3 | **`awxops monitor` (Telemetry & Watchdog)** | Replaces Netdata | <10 MB RSS daemon/cron: CPU/RAM/Swap/Disk, PHP-FPM/Nginx/MariaDB health, SSL expiry, OOM early-warning |
 | F2.4 | **WordPress Security & Integrity Checks** | No | Automated WP core checksum verification, `wp-config.php` permission audit, outdated/vulnerable plugin check, file-change alert |
-| F2.5 | **Alerting Hooks** | No | Webhook, Telegram, Slack, or SMTP relay alerts on high RAM (>85%), service down, brute-force spike, or checksum mismatch |
+| F2.5 | **Alerting Hooks** | No | Webhook, Telegram, Slack, or SMTP relay alerts on high RAM (warn 82%, critical 92%, set in `config.toml`), service down, brute-force spike, or checksum mismatch |
 
 ### Phase 3 — Backups, Cloning & Agent Ecosystem
 | ID | Feature | WordOps Parity | Enhancement Over WordOps |
 | :--- | :--- | :--- | :--- |
 | F3.1 | **`awxops backup` / `restore`** | No | Streaming `mysqldump` + `zstd` tarball or `restic` S3-compatible incremental backups with low-CPU `nice`/`ionice` |
 | F3.2 | **Staging & Cloning (`site clone`)** | No | Clone production site -> staging subdomain with automatic WP search-replace and `noindex` header |
-| F3.3 | **Profile Tuning (`awxops stack tune --profile=auto\|1gb\|2gb\|4gb`)** | No | Recomputes PHP-FPM `max_children`, MariaDB `innodb_buffer_pool_size`, Redis `maxmemory`, and Nginx workers on VPS resize |
+| F3.3 | **Profile Tuning (`awxops stack tune --profile=auto\|1gb\|2gb\|4gb\|8gb\|16gb`)** | No | Recomputes PHP-FPM `max_children`, MariaDB `innodb_buffer_pool_size`, Redis `maxmemory`, and Nginx workers on VPS resize |
 | F3.4 | **`wo` Compatibility Shim & Migration Importer** | Partial | `awxops import --from-wordops` reads `/var/lib/wo/dbase.db` and migrates existing WordOps sites cleanly |
 
 ---

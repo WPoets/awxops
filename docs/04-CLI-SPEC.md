@@ -1,0 +1,219 @@
+# WordOps-Compatible CLI & State Database Specification
+
+## 1. CLI Design & WordOps Compatibility
+
+- **Binary Name:** `awxops`
+- **Optional WordOps Symlink:** `ln -s /usr/local/bin/awxops /usr/local/bin/wo` (when invoked as `wo`, `awxops` honors `argv[0]` compatibility mode seamlessly).
+- **WordOps Legacy Flag Normalizer (`main.rs`):** Before `clap` v4 parses CLI flags, `awxops` normalizes WordOps's single-dash multi-letter `-le` / `-le=*` flag into `--le` / `--le=*` (since `clap` treats `-le` as `-l -e`).
+- **Global Flags (available on all subcommands):**
+  - `--json`: Output structured JSON response (`{ "status": "ok", "data": ..., "warnings": [] }`).
+  - `--dry-run`: Print execution plan, config diffs, and package commands without mutating the system.
+  - `-y`, `--yes` / `--non-interactive`: Skip confirmation prompts (required for automation/AI agents).
+  - `--profile <512mb|1gb|2gb|4gb|8gb|16gb|auto>`: Override detected hardware RAM/CPU auto-scaling profile (default: `auto`).
+  - `-v`, `--verbose` / `-q`, `--quiet`: Control log verbosity.
+
+### Standard Exit Codes
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Success |
+| `1` | General runtime error |
+| `2` | Invalid CLI arguments or conflicting flags |
+| `3` | Permission error (must run as root / `sudo`) |
+| `4` | Pre-flight or config validation failed (`nginx -t`, `php-fpm -t`, insufficient RAM/disk) |
+| `5` | Target resource not found (site/stack/service missing) |
+| `6` | External command failure (`apt-get`, `wp`, `acme.sh`, `systemctl`) |
+
+---
+
+## 2. Command Reference & Flag Matrix
+
+### 2.1 `awxops stack` (Server Stack Provisioning & Tuning)
+```text
+awxops stack install [FLAGS]
+awxops stack remove [FLAGS]
+awxops stack purge [FLAGS]
+awxops stack upgrade [FLAGS]
+awxops stack status
+awxops stack reset [FLAGS]
+awxops stack tune [FLAGS]
+```
+**Component Flags (`install`, `remove`, `purge`, `upgrade`, `reset`):**
+- *(no flags on `install`)*: Installs the **Optimal Auto-Scaled LEMP + Redis Bundle** (`--nginx`, `--php`, `--mysql`, `--redis`, `--wpcli`, `--ufw`, `--fail2ban`, `--monitor`, plus swap/zram/sysctl tuning scaled to detected RAM, with 1 GB as minimum benchmark). Note: Unlike WordOps, **Netdata, phpMyAdmin, and Adminer are NOT installed by default** to save 200+ MB RAM.
+- `--nginx` : Upstream `nginx.org` (or native distro `nginx`) with HTTP/2, HTTP/3 (`quic`), Gzip, and FastCGI cache zones (`--nginx-repo=nginx_org|distro`).
+- `--php` / `--php82` / `--php83` / `--php84` : PHP-FPM + common WordPress extensions (`curl, gd, imagick, intl, mbstring, mysql, redis, xml, zip, bcmath, opcache`).
+- `--mysql` / `--mariadb` : **MariaDB** (preferred SQL engine; `--mysql` kept for WordOps parity) + hardware-scaled `99-awxops.cnf` (NVMe/SSD IOPS & RAM auto-tuned).
+- `--redis` : **Redis** (mandatory in default bundle) configured with Unix socket, `activedefrag`, `save ""` cache discipline, and RAM-scaled `maxmemory` (`--redis-persist` enables RDB/AOF on `>= 2 GB`; `--no-redis` explicitly omits if needed).
+- `--wpcli` : Latest WP-CLI binary (`/usr/local/bin/wp`).
+- `--composer` : PHP Composer.
+- `--ufw` : Configure UFW / `nftables` firewall (ports `22`, `80`, `443`).
+- `--fail2ban` : Fail2Ban (or lightweight Rust `awxops` ban engine) with SSH + WP login jails.
+- `--monitor` : Enable `awxops-monitor.service` (<10 MB RSS telemetry & watchdog).
+- `--adminer` : Install Adminer behind protected backend port `22222` (IP/BasicAuth gated).
+- `--phpmyadmin` : Install phpMyAdmin behind protected backend port `22222`.
+- `--all` : Full stack including Composer + Adminer (on `reset`, regenerates clean configs for Nginx, PHP, MariaDB, and Redis).
+
+**Tuning Flags (`awxops stack tune`, also aliased as `awxops tune`):**
+- `--profile=auto|512mb|1gb|2gb|4gb|8gb|16gb` : Recompute and apply service allocations for current/target RAM.
+- `--cache-valid=<200_ttl,inactive,301_404_ttl>` : Set global FastCGI cache TTLs (e.g., `1h,20m,10m`, adapting Webinoly's cache-valid feature into WordOps flag syntax).
+- `--cache-storage=<disk|tmpfs>` : FastCGI cache backend (`disk` `/var/cache/nginx` default; `tmpfs` dedicated `/var/cache/nginx-tmpfs`).
+- `--db-heavy` / `--strict-acid` / `--redis-persist` / `--no-jit` / `--apply`.
+
+---
+
+### 2.2 `awxops site` (Website Lifecycle Management)
+```text
+awxops site create <domain> [FLAGS]
+awxops site update <domain> [FLAGS]
+awxops site delete <domain> [--no-prompt] [--files] [--db]
+awxops site list [--json]
+awxops site info <domain> [--json]
+awxops site show <domain>
+awxops site edit <domain>
+awxops site enable <domain>
+awxops site disable <domain>
+awxops site cd <domain>                 # Requires `eval "$(awxops shell-init)"`
+awxops site clone <source_domain> <target_domain> [--staging]
+```
+
+**Site Type Flags (Mutually Exclusive):**
+- `--html` : Static HTML site (no PHP, no DB).
+- `--php` : Pure PHP site (no DB).
+- `--mysql` : PHP + MariaDB database + user.
+- `--wp` : Standard WordPress (no page cache; OPcache + optional object cache).
+- `--wpfc` : WordPress + **Nginx FastCGI Page Cache** + **Redis Object Cache** *(Option 1A default: filesystem FastCGI purge via `nginx-helper` / `awxops clean --fastcgi` + PHP `php-redis` Unix socket)*.
+- `--wpredis` : WordOps compatibility flag. On default upstream `nginx.org` builds (which omit `srcache`/`redis2`), maps cleanly to `--wpfc --redis` with a notice; uses Nginx `srcache`+`redis2` only when a module-enabled Nginx repo is explicitly configured.
+- `--wprocket` : WordPress + WP-Rocket compatible Nginx rules.
+- `--wpce` : WordPress + Cache Enabler compatible Nginx rules.
+- `--wpsc` : WordPress + WP Super Cache compatible Nginx rules.
+- `--wpsubdir` / `--wpsubdomain` : WordPress Multisite (subdirectory or subdomain).
+- `--proxy=<host:port>` : Reverse proxy vhost (e.g., Node/Rust/Go app on `127.0.0.1:3000`).
+- `--alias=<target_domain>` : 301 redirect alias to an existing site.
+
+**PHP, Cache & Isolation Modifiers:**
+- `--php82` / `--php83` / `--php84` (or `--php=8.3`)
+- `--pool=<isolated|shared>` : Isolated Linux user + dedicated `ondemand` pool (default) vs shared pool for ultra-dense multi-site.
+- `--pm=<ondemand|dynamic>` : Override pool process manager.
+- `--woo` : Apply WooCommerce profile (`memory_limit=256M`, cart/checkout cache bypasses).
+- `--redis` : Add Redis Object Cache alongside `--wpfc` (best combo: FastCGI HTML cache + Redis DB object cache!).
+- `--cache=<on|off>` : Convenience alias on `site update` for switching between `--wpfc` (`on`) and `--wp` (`off`), while keeping WordOps's `site update <domain> --wpfc` / `--wp` as the primary syntax.
+- `--cache-valid=<200_ttl,301_404_ttl>` : Override per-site FastCGI cache TTLs (e.g., `1h,10m`); global `inactive` is set via `awxops stack tune --cache-valid=...`.
+- `--cache-storage=<disk|tmpfs>` : FastCGI cache backend override (default: `disk` at `/var/cache/nginx`).
+
+**SSL & Security Flags:**
+- `-le` / `--letsencrypt` : Issue Let's Encrypt TLS cert (`www` + apex SANs) via HTTP-01 (`--force` forces reissue).
+- `--letsencrypt=wildcard` / `--le=wildcard` : Issue wildcard cert via DNS-01 (`--dns=dns_cf`, etc.).
+- `--le=purge` / `--le=clean` : Remove Let's Encrypt cert & revert vhost cleanly to HTTP.
+- `--hsts` : Enable `Strict-Transport-Security` header.
+- `--xmlrpc=<on|off>` : Default `off` (blocked in Nginx).
+
+**WordPress Provisioning Flags:**
+- `--user=<username>` (default: random or `admin`)
+- `--pass=<password>` (default: cryptographically random 20-char password, stored in `info`)
+- `--email=<email>`
+- `--title=<site_title>`
+- `--prefix=<wp_prefix>` (default: randomized 5-char prefix `wp_<rand>_` or `wp_` when `--wo-compat`)
+- `--vhostonly` : Provision Nginx vhost + DB without installing WP files (for migrations).
+
+---
+
+### 2.3 `awxops clean` (Cache Clearing)
+```text
+awxops clean [FLAGS] [<domain>]
+```
+- `--fastcgi` *(default if no flag given)* : Purge Nginx FastCGI cache (`/var/cache/nginx` or `/var/cache/nginx-tmpfs`, all sites or specific `<domain>`).
+- `--redis` : Flush Redis cache (`FLUSHALL` or site-prefixed keys when `<domain>` is given).
+- `--opcache` : Reset PHP-FPM OPcache cleanly via fastcgi admin socket/endpoint.
+- `--all` : Purge FastCGI + Redis + OPcache.
+
+---
+
+### 2.4 `awxops secure` (Server & Backend Hardening)
+```text
+awxops secure [FLAGS]
+```
+- `--auth <user> <pass>` : Set/update HTTP Basic Auth for the `22222` backend tools vhost.
+- `--port <port>` : Change backend vhost port (default: `22222`).
+- `--ip <cidr[,cidr...]>` : Restrict backend `22222` (and optional SSH) access to allowlisted IPs.
+- `--ssh` : Harden `/etc/ssh/sshd_config.d/99-awxops.conf` (disable root password login, disable `PermitEmptyPasswords`, `MaxAuthTries 3`, `X11Forwarding no`).
+- `--sshport <port>` : Change SSH port and update firewall rules atomically before restarting `sshd`.
+- `--allowpassword` : Keep SSH password authentication enabled during `--ssh` hardening.
+- `--wp-admin [<domain>] [--user=<u_name> --pass=<p_word>] [--off]` : Add/remove optional HTTP Basic Auth gate in front of `wp-login.php` & `/wp-admin/` (excluding `admin-ajax.php`), following `wo secure --auth` syntax.
+- `--wp-audit [<domain>]` : Run WordPress security audit (file permissions, `wp-config.php` `0600`, core checksums, `DISALLOW_FILE_EDIT`).
+
+---
+
+### 2.5 `awxops maintenance`, `info`, `log`, `sync`, `db`, `ssl`, `monitor`, `backup`
+All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` convention:
+- `awxops maintenance [--security-only] [--sync-repos]`: Safe non-interactive `apt update && apt dist-upgrade` (`--force-confold`), `autoremove`, `autoclean`, plus auto-purge old logs; `--sync-repos` refreshes upstream Nginx/PHP/MariaDB/Redis APT GPG keys and source lists (`amd64` & `arm64`).
+- `awxops info [--nginx] [--php] [--mysql] [--redis] [--ram] [--arch] [--json]`: Snapshot of architecture (`amd64`/`arm64`), page size, versions, RAM usage per service, PHP limits, InnoDB pool, cache hit stats.
+- `awxops log show [<domain>] [--nginx] [--php] [--mysql] [--error] [--access] [--lines=100] [--follow]`: Tail or inspect logs cleanly.
+- `awxops sync`: Synchronize SQLite site/SSL state with Nginx vhosts and issued certificates (WordOps `wo sync` parity).
+- `awxops db tune [--apply] [--strict-acid] [--json]`: Analyzes live MariaDB runtime metrics (InnoDB buffer-pool hit rate, tmp disk tables, max connections) and applies hardware-scaled best-practice tuning.
+- `awxops db optimize [<domain>] [--convert-innodb] [--clean-transients] [--json]`: Audits `wp_options` autoload bloat, checks indexes, converts MyISAM -> InnoDB, and runs `mariadb-check --optimize`.
+- `awxops db slowlog [<domain>] [--lines=50]`: Summarizes slowest queries from MariaDB slow query log.
+- `awxops ssl renew [<domain>] [--force]`: Automated renewal entrypoint invoked twice daily by `awxops-ssl-renew.timer` (reloads Nginx atomically when certs renew).
+- `awxops monitor <status|top|daemon|test-alert|audit>`: Live resource dashboard, background watchdog daemon control, and security audit.
+- `awxops backup <create|list|restore> [<domain>] [--dest=<local|s3>]`: Low-I/O `nice -n 19 ionice -c3` DB dump + `zstd` archive.
+- `awxops shell-init`: Outputs a POSIX/bash/zsh shell function (`wo()`/`awxops()`) so `awxops site cd <domain>` can change the parent shell's directory (since a child binary cannot `chdir` its parent shell).
+- `awxops import --from-wordops`: Reads `/var/lib/wo/dbase.db` and adopts existing WordOps sites into `awxops`.
+
+---
+
+## 3. SQLite State Schema (`/var/lib/awxops/awxops.db`)
+
+```sql
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sites (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain          TEXT NOT NULL UNIQUE,
+    slug            TEXT NOT NULL UNIQUE,       -- e.g. example_com
+    site_type       TEXT NOT NULL,              -- html | php | mysql | wp | wpsubdir | wpsubdomain | proxy | alias
+    cache_type        TEXT NOT NULL DEFAULT 'none', -- none | wpfc | wpredis | wprocket | wpce | wpsc
+    cache_valid_200   TEXT,                         -- e.g. "60m" (NULL = inherit global)
+    cache_valid_other TEXT,                         -- e.g. "1m" (NULL = inherit global)
+    object_cache      INTEGER NOT NULL DEFAULT 0,   -- 1 if Redis object cache enabled
+    php_version       TEXT,                         -- e.g. "8.3" or NULL for html/proxy
+    pool_mode         TEXT NOT NULL DEFAULT 'isolated', -- isolated | shared
+    pm_mode           TEXT NOT NULL DEFAULT 'ondemand', -- ondemand | dynamic
+    pm_max_children   INTEGER NOT NULL DEFAULT 6,
+    woo_profile       INTEGER NOT NULL DEFAULT 0,   -- 1 if WooCommerce memory/cache profile active
+    linux_user        TEXT,                         -- e.g. awx_example_com
+    webroot           TEXT NOT NULL,                -- /var/www/example.com/htdocs
+    db_name           TEXT,
+    db_user           TEXT,
+    db_host           TEXT DEFAULT 'localhost',
+    ssl_enabled       INTEGER NOT NULL DEFAULT 0,
+    ssl_provider      TEXT,                         -- letsencrypt | wildcard | custom
+    ssl_expires_at    TEXT,                         -- ISO-8601 timestamp
+    hsts_enabled      INTEGER NOT NULL DEFAULT 0,
+    xmlrpc_enabled    INTEGER NOT NULL DEFAULT 0,
+    wp_admin_auth     INTEGER NOT NULL DEFAULT 0,   -- 1 if HTTP Basic Auth active on wp-admin
+    is_enabled        INTEGER NOT NULL DEFAULT 1,
+    proxy_target      TEXT,
+    alias_target      TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS backups (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id     INTEGER REFERENCES sites(id) ON DELETE CASCADE,
+    dest_type   TEXT NOT NULL,                      -- local | s3
+    location    TEXT NOT NULL,
+    size_bytes  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alerts_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    severity    TEXT NOT NULL,                  -- info | warn | critical
+    category    TEXT NOT NULL,                  -- memory | service | ssl | security | disk
+    message     TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+```
+> **Security Note:** Database passwords are NOT stored in plain text in SQLite unless strictly required for automated backup/migration; if stored for `site info` or `backup`, they live in `/etc/awxops/secrets/<slug>.toml` with `0600` `root:root` permissions (or site-local `.my.cnf` with `0600`).

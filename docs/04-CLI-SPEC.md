@@ -23,6 +23,28 @@
 | `5` | Target resource not found (site/stack/service missing) |
 | `6` | External command failure (`apt-get`, `wp`, `acme.sh`, `systemctl`) |
 
+### `--json` Output Shape
+Success:
+```json
+{ "status": "ok", "data": { }, "warnings": [] }
+```
+Failure (the process exits with the same code as `error.code`):
+```json
+{
+  "status": "error",
+  "error": {
+    "code": 4,
+    "kind": "config_validation_failed",
+    "message": "nginx -t failed for example.com",
+    "detail": "nginx: [emerg] unknown directive ..."
+  },
+  "warnings": []
+}
+```
+- `kind` is a stable snake_case name for the error type (`config_validation_failed`, `oom_risk`, `apt_lock_timeout`, `site_not_found`, …). `message` is for people and may change between releases.
+- With `--dry-run`, `data` holds the plan: `{ "dry_run": true, "plan": [ { "action": "write", "path": "...", "diff": "..." }, { "action": "run", "command": "..." } ] }`.
+- JSON goes to stdout; logs and progress go to stderr, so stdout always parses.
+
 ---
 
 ## 2. Command Reference & Flag Matrix
@@ -42,7 +64,7 @@ awxops stack tune [FLAGS]
 - `--nginx` : Upstream `nginx.org` (or native distro `nginx`) with HTTP/2, HTTP/3 (`quic`), Gzip, and FastCGI cache zones (`--nginx-repo=nginx_org|distro`).
 - `--php` / `--php83` / `--php84` / `--php85` : PHP-FPM (default `8.4`) + common WordPress extensions (`curl, gd, imagick, intl, mbstring, mysql, redis, xml, zip, bcmath, opcache`). Older WordOps flags (`--php74` … `--php82`) still parse, but exit `2` with an end-of-life message.
 - `--mysql` / `--mariadb` : **MariaDB** (preferred SQL engine; `--mysql` kept for WordOps parity) + hardware-scaled `99-awxops.cnf` (NVMe/SSD IOPS & RAM auto-tuned).
-- `--redis` : **Redis** (mandatory core component) configured with Unix socket, `activedefrag`, `save ""` cache discipline, and RAM-scaled `maxmemory` (`--redis-persist` enables RDB/AOF on `>= 2 GB`). Redis can't be left out of the stack.
+- `--redis` : **Redis** (mandatory core component) configured with Unix socket, `activedefrag`, `save ""` cache discipline, and RAM-scaled `maxmemory` (`--redis-persist` enables RDB/AOF on `>= 2 GB`). Redis can't be left out of the stack: `stack remove --redis` and `stack purge --redis` exit `2`. Redis goes only when the whole stack is removed.
 - `--wpcli` : Latest WP-CLI binary (`/usr/local/bin/wp`).
 - `--composer` : PHP Composer.
 - `--ufw` : Configure UFW / `nftables` firewall (ports `22`, `80`, `443`).
@@ -79,9 +101,9 @@ awxops site clone <source_domain> <target_domain> [--staging]
 - `--html` : Static HTML site (no PHP, no DB).
 - `--php` : Pure PHP site (no DB).
 - `--mysql` : PHP + MariaDB database + user.
-- `--wp` : Standard WordPress (no page cache; OPcache + optional object cache).
-- `--wpfc` : WordPress + **Nginx FastCGI Page Cache** + **Redis Object Cache** *(cache purges happen on the filesystem via `nginx-helper` / `awxops clean --fastcgi` + PHP `php-redis` Unix socket)*.
-- `--wpredis` : WordOps compatibility flag. On default upstream `nginx.org` builds (which omit `srcache`/`redis2`), maps cleanly to `--wpfc --redis` with a notice; uses Nginx `srcache`+`redis2` only when a module-enabled Nginx repo is explicitly configured.
+- `--wp` : Standard WordPress (no page cache; OPcache + Redis object cache).
+- `--wpfc` : WordPress + **Nginx FastCGI Page Cache** + **Redis Object Cache**. Edited content is purged automatically through the awxops purge queue (03 §2.6); `awxops clean --fastcgi` purges by hand.
+- `--wpredis` : WordOps compatibility flag. On default upstream `nginx.org` builds (which omit `srcache`/`redis2`), maps to `--wpfc` with a notice; uses Nginx `srcache`+`redis2` only when a module-enabled Nginx repo is explicitly configured.
 - `--wprocket` : WordPress + WP-Rocket compatible Nginx rules.
 - `--wpce` : WordPress + Cache Enabler compatible Nginx rules.
 - `--wpsc` : WordPress + WP Super Cache compatible Nginx rules.
@@ -89,19 +111,21 @@ awxops site clone <source_domain> <target_domain> [--staging]
 - `--proxy=<host:port>` : Reverse proxy vhost (e.g., Node/Rust/Go app on `127.0.0.1:3000`).
 - `--alias=<target_domain>` : 301 redirect alias to an existing site.
 
+Every WordPress type (`--wp`, `--wpfc`, `--wpredis`, `--wprocket`, `--wpce`, `--wpsc`, `--wpsubdir`, `--wpsubdomain`) gets the Redis object cache: the `redis-cache` plugin, pointed at the Unix socket and the site's own Redis database.
+
 **PHP, Cache & Isolation Modifiers:**
 - `--php83` / `--php84` / `--php85` (or `--php=8.4`)
 - `--pool=<isolated|shared>` : Isolated Linux user + dedicated `ondemand` pool (default) vs shared pool for ultra-dense multi-site.
 - `--pm=<ondemand|dynamic>` : Override pool process manager.
 - `--woo` : Apply WooCommerce profile (`memory_limit=256M`, cart/checkout cache bypasses).
-- `--redis` : Add Redis Object Cache alongside `--wpfc` (best combo: FastCGI HTML cache + Redis DB object cache!).
+- `--redis` : Accepted for WordOps scripts. It changes nothing, because every WordPress site already gets the Redis object cache.
 - `--cache=<on|off>` : Convenience alias on `site update` for switching between `--wpfc` (`on`) and `--wp` (`off`), while keeping WordOps's `site update <domain> --wpfc` / `--wp` as the primary syntax.
 - `--cache-valid=<200_ttl,301_404_ttl>` : Override per-site FastCGI cache TTLs (e.g., `1h,10m`); global `inactive` is set via `awxops stack tune --cache-valid=...`.
 - `--cache-storage=<disk|tmpfs>` : FastCGI cache backend override (default: `disk` at `/var/cache/nginx`).
 
 **SSL & Security Flags:**
-- `-le` / `--letsencrypt` : Issue Let's Encrypt TLS cert (`www` + apex SANs) via HTTP-01 (`--force` forces reissue).
-- `--letsencrypt=wildcard` / `--le=wildcard` : Issue wildcard cert via DNS-01 (`--dns=dns_cf`, etc.).
+- `-le` / `--letsencrypt` : Issue Let's Encrypt TLS cert (`www` + apex SANs) via HTTP-01 with the native client (`--force` forces reissue).
+- `--letsencrypt=wildcard` / `--le=wildcard` : Issue wildcard cert via DNS-01. `--dns=dns_cf` uses the native client and the Cloudflare API; any other acme.sh provider name (`--dns=dns_hetzner`, `--dns=dns_aws`, …) installs the pinned `acme.sh` on first use (02 §4.7). Without `--dns`, exits `2`.
 - `--le=purge` / `--le=clean` : Remove Let's Encrypt cert & revert vhost cleanly to HTTP.
 - `--hsts` : Enable `Strict-Transport-Security` header.
 - `--xmlrpc=<on|off>` : Default `off` (blocked in Nginx).
@@ -121,9 +145,10 @@ awxops site clone <source_domain> <target_domain> [--staging]
 ```text
 awxops clean [FLAGS] [<domain>]
 ```
-- `--fastcgi` *(default if no flag given)* : Purge Nginx FastCGI cache (`/var/cache/nginx` or `/var/cache/nginx-tmpfs`, all sites or specific `<domain>`).
+- `--fastcgi` *(default if no flag given)* : Purge Nginx FastCGI cache (`/var/cache/nginx` or `/var/cache/nginx-tmpfs`, all sites or specific `<domain>`). All sites share one cache zone, so a per-domain purge walks the cache and deletes the files whose `KEY:` line names that domain.
+- `--fastcgi --queue <domain>` : Internal. Processes the site's purge queue; started by `awxops-purge@<domain>.service` (03 §2.6).
 - `--redis` : Flush Redis cache (`FLUSHALL`, or `FLUSHDB` on the site's own Redis database when `<domain>` is given).
-- `--opcache` : Reset PHP-FPM OPcache cleanly via fastcgi admin socket/endpoint.
+- `--opcache` : Reset OPcache with a graceful PHP-FPM reload (`systemctl reload php<ver>-fpm`; running requests finish first). Every pool of a PHP version shares one OPcache, so this resets it for all sites on that version; `<domain>` only picks the version.
 - `--all` : Purge FastCGI + Redis + OPcache.
 
 ---
@@ -135,7 +160,7 @@ awxops secure [FLAGS]
 - `--auth <user> <pass>` : Set/update HTTP Basic Auth for the `22222` backend tools vhost.
 - `--port <port>` : Change backend vhost port (default: `22222`).
 - `--ip <cidr[,cidr...]>` : Restrict backend `22222` (and optional SSH) access to allowlisted IPs.
-- `--ssh` : Harden `/etc/ssh/sshd_config.d/99-awxops.conf` (disable root password login, disable `PermitEmptyPasswords`, `MaxAuthTries 3`, `X11Forwarding no`).
+- `--ssh` : Harden `/etc/ssh/sshd_config.d/00-awxops.conf` (03 §7.1; disable root password login, disable `PermitEmptyPasswords`, `MaxAuthTries 3`, `X11Forwarding no`).
 - `--sshport <port>` : Change SSH port and update firewall rules atomically before restarting `sshd`.
 - `--allowpassword` : Keep SSH password authentication enabled during `--ssh` hardening.
 - `--wp-admin [<domain>] [--user=<u_name> --pass=<p_word>] [--off]` : Add/remove optional HTTP Basic Auth gate in front of `wp-login.php` & `/wp-admin/` (excluding `admin-ajax.php`), following `wo secure --auth` syntax.
@@ -177,12 +202,12 @@ CREATE TABLE IF NOT EXISTS sites (
     cache_type        TEXT NOT NULL DEFAULT 'none', -- none | wpfc | wpredis | wprocket | wpce | wpsc
     cache_valid_200   TEXT,                         -- e.g. "24h" (NULL = inherit global)
     cache_valid_other TEXT,                         -- e.g. "1m" (NULL = inherit global)
-    object_cache      INTEGER NOT NULL DEFAULT 0,   -- 1 if Redis object cache enabled
+    object_cache      INTEGER NOT NULL DEFAULT 0,   -- 1 for every WordPress site; 0 for html/php/mysql/proxy/alias
     redis_db          INTEGER UNIQUE,               -- Redis database index 1–63 (NULL for non-WordPress sites)
     php_version       TEXT,                         -- e.g. "8.3" or NULL for html/proxy
     pool_mode         TEXT NOT NULL DEFAULT 'isolated', -- isolated | shared
     pm_mode           TEXT NOT NULL DEFAULT 'ondemand', -- ondemand | dynamic
-    pm_max_children   INTEGER NOT NULL,             -- allocated from the global worker budget (02 §4.1)
+    pm_max_children   INTEGER,                      -- pool size from the global worker budget (02 §4.1); NULL without PHP or in the shared pool
     woo_profile       INTEGER NOT NULL DEFAULT 0,   -- 1 if WooCommerce memory/cache profile active
     linux_user        TEXT,                         -- e.g. awx_example_com
     webroot           TEXT NOT NULL,                -- /var/www/example.com/htdocs
@@ -191,6 +216,8 @@ CREATE TABLE IF NOT EXISTS sites (
     db_host           TEXT DEFAULT 'localhost',
     ssl_enabled       INTEGER NOT NULL DEFAULT 0,
     ssl_provider      TEXT,                         -- letsencrypt | wildcard | custom
+    ssl_client        TEXT,                         -- native | acme_sh (NULL for custom certs)
+    dns_provider      TEXT,                         -- e.g. dns_cf; NULL for HTTP-01
     ssl_expires_at    TEXT,                         -- ISO-8601 timestamp
     hsts_enabled      INTEGER NOT NULL DEFAULT 0,
     xmlrpc_enabled    INTEGER NOT NULL DEFAULT 0,

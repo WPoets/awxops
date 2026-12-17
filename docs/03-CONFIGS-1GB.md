@@ -52,6 +52,37 @@ MaxRetentionSec=14day
 Compress=yes
 ```
 
+### 1.4 ZRAM & Swapfile
+`awxops` ships its own zram unit instead of depending on `systemd-zram-generator`, which isn't installed everywhere. `/etc/systemd/system/awxops-zram.service`:
+```ini
+[Unit]
+Description=awxops zram swap
+After=local-fs.target
+Before=swap.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/sbin/modprobe zram num_devices=1
+ExecStart=/bin/sh -c 'echo zstd > /sys/block/zram0/comp_algorithm && echo {{ zram_size }} > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0'
+ExecStop=/bin/sh -c 'swapoff /dev/zram0 && echo 1 > /sys/block/zram0/reset'
+
+[Install]
+WantedBy=swap.target
+```
+The swapfile is created with `fallocate` (or `dd` where the filesystem doesn't support it), set to `0600`, formatted with `mkswap`, and added to `/etc/fstab`:
+```text
+/swapfile none swap sw,pri=10 0 0
+```
+If `modprobe zram` fails, the zram unit isn't installed and the swapfile grows from `1.5G` to `2G` instead (07 §2.2).
+
+### 1.5 Transparent Huge Pages (`/etc/tmpfiles.d/awxops-thp.conf`)
+THP causes latency spikes and memory bloat in Redis and MariaDB:
+```text
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - never
+w /sys/kernel/mm/transparent_hugepage/defrag  - - - - never
+```
+
 ---
 
 ## 2. Nginx Best-Practice Configuration
@@ -66,7 +97,7 @@ pid /run/nginx.pid;
 include /etc/nginx/modules-enabled/*.conf;
 
 events {
-    worker_connections 2048;            # Sufficient for 1 vCPU without wasting slab memory
+    worker_connections {{ nginx_worker_connections }};  # 2048 at 1 GB: enough for 1 vCPU without wasting slab memory (tiers in 06)
     multi_accept on;
     use epoll;
 }
@@ -87,7 +118,7 @@ http {
     large_client_header_buffers 4 8k;
 
     # File descriptor cache (huge speedup for static WordPress assets)
-    open_file_cache max=5000 inactive=30s;
+    open_file_cache max={{ open_file_cache_max }} inactive=30s;   # 5000 at 1 GB
     open_file_cache_valid 60s;
     open_file_cache_min_uses 2;
     open_file_cache_errors on;
@@ -113,8 +144,7 @@ http {
 
     # Global Rate Limiting Zones (Brute-force & flood protection)
     limit_req_zone $binary_remote_addr zone=wp_login:10m rate=1r/s;
-    limit_req_zone $binary_remote_addr zone=wp_xmlrpc:5m rate=1r/m;
-    limit_conn_zone $binary_remote_addr zone=addr_conn:10m;
+    limit_req_zone $binary_remote_addr zone=wp_xmlrpc:5m rate=1r/m;   # used only by sites with --xmlrpc=on
 
     # FastCGI Cache Zone (Default: SSD /var/cache/nginx + Linux Page Cache; max_size=256m on 1GB)
     # Optional `--cache-storage=tmpfs` uses dedicated /var/cache/nginx-tmpfs systemd mount (never /var/run!)
@@ -154,12 +184,14 @@ add_header X-Frame-Options "SAMEORIGIN" always;
 add_header X-Content-Type-Options "nosniff" always;
 add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
-# HSTS added conditionally when --hsts or SSL is active:
-# add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+# Per-site values come from variables the vhost sets (§2.5). Nginx skips a header whose value is empty,
+# so one shared snippet serves sites with and without HSTS or HTTP/3.
+add_header Strict-Transport-Security $awx_hsts always;   # "max-age=31536000; includeSubDomains" with --hsts, else ""
+add_header Alt-Svc $awx_alt_svc always;                  # 'h3=":443"; ma=86400' on SSL sites, else ""
 ```
 
 ### 2.3 WordPress FastCGI Cache Rules (`/etc/nginx/common/wpfc.conf`)
-Combines WordOps + SpinupWP + WooCommerce bypass rules:
+Combines WordOps + SpinupWP + WooCommerce bypass rules. Like every file in `common/`, it is shared by all sites and reads per-site values (`$awx_php_sock`) from the vhost (§2.5):
 ```nginx
 set $skip_cache 0;
 
@@ -186,11 +218,11 @@ location ~ \.php$ {
     include fastcgi_params;
     fastcgi_index index.php;
     fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-    fastcgi_pass unix:/run/php/php{{ php_version }}-fpm-{{ site_slug }}.sock;
+    fastcgi_pass $awx_php_sock;                 # set per site in the vhost (§2.5)
 
     # FastCGI Cache Directives
     fastcgi_cache WORDPRESS;
-    fastcgi_cache_valid 200 301 302 24h;        # nginx-helper purges edited posts, so long-lived is safe
+    fastcgi_cache_valid 200 301 302 24h;        # edited content is purged through the awxops queue (§2.6), so long-lived is safe
     fastcgi_cache_valid 404 1m;
     fastcgi_cache_bypass $skip_cache;
     fastcgi_no_cache $skip_cache;
@@ -207,7 +239,7 @@ location ~ \.php$ {
 > **Tracking parameters:** the two `map` blocks in `nginx.conf` (§2.1) let requests with only `?utm_*=`, `?fbclid=`, `?gclid=` or `?msclkid=` hit the cache. A URL with any other argument still bypasses the cache. Trade-off: plugins that read UTM values server-side won't see them on cached hits (JavaScript analytics are unaffected).
 
 ### 2.4 WordPress Hardening Rules (`/etc/nginx/common/wp-security.conf`)
-Included in every WordPress site vhost:
+Included in every WordPress site vhost, **before** `wpfc.conf`. Nginx uses the first regex location that matches, in file order, so these rules must come first; otherwise `location ~ \.php$` would run `wp-config.php` and `uploads/*.php` instead of denying them (§2.5):
 ```nginx
 # Block dotfiles except ACME /.well-known/
 location ~ /\.(?!well-known).* {
@@ -234,7 +266,7 @@ location = /wp-login.php {
     limit_req_status 429;
     include fastcgi_params;
     fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-    fastcgi_pass unix:/run/php/php{{ php_version }}-fpm-{{ site_slug }}.sock;
+    fastcgi_pass $awx_php_sock;                 # set per site in the vhost (§2.5)
     include /etc/nginx/snippets/security-headers.conf;
 }
 
@@ -247,13 +279,92 @@ location = /xmlrpc.php {
 
 # Static asset caching + suppress noisy logs
 location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
-    expires 180d;
     access_log off;
     log_not_found off;
     include /etc/nginx/snippets/security-headers.conf;
-    add_header Cache-Control "public, immutable";
+    add_header Cache-Control "public, max-age=15552000, immutable";   # 180 days; not `expires`, which would add a second Cache-Control
 }
 ```
+
+### 2.5 WordPress Site Vhost (`/etc/nginx/sites-available/<domain>`)
+Rendered from `templates/nginx/sites/vhost-wp.conf`. Example for `--wpfc -le`:
+```nginx
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ domain }} www.{{ domain }};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/{{ domain }}/htdocs;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    listen 443 quic;                  # reuseport lives on the default server, below
+    listen [::]:443 quic;
+    http2 on;
+    http3 on;
+    server_name {{ domain }} www.{{ domain }};
+
+    root /var/www/{{ domain }}/htdocs;
+    index index.php index.html;
+
+    access_log /var/www/{{ domain }}/logs/access.log combined buffer=32k flush=5s;
+    error_log  /var/www/{{ domain }}/logs/error.log warn;
+
+    ssl_certificate     {{ ssl_cert_path }};
+    ssl_certificate_key {{ ssl_key_path }};
+
+    # Per-site values read by the shared snippet and common/ files
+    set $awx_php_sock "unix:/run/php/php{{ php_version }}-fpm-{{ site_slug }}.sock";
+    set $awx_hsts     "{{ hsts_value }}";          # "" unless --hsts
+    set $awx_alt_svc  'h3=":443"; ma=86400';
+
+    include /etc/nginx/snippets/security-headers.conf;
+
+    # Order matters: Nginx uses the first regex location that matches, in file order.
+    include /etc/nginx/common/wp-security.conf;            # 1. deny and rate-limit rules
+    include /etc/nginx/common/wpfc.conf;                   # 2. cache rules + location ~ \.php$
+    include /var/www/{{ domain }}/conf/nginx/*.conf;      # 3. user includes, last
+}
+```
+- **Include order is part of the contract**, and the E2E rule tests (02 §5) check it. User files come last, so a user's regex location can't override the deny rules; user prefix locations (`location /app/`) work as usual.
+- **Without SSL**, the port-80 block carries the whole site (root, variables, includes) and `$awx_alt_svc` is empty.
+- **Older Nginx:** the template follows `nginx -V`, not the release name (02 §4.6). Below 1.25 (distro Nginx on Ubuntu 22.04/24.04 and Debian 12) it renders `listen 443 ssl http2;` and leaves out `http2 on`, `http3 on` and the QUIC `listen` lines. QUIC lines are also left out of any build without `http_v3_module`, and then `$awx_alt_svc` is empty.
+
+The catch-all default server (`/etc/nginx/conf.d/00-default-server.conf`) answers requests for unknown hosts and holds the one `reuseport` that QUIC needs. Nginx allows `reuseport` only once per address and port, so it can't go in the site vhosts:
+```nginx
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    listen 443 quic reuseport default_server;
+    listen [::]:443 quic reuseport default_server;
+    ssl_reject_handshake on;          # no certificate needed; unknown SNI gets a TLS alert
+    return 444;
+}
+```
+
+### 2.6 FastCGI Cache Purging
+PHP can't purge the cache itself: cache files belong to `www-data` in `0700` directories, and `open_basedir` keeps PHP out of `/var/cache/nginx` anyway. So purging is split in two:
+
+1. **The mu-plugin** `wp-content/mu-plugins/awxops-purge.php` (installed on `--wpfc` sites) appends one URL per line to `/var/www/<domain>/tmp/purge.queue` under `flock`, or the single word `ALL`. It queues:
+   - post published, updated, trashed or unpublished: the post's URL, the home page, its category and tag archives, and the feed;
+   - comment approved, edited or deleted: the post's URL;
+   - theme switch, Customizer save, menu change, plugin or core update: `ALL`.
+2. **`awxops-purge@<domain>.path`** watches that file (`PathChanged=`) and starts `awxops-purge@<domain>.service`, which runs `awxops clean --fastcgi --queue <domain>` as root. That command:
+   - renames the queue to `purge.queue.<pid>` so new lines go to a fresh file, then opens it with `O_NOFOLLOW`, refusing anything that isn't a regular file owned by the site user, or is over 1 MB;
+   - uses only the **path** of each URL. The host is always the site's own domain and its `www.` form, so a site can purge only its own pages;
+   - for each path, builds the cache keys (`$scheme$request_method$host$request_path` for `http`/`https`, `GET`/`HEAD`, apex/`www`), takes the `md5` of each, and deletes `<cache_dir>/<last char>/<2 chars before it>/<md5>` (the `levels=1:2` layout);
+   - for `ALL`, walks the cache directory and deletes every file whose `KEY:` header line has this site's host.
+
+Cached pages always have an empty `$clean_args` (pages with real query args aren't cached), which is why the key can be built from the path alone. A URL requested with different percent-encoding from the one WordPress emits isn't purged and expires on its TTL instead.
 
 ---
 
@@ -262,7 +373,7 @@ location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
 ### 3.1 `php.ini` Overrides (`/etc/php/<ver>/fpm/conf.d/99-awxops.ini`)
 ```ini
 [PHP]
-memory_limit = 128M                   ; Hard per-request cap (256M only if --woo flag used)
+memory_limit = 128M                   ; Per-request cap. --woo sites get 256M in their pool (§3.2)
 max_execution_time = 120
 max_input_time = 60
 max_input_vars = 3000
@@ -282,6 +393,8 @@ opcache.max_accelerated_files = 10000
 opcache.revalidate_freq = 60          ; Check timestamps every 60s (cuts stat() syscalls)
 opcache.validate_timestamps = 1
 opcache.save_comments = 1             ; Required by WordPress annotations/REST/WooCommerce
+opcache.validate_permission = 1       ; All pools of one PHP version share this cache: a pool can't run cached scripts it couldn't read
+opcache.restrict_api = /usr/lib/awxops/opcache-api-disabled/   ; never exists, so no site can call opcache_get_status() or opcache_reset()
 opcache.jit = tracing
 opcache.jit_buffer_size = 16M         ; Modest JIT buffer safe for 1GB RAM
 ```
@@ -321,8 +434,33 @@ env[TMPDIR] = /var/www/{{ domain }}/tmp
 ; Block common shell-execution functions. A speed bump, not a sandbox: the per-site Linux user is the real boundary.
 ; WP-CLI is unaffected (it reads the CLI php.ini). A site that needs shell access gets a pool without this line.
 php_admin_value[disable_functions] = exec,passthru,shell_exec,system,popen,proc_open,pcntl_exec,show_source
+
+; --woo sites only:
+; php_admin_value[memory_limit] = 256M
 ```
-> **Note:** For a single-site high-traffic 1 GB server (`--pm=dynamic`), `awxops` switches to `pm = dynamic`, `pm.start_servers = 2`, `pm.min_spare_servers = 1`, `pm.max_spare_servers = 3`, `pm.max_children = 7` to eliminate cold-spawn latency while staying inside the same RAM ceiling.
+> **Note:** For a single-site high-traffic 1 GB server (`--pm=dynamic`), `awxops` switches to `pm = dynamic`, `pm.start_servers = 1`, `pm.min_spare_servers = 1`, `pm.max_spare_servers = 2`, `pm.max_children = 7`. One warm worker cuts cold-spawn latency and raises idle by about 40 MB (to ~366 MB), inside the `< 400 MB` gate; two warm workers would break it. Peak is unchanged.
+
+### 3.3 PHP-FPM Master & systemd Drop-in
+`/etc/php/<ver>/fpm/php-fpm.conf`, rendered whole in place of the distro file:
+```ini
+[global]
+pid = /run/php/php{{ php_version }}-fpm.pid
+error_log = /var/log/php{{ php_version }}-fpm.log
+emergency_restart_threshold = 5
+emergency_restart_interval = 1m
+process_control_timeout = 10s         ; a reload waits at most 10s for running requests (05 §2.2)
+include = /etc/php/{{ php_version }}/fpm/pool.d/*.conf
+```
+The distro's default `www` pool (`pool.d/www.conf`) is removed, because it would spawn workers outside the budget.
+
+`/etc/systemd/system/php<ver>-fpm.service.d/awxops.conf`, on every architecture:
+```ini
+[Service]
+# Cap glibc malloc arenas: cuts RSS fragmentation on multi-core servers (07 §2.2)
+Environment=MALLOC_ARENA_MAX=2
+# If the kernel OOM killer runs anyway, it takes a PHP worker before MariaDB
+OOMScoreAdjust=300
+```
 
 ---
 
@@ -344,7 +482,7 @@ innodb_buffer_pool_size = 128M
 innodb_log_file_size = 32M
 innodb_log_buffer_size = 8M
 innodb_flush_log_at_trx_commit = 2    # Dramatic SSD write speedup, safe for WP (--strict-acid sets 1)
-innodb_flush_method = O_DIRECT        # Avoids double-buffering in OS page cache
+# innodb_flush_method is not set: O_DIRECT is already the Linux default (MariaDB 10.6+), and the variable is deprecated from 11.0
 innodb_io_capacity = 400              # Auto-tuned: 1000 for NVMe, 400 SSD, 200 HDD
 innodb_io_capacity_max = 800
 aria_pagecache_buffer_size = 16M      # MariaDB internal temp-table engine buffer
@@ -371,11 +509,18 @@ long_query_time = 2.0
 slow_query_log_file = /var/log/mysql/mariadb-slow.log
 ```
 
+`/etc/systemd/system/mariadb.service.d/awxops.conf`:
+```ini
+[Service]
+# Cap glibc malloc arenas so RSS stays predictable on multi-core servers (07 §2.2)
+Environment=MALLOC_ARENA_MAX=2
+```
+
 ---
 
-## 5. Redis Cache Configuration (`/etc/redis/redis.conf` override)
+## 5. Redis Cache Configuration (`/etc/redis/awxops.conf`)
 
-A classic WordOps/Redis failure mode on 1 GB RAM is **Redis RDB `BGSAVE` calling `fork()`**, doubling memory usage under copy-on-write and triggering an OOM kill. Since `awxops` uses Redis strictly as a volatile object/page cache:
+A classic WordOps/Redis failure mode on 1 GB RAM is **Redis RDB `BGSAVE` calling `fork()`**, doubling memory usage under copy-on-write and triggering an OOM kill. Since `awxops` uses Redis strictly as a volatile object/page cache, it writes the settings below to `/etc/redis/awxops.conf` and appends `include /etc/redis/awxops.conf` as the last line of the distro `redis.conf`. Redis keeps the last value it reads, so these win:
 ```conf
 # Listen on Unix socket only (faster than TCP 127.0.0.1, zero network exposure)
 port 0
@@ -436,3 +581,79 @@ runuser -u awx_<slug> -- env HOME=/var/www/<domain>/tmp WP_CLI_CACHE_DIR=/var/ww
 - **No `--allow-root`.** WP-CLI refuses to run as root without that flag, so leaving it out turns any code path that forgets to drop privileges into a loud failure instead of a silent root run.
 - **One stuck site can't block the rest.** `timeout 300` ends it, the failure is logged and alerted, and the loop moves on.
 - Under `--pool=shared`, events run as the shared pool's user.
+
+---
+
+## 7. Security Service Configs
+
+### 7.1 SSH (`/etc/ssh/sshd_config.d/00-awxops.conf`, written by `awxops secure --ssh`)
+For most options sshd keeps the **first** value it reads, and it reads `sshd_config.d/*.conf` in name order. The file is named `00-` so it wins over cloud images' `50-cloud-init.conf`, which often sets `PasswordAuthentication yes`.
+```text
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+MaxAuthTries 3
+LoginGraceTime 30
+X11Forwarding no
+```
+- `--allowpassword` leaves out the `PasswordAuthentication no` line.
+- `awxops` refuses to turn off password login unless `root` or a sudo user has a non-empty `authorized_keys`, so it can't lock you out.
+- The file is checked with `sshd -t` before `sshd` is reloaded.
+
+### 7.2 Firewall (UFW)
+```bash
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow {{ ssh_port }}/tcp
+ufw allow 80/tcp
+ufw allow 443/tcp
+ufw allow 443/udp        # HTTP/3
+```
+- Port `22222` opens only when a backend tool is installed, and only for the `secure --ip` allowlist (`ufw allow from <cidr> to any port 22222 proto tcp`).
+- `secure --sshport` adds the new port, reloads `sshd`, checks it is listening, and only then removes the old rule.
+- Fail2Ban bans through its own `nftables` table, separate from UFW's rules, so the two don't interfere.
+
+### 7.3 Fail2Ban (`/etc/fail2ban/jail.d/awxops.conf`)
+```ini
+[DEFAULT]
+banaction = nftables-multiport
+banaction_allports = nftables-allports
+bantime = 1h
+findtime = 10m
+maxretry = 5
+dbpurgeage = 1d
+
+[sshd]
+enabled = true
+port = {{ ssh_port }}
+backend = systemd
+
+[nginx-http-auth]
+enabled = true
+logpath = /var/log/nginx/error.log
+          /var/www/*/logs/error.log
+
+[awxops-wplogin]
+enabled = true
+filter = awxops-wplogin
+port = http,https
+logpath = /var/www/*/logs/access.log
+findtime = 2m
+maxretry = 8
+
+[nginx-botsearch]
+enabled = true
+port = http,https
+logpath = /var/log/nginx/error.log
+          /var/www/*/logs/error.log
+```
+`/etc/fail2ban/filter.d/awxops-wplogin.conf`:
+```ini
+[Definition]
+# A failed WordPress login re-renders the form (200); a successful one redirects (302). 429 = already rate-limited.
+failregex = ^<HOST> \S+ \S+ \[[^\]]+\] "POST /wp-login\.php[^"]*" (?:200|429)
+ignoreregex =
+```
+- `backend = systemd` for `sshd`: Debian 12 and 13 have no `/var/log/auth.log` by default, only the journal. It needs `python3-systemd`, which `--fail2ban` installs.
+- Log globs are expanded when Fail2Ban starts, so `site create` and `site delete` run `fail2ban-client reload`.

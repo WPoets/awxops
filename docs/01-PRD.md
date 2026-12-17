@@ -3,7 +3,7 @@
 **Version:** 1.1 (Draft Spec)  
 **Target Implementation Language:** Rust  
 **Baseline Benchmark:** 1 GB RAM Linux VPS (auto-scales dynamically for 2 GB, 4 GB, 8 GB, 16 GB+ servers)  
-**Target OS:** Ubuntu 22.04/24.04/26.04 LTS, Debian 12 (`x86_64` & `aarch64`)  
+**Target OS:** Ubuntu 22.04/24.04/26.04 LTS, Debian 12/13 (`x86_64` & `aarch64`)  
 **Preferred Database & Cache:** MariaDB (11.8 LTS default; 12.3 LTS supported) + Redis (Mandatory Core Stack)  
 **Compatibility Baseline:** WordOps (`wo`) CLI grammar and workflows  
 
@@ -80,11 +80,11 @@ Target server: **1 vCPU / 1024 MiB RAM / 20+ GB SSD** running 1–3 WordPress si
 | :--- | :--- | :--- | :--- |
 | F1.1 | **OS Preflight & Dynamic RAM/CPU Auto-Scaler** | Partial | Auto-detects exact RAM (`1GB` benchmark up to `16GB+`) & NVMe/SSD IOPS; scales swap/zram, sysctl, Nginx, PHP-FPM, MariaDB, Redis |
 | F1.2 | **`stack install/remove/upgrade/status`** | Yes | Installs upstream Nginx, PHP (8.3/8.4/8.5), **MariaDB** (preferred), **Redis** (mandatory core), WP-CLI, UFW/nftables, ACME |
-| F1.3 | **`site create` (HTML, PHP, MySQL, WP, Proxy, Alias)** | Yes | Supports `--wp`, `--wpfc` (default FastCGI + Redis object cache), `--wpredis` (compat alias or module repo), `--wprocket`, `--wpce`, `--wpsc`, `--wpsubdir`, `--wpsubdomain`; wires Redis Unix socket + a per-site Redis database + system WP-Cron |
+| F1.3 | **`site create` (HTML, PHP, MySQL, WP, Proxy, Alias)** | Yes | Supports `--wp`, `--wpfc` (default FastCGI + Redis object cache), `--wpredis` (compat alias or module repo), `--wprocket`, `--wpce`, `--wpsc`, `--wpsubdir`, `--wpsubdomain`; wires the Redis object cache (every WordPress type) over the Unix socket with a per-site Redis database, automatic FastCGI purging, and system WP-Cron |
 | F1.4 | **PHP-FPM Pool Isolation Options** | No | Per-site Linux user + `pm=ondemand` (`--pool=isolated` default) or shared micro-pool (`--pool=shared`) |
-| F1.5 | **Let's Encrypt SSL (`-le`, wildcard, HSTS, auto-renew)** | Yes | `acme.sh` / Rust ACME client (HTTP-01 & DNS-01), systemd renewal timer + `--le=purge` |
+| F1.5 | **Let's Encrypt SSL (`-le`, wildcard, HSTS, auto-renew)** | Yes | Native Rust ACME client for HTTP-01 and Cloudflare DNS-01; pinned `acme.sh` only for other DNS providers. One systemd renewal timer for both, ARI-aware renewal, `--le=purge` |
 | F1.6 | **Site Lifecycle (`update`, `delete`, `list`, `info`, `enable`, `disable`, `show`, `edit`)** | Yes | Atomic Nginx config validation + rollback + `--json` output |
-| F1.7 | **Cache Management (`clean --fastcgi/--redis/--opcache/--all`)** | Yes | Safe per-site or global FastCGI cache purge + OPcache reset via FPM socket/endpoint |
+| F1.7 | **Cache Management (`clean --fastcgi/--redis/--opcache/--all`)** | Yes | Safe per-site or global FastCGI cache purge (plus automatic purge on content edits, 03 §2.6) + OPcache reset via graceful PHP-FPM reload |
 | F1.8 | **System Maintenance & Info (`maintenance`, `info`, `log`)** | Yes | Non-interactive APT security/dist-upgrade with pre-upgrade config backup |
 | F1.9 | **MariaDB Optimization Suite (`awxops db`)** | No | Version-aware MariaDB tuning (`tune`), MyISAM->InnoDB conversion, `wp_options` autoload audit, transient cleanup (`optimize`) |
 
@@ -114,4 +114,4 @@ Target server: **1 vCPU / 1024 MiB RAM / 20+ GB SSD** running 1–3 WordPress si
 3. **Config Customization Safety**: User edits in `/var/www/<domain>/conf/nginx/*.conf` are preserved across `awxops site update` (like WordOps's `conf/nginx/` include pattern).
 4. **Zero-Surprise Defaults**:
    - Never expose `phpMyAdmin` or `Adminer` publicly by default; require explicit `awxops stack install --adminer` + backend IP/auth protection on port `22222`.
-   - Always test configs (`nginx -t`, `php-fpm -t`, `mariadb --help`/syntax check) before reloading services.
+   - Always validate configs before they go live (`nginx -t`, `php-fpm -t` against a staged copy). MariaDB and Redis have no syntax check, so they are health-checked after restart and rolled back on failure (02 §4.2).

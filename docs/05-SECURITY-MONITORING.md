@@ -1,6 +1,6 @@
 # Security Hardening & Lightweight Monitoring Specification
 
-On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB, Wazuh agent ~150 MB, ClamAV ~900+ MB) defeat the goal of lean WordPress hosting. `awxops` delivers defense-in-depth and real-time observability in **under ~35 MB total** (including `nftables`/Fail2Ban + the native `<10 MB` Rust `awxops-monitor` daemon).
+On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB, Wazuh agent ~150 MB, ClamAV ~900+ MB) defeat the goal of lean WordPress hosting. `awxops` delivers defense-in-depth and real-time observability in **about 30–50 MB total** (Fail2Ban at ~25–35 MB plus the native `<10 MB` Rust `awxops-monitor` daemon; `nftables` rules live in the kernel).
 
 ---
 
@@ -10,6 +10,7 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
 - Default policy: `deny incoming`, `allow outgoing`.
 - Allowed inbound ports by default: `22/tcp` (or custom `--sshport`), `80/tcp`, `443/tcp`, `443/udp` (HTTP/3 QUIC).
 - Backend port `22222/tcp`: **Closed by default** unless `adminer` / `phpmyadmin` / `monitor` web endpoint is explicitly enabled, and strictly gated by **IP allowlist + TLS + HTTP Basic Auth**.
+- The exact UFW rules, Fail2Ban jails and sshd drop-in are in [03 §7](03-CONFIGS-1GB.md).
 
 ### Layer 2: Brute-Force & Scanner Mitigation
 - **Nginx Edge Rate Limiting (`limit_req_zone`)**:
@@ -21,7 +22,7 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
 
 ### Layer 3: OS & Site Isolation
 - Each site created with `--pool=isolated` runs under its own unprivileged Linux user (`awx_<slug>`), preventing cross-site file read/write via PHP.
-- `wp-config.php` forced to `0600` (`awx_<slug>:awx_<slug>`).
+- `wp-config.php` forced to `0600` (`awx_<slug>:awx_<slug>`; under `--pool=shared`, owned by the shared pool's user).
 - Site directories are `2750` (setgid), so files PHP creates inherit group `www-data` and stay readable by Nginx.
 - `php_admin_value[open_basedir]` restricts PHP file access to `/var/www/<domain>/htdocs:/var/www/<domain>/tmp:/usr/share/php`. Shared `/tmp` is excluded; sessions, uploads and temp files use the per-site `tmp/` dir.
 - `disable_functions` blocks the common shell-execution functions (`exec,passthru,shell_exec,system,popen,proc_open,pcntl_exec,show_source`). It is set per pool, so one site can be relaxed alone, and WP-CLI is unaffected (it uses the CLI `php.ini`). Treat it as a speed bump: the per-site Linux user is the real boundary.
@@ -32,7 +33,7 @@ When installing WordPress via WP-CLI, `awxops` automatically configures:
 2. Randomized table prefix (unless `--wo-compat` requests `wp_`).
 3. Strong auto-generated 64-char WP salts.
 4. `wp-content/uploads/*.php` execution blocked in Nginx.
-5. **FastCGI + Redis Object Cache hygiene**: Installs/configures `nginx-helper` (using filesystem FastCGI purge mode for upstream `nginx.org` compatibility) + `redis-cache` pointed at `/run/redis/redis-server.sock`.
+5. **FastCGI + Redis Object Cache hygiene**: Installs the `awxops-purge` mu-plugin on `--wpfc` sites, which queues changed URLs for a root-side purge (03 §2.6), and `redis-cache` on every WordPress site, pointed at `/run/redis/redis-server.sock` and the site's own Redis database.
 6. **System WP-Cron**: Sets `DISABLE_WP_CRON = true` in `wp-config.php` and schedules `wp cron event run --due-now` via `awxops-wpcron.timer`, running as the site's own user, never root (see 03 §6.2).
 
 ---
@@ -59,33 +60,15 @@ Instead of waiting for the Linux kernel OOM killer to kill MariaDB randomly:
 Runs without ClamAV's 1 GB RAM signature database:
 1. **WP Core Integrity**: Checks SHA256 hashes natively, or runs `wp core verify-checksums` as the site user (never with `--allow-root`) per WP site; alerts immediately if core files are modified.
 2. **Suspicious File Detection**: Fast Rust directory walk over `wp-content/uploads/` looking for unexpected `.php` / `.phtml` / `.phar` files, and scanning recently modified `.php` files (<24h) for common webshell signatures (`eval(base64_decode`, `gzinflate(`, `str_rot13(`) with low false-positive reporting.
-3. **Permission Drift Check**: Flags world-writable (`o+w`) files/dirs or readable `wp-config.php` (`> 0640`).
+3. **Permission Drift Check**: Flags world-writable (`o+w`) files/dirs, and any `wp-config.php` whose mode isn't `0600`.
 4. **Auth & Log Anomaly Digest**: Summarizes top blocked scanner IPs, `wp-login.php` 429 bursts, and SSH failed attempts.
 
 ### 2.4 Alerting Channels (`/etc/awxops/config.toml`)
-The `[monitor]` and `[alerts]` sections live inside the canonical `/etc/awxops/config.toml` (full schema in [02-ARCHITECTURE.md](02-ARCHITECTURE.md)):
-```toml
-[monitor]
-enabled = true
-interval_secs = 15
-ram_warn_percent = 82
-ram_critical_percent = 92
-disk_warn_percent = 85
-ssl_warn_days = 14
-auto_relief_php_reload = false          # Opt-in
+Thresholds and channels live in the `[monitor]` and `[alerts]` sections of `/etc/awxops/config.toml`. [02 §4.5](02-ARCHITECTURE.md) owns the keys and defaults; they aren't repeated here, so the two docs can't drift apart.
 
-[alerts]
-cooldown_secs = 1800                    # Prevent alert storms
-
-[alerts.telegram]
-enabled = false
-bot_token_env = "AWXOPS_TG_TOKEN"       # Or stored in 0600 secrets file
-chat_id = ""
-
-[alerts.webhook]
-enabled = false
-url = "https://hooks.example.com/awxops" # Slack / Discord / custom JSON webhook
-```
+- **Thresholds:** RAM warn and critical, disk warn, SSL days left. The PHP-FPM relief action (§2.2) is off by default.
+- **Channels:** Telegram, Slack, a generic JSON webhook (Discord or custom endpoints), and an SMTP relay. Secrets are read from environment variables that the config names, or from a `0600` secrets file.
+- **Storm control:** the same alert isn't repeated within `cooldown_secs`.
 
 ### 2.5 CLI Observability Commands
 - `awxops monitor status` (or `--json`): Current health summary, RAM breakdown per stack service, SSL countdowns, recent alerts.

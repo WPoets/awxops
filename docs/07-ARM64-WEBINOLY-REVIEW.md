@@ -26,7 +26,7 @@ Webinoly is a mature Ubuntu-focused LEMP automation CLI known for tight FastCGI 
    - `awxops secure --wp-admin <domain>` (matching `wo secure --auth` style) adds optional HTTP Basic Auth in front of `wp-login.php` & `/wp-admin/` (excluding `/wp-admin/admin-ajax.php`), a signature Webinoly hardening pattern.
 
 ### Where `awxops` Goes Further Than Webinoly
-- **OS Coverage**: Webinoly restricts support primarily to Ubuntu LTS; `awxops` supports **both Ubuntu 22.04/24.04/26.04 LTS and Debian 12** cleanly.
+- **OS Coverage**: Webinoly restricts support primarily to Ubuntu LTS; `awxops` supports **both Ubuntu 22.04/24.04/26.04 LTS and Debian 12/13** cleanly.
 - **Site Isolation**: Webinoly runs PHP sites under a shared `www-data` user by default; `awxops` supports SpinupWP-style **per-site Linux user isolation (`--pool=isolated`)** out of the box alongside `--pool=shared`.
 - **1 GB RAM Guardrails**: `awxops` enforces strict ZRAM + disk swap, Redis `save ""` (preventing `BGSAVE` OOM), `pm = ondemand` worker budgets, and a `<10 MB` Rust security/telemetry daemon.
 - **Safe Rollback & JSON**: Atomic file swap + `nginx -t` / `php-fpm -t` rollback and native `--json` / `--dry-run` support.
@@ -50,10 +50,10 @@ ARM64 servers (AWS Graviton `t4g.micro` 1 GB, Hetzner `CAX11` Ampere, Oracle Clo
 | Component | Upstream `arm64` APT Source | ARM64-Specific Tuning & Guardrails in `awxops` |
 | :--- | :--- | :--- |
 | **Nginx** | `nginx.org` official repo (`[arch=amd64,arm64]`) or distro `nginx` | Native `arm64` builds include HTTP/2, HTTP/3 (`quic`), and Gzip (no third-party C modules, so no ABI breakage on upgrades; FastCGI purges happen on the filesystem). On multi-core `<= 1 GB` ARM instances, `worker_processes` is explicitly rendered as `min(cores, 2)` (not `auto`). |
-| **PHP (8.3 / 8.4 / 8.5)** | `ppa:ondrej/php` (Ubuntu) / `packages.sury.org/php` (Debian) — full `arm64` support | **OPcache JIT (`aarch64`)**: PHP 8.2+ JIT works on `aarch64`, using `16M` buffer on 1 GB; `awxops` supports `--no-jit` fallback if specific legacy extensions conflict. **glibc arena cap**: sets `MALLOC_ARENA_MAX=2` in PHP-FPM systemd drop-in to reduce multi-core ARM64 RSS fragmentation by ~15–25%. |
+| **PHP (8.3 / 8.4 / 8.5)** | `ppa:ondrej/php` (Ubuntu) / `packages.sury.org/php` (Debian) — full `arm64` support | **OPcache JIT (`aarch64`)**: PHP 8.2+ JIT works on `aarch64`, using `16M` buffer on 1 GB; `awxops` supports `--no-jit` fallback if specific legacy extensions conflict. **glibc arena cap**: sets `MALLOC_ARENA_MAX=2` in PHP-FPM systemd drop-in to reduce multi-core ARM64 RSS fragmentation by ~15–25% (set on every architecture; 03 §3.3). |
 | **MariaDB (11.8 / 12.3 LTS)** | Official `deb.mariadb.org` repo ships native `arm64` builds for Ubuntu and Debian (CI confirms packages exist for each supported release) | **ARM64 Memory & Storage Hygiene**: Sets `MALLOC_ARENA_MAX=2` (or `jemalloc` preload when available) to keep multi-core ARM64 RSS predictable *(omits `innodb_buffer_pool_instances`, removed in MariaDB 10.6+)*. Verifies `O_DIRECT` support on ARM SBC/SD/eMMC storage, falling back cleanly if unsupported. |
 | **Redis (7.x)** | `packages.redis.io/deb` (`arm64`) or Ubuntu/Debian `redis-server` | **Page Size & THP Check**: Checks `getconf PAGESIZE` and disables Transparent Huge Pages (`transparent_hugepage=never`). On `>= 4` ARM64 vCPUs with `>= 4 GB` RAM, sets `io-threads 2` (or `4` on `>= 8` vCPUs). Uses Unix socket `/run/redis/redis-server.sock` identically across `amd64` and `arm64`. |
-| **WP-CLI & ACME** | Official PHAR (`wp`) & `acme.sh` / Rust ACME | Architecture-independent (pure PHP / Rust / POSIX shell). |
+| **WP-CLI & ACME** | Official PHAR (`wp`); native Rust ACME client, plus pinned `acme.sh` for non-Cloudflare DNS-01 | Architecture-independent (pure PHP / Rust / POSIX shell). |
 | **Kernel / ZRAM** | `linux-modules-extra` / `zram` kernel module | **Preflight Check**: Minimal cloud ARM64 kernels (e.g., some container/custom VPS kernels) occasionally omit `zram.ko`. `awxops` tests `modprobe zram` first; if unavailable, it logs a warning and automatically expands the disk `/swapfile` from `1.5G` to `2G` as fallback instead of failing! |
 
 ### 2.3 ARM64 Verification Gate (CI & Test Matrix)

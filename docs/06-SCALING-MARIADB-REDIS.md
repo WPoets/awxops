@@ -10,7 +10,7 @@ Instead of rigid static files, `awxops` uses **continuous formulas bounded by sa
 
 ### Multi-Tier Resource Allocation Matrix
 
-*Memory budgets below are generated from the formulas in the next section. Don't edit them by hand: change the formula.*
+*The buffer pool, `innodb_log_file_size`, Redis `maxmemory` and PHP worker rows are generated from the formulas in the next section; the other rows are tier lookups. Don't edit the generated rows by hand: change the formula.*
 
 | Parameter | **1 GB** *(Benchmark)* | **2 GB** | **4 GB** | **8 GB** | **16 GB+** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -39,7 +39,7 @@ Instead of rigid static files, `awxops` uses **continuous formulas bounded by sa
 
 The profiler (`config/profile.rs`) implements these formulas. A golden test regenerates the table above from the code and fails if the doc and the code disagree. The 16 GB+ column shows values at exactly 16 GB; larger servers keep scaling until the caps.
 
-Settings that aren't memory budgets (`worker_connections`, `max_connections`, `open_file_cache`, OPcache file counts, `io-threads`) are tier lookups: the highest tier at or below the detected RAM.
+Every other row is a tier lookup, using the highest tier at or below the detected RAM: ZRAM and swapfile sizes, Nginx `worker_connections`, `keys_zone`, `max_size` and `open_file_cache`, PHP `memory_limit`, OPcache and JIT sizes, MariaDB `max_connections` and `performance_schema`, and Redis `io-threads`.
 
 For detected RAM `R` (MB):
 
@@ -56,6 +56,7 @@ For detected RAM `R` (MB):
    - `avail_php_mb = R − head_mb − os_mb − redis_mb − mariadb_mb`
    - `global_max_children = floor(avail_php_mb / worker_mb)`, with `worker_mb = 40` (`55` if any WooCommerce site exists).
    - `worker_mb` is PSS (proportional set size): a worker's private memory plus its share of OPcache. That's why OPcache has no separate line.
+6. **Extra PHP versions:** the tables assume one PHP version. Each additional version with active pools runs its own PHP-FPM master and OPcache, so before step 5's division: `avail_php_mb −= (opcache_mb + 30) × (php_versions − 1)`, where `opcache_mb` is the tier's `memory_consumption` and `30` covers the master process and JIT buffer. At 1 GB a second version costs `126 MB`, which is 3 of the 7 workers.
 
 **Worked example (1 GB):** `1024 − 205 (headroom) − 241 (OS) − 70 (Redis) − 192 (MariaDB) = 316 MB` → `7` workers. With all 7 busy, peak is `241 + 70 + 192 + 7 × 40 ≈ 783 MB`, inside the `790 MB` target.
 
@@ -74,7 +75,7 @@ MariaDB is the **first-class preferred database** in `awxops` (MariaDB 11.8 LTS 
 | `bind-address = 127.0.0.1` + `skip-name-resolve = 1` | Localhost only + skip DNS reverse lookups | Eliminates DNS latency on connections and blocks external DB port exposure |
 | `innodb_buffer_pool_size` | Scales `128M` -> `5G+` by RAM tier | Keeps hot WordPress `wp_posts`, `wp_postmeta`, `wp_options` indexes in RAM *(note: `innodb_buffer_pool_instances` is omitted, as MariaDB 10.6+ removed it)* |
 | `innodb_log_file_size` | ~25% of `innodb_buffer_pool_size` (`32M` -> `1G`) | Prevents excessive checkpoint flushing under heavy WooCommerce/import writes |
-| `innodb_flush_method = O_DIRECT` | Direct I/O bypassing OS page cache | Prevents double-caching InnoDB pages in both MariaDB and Linux page cache (vital on 1–4 GB) |
+| `innodb_flush_method` (not set) | Left at the Linux default, `O_DIRECT` (MariaDB 10.6+); the variable is deprecated from 11.0 | Direct I/O avoids double-caching InnoDB pages in both MariaDB and the Linux page cache (vital on 1–4 GB) |
 | `innodb_flush_log_at_trx_commit` | `2` (default LEMP speed) or `1` (`--strict-acid`) | `2` flushes to OS cache per commit and fsyncs once/sec — huge write boost on budget VPS SSDs |
 | `innodb_io_capacity` / `innodb_io_capacity_max` | Auto-detect `/sys/block/*/queue/rotational`: `1000`/`2000` (NVMe), `400`/`800` (SSD), `200`/`400` (HDD) | Matches background flushing speed to real disk IOPS |
 | `performance_schema` | `OFF` on `<= 2 GB`; `ON` on `>= 4 GB` | Saves ~80–120 MB RAM on 1–2 GB servers while enabling deep diagnostics on 4 GB+ |
@@ -84,7 +85,7 @@ MariaDB is the **first-class preferred database** in `awxops` (MariaDB 11.8 LTS 
 | `max_connections` + `thread_cache_size` | `30`/`8` (1 GB) -> `100`/`24` (4 GB) -> `250`/`48` (16 GB) | Prevents per-connection buffer OOM while caching threads for bursts |
 | `query_cache_type = 0`, `query_cache_size = 0` | Disabled across all tiers | Avoids global query-cache mutex bottleneck in modern MariaDB |
 | `character-set-server = utf8mb4`, `collation-server = utf8mb4_unicode_ci` | Full Unicode emoji/multilingual support | Standard requirement for modern WordPress |
-| `slow_query_log = 1`, `long_query_time = 1.5` (or `2.0`) | Always enabled with logrotate | Makes identifying slow plugins/meta queries effortless |
+| `slow_query_log = 1`, `long_query_time = 2.0` | Always enabled with logrotate | Makes identifying slow plugins/meta queries effortless |
 
 ### 2.2 WordPress-Specific MariaDB Optimizations (`awxops db` Subcommands)
 

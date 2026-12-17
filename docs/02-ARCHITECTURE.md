@@ -31,11 +31,12 @@ This document defines the software architecture, crate selections, execution saf
 | Local State DB | `rusqlite` (`bundled`) | Bundles SQLite statically; tracks sites, DBs, PHP versions, SSL state, and WordOps imports |
 | Serialization | `serde`, `serde_json`, `toml` | Handles `--json` CLI output, `/etc/awxops/config.toml`, and monitoring alert payloads |
 | System Telemetry | `sysinfo`, `nix` | Native `/proc` and `statvfs` inspection, Linux user/group creation, `chmod`/`chown`, `rlimit` |
-| Process Execution | `tokio::process` or `std::process::Command` | Safe `apt-get`, `systemctl`, `wp`, `nginx`, `acme.sh` invocations with captured stdout/stderr & timeouts |
+| Process Execution | `tokio::process` or `std::process::Command` | Safe `apt-get`, `systemctl`, `wp`, `nginx`, `acme.sh` (DNS fallback only) invocations with captured stdout/stderr & timeouts |
 | Crypto / Secrets | `rand`, `argon2` / `sha2` | Cryptographically secure DB passwords, WP salts, HTTP Basic Auth (`htpasswd` APR1/bcrypt) |
 | Logging | `tracing`, `tracing-subscriber` | Structured file logs (`/var/log/awxops/awxops.log`) + human-readable stderr |
 | Error Handling | `thiserror`, `anyhow` | Typed domain errors (`ConfigValidationFailed`, `OomRiskWarning`, `AptLockTimeout`) + rich context |
-| HTTP Client (Alerts/ACME) | `reqwest` (`rustls-tls`) | Webhook/Telegram alerts and optional native ACME / Cloudflare API calls without OpenSSL dependency pain |
+| HTTP Client (Alerts/ACME) | `reqwest` (`rustls-tls`) | Webhook/Telegram alerts, ACME and Cloudflare API calls without OpenSSL dependency pain |
+| ACME Client | `instant-acme` | Native RFC 8555 client (HTTP-01, DNS-01) on the same `rustls` stack; see §4.7 |
 | Testing | `assert_cmd`, `predicates`, `tempfile` | Snapshot/golden-file tests for rendered Nginx/PHP/MariaDB configs + CLI integration tests |
 
 ---
@@ -49,13 +50,21 @@ awxops/
 ├── templates/                  # Embedded Askama templates
 │   ├── nginx/
 │   │   ├── nginx.conf.j2
-│   │   ├── conf.d/             # gzip, fastcgi, rate_limit
+│   │   ├── conf.d/             # 00-default-server.conf (catch-all + QUIC reuseport)
 │   │   ├── snippets/           # security-headers.conf (included inside server/location blocks)
 │   │   ├── common/             # wpcommon-php.conf, wpfc.conf, wp-security.conf, locations.conf
 │   │   └── sites/              # vhost-wp.conf, vhost-php.conf, vhost-html.conf, vhost-proxy.conf
 │   ├── php/
 │   │   ├── php.ini.j2
+│   │   ├── php-fpm.conf.j2
 │   │   └── pool.conf.j2
+│   ├── wordpress/
+│   │   └── awxops-purge.php.j2 # mu-plugin that queues changed URLs for purging
+│   ├── fail2ban/
+│   │   ├── awxops.conf.j2      # jails
+│   │   └── awxops-wplogin.conf.j2
+│   ├── ssh/
+│   │   └── 00-awxops.conf.j2
 │   ├── mariadb/
 │   │   └── 99-awxops.cnf.j2
 │   ├── redis/
@@ -64,13 +73,20 @@ awxops/
 │   │   └── awxops.j2
 │   ├── sysctl/
 │   │   └── 99-awxops.conf.j2
+│   ├── tmpfiles/
+│   │   └── awxops-thp.conf.j2
 │   └── systemd/
 │       ├── awxops-monitor.service.j2
+│       ├── awxops-purge@.path.j2
+│       ├── awxops-purge@.service.j2
+│       ├── awxops-ssl-renew.service.j2
 │       ├── awxops-ssl-renew.timer.j2
 │       ├── awxops-wpcron.service.j2
 │       ├── awxops-wpcron.timer.j2
-│       ├── var-cache-nginx\x2dtmpfs.mount.j2
-│       └── zram.service.j2
+│       ├── awxops-zram.service.j2
+│       ├── mariadb-awxops.conf.j2      # drop-in: MALLOC_ARENA_MAX
+│       ├── php-fpm-awxops.conf.j2      # drop-in: MALLOC_ARENA_MAX, OOMScoreAdjust
+│       └── var-cache-nginx\x2dtmpfs.mount.j2
 └── src/
     ├── main.rs                 # Entrypoint, root check, `wo` symlink + `-le` argv normalizer
     ├── cli/                    # Clap command definitions (WordOps-compatible)
@@ -129,17 +145,22 @@ While **1 GB RAM** is the minimum benchmark profile, `awxops` never hard-caps la
   - Default mode on `<= 1GB`: **`pm = ondemand`** per site with `pm.process_idle_timeout = 10s`.
   - Every pool's `pm.max_children` comes out of one **global worker budget** (`global_max_children`, defined in [06](06-SCALING-MARIADB-REDIS.md)). The sum across all pools never exceeds it.
   - Allocation: the first site gets the whole budget. Each new site takes a share, and existing pools are rebalanced in the same config transaction (§4.2), with a floor of `2` per site. Example with the 1 GB budget of `7`: 1 site → `7`; 2 sites → `4 + 3`; 3 sites → `3 + 2 + 2`.
-  - `--pool=shared` runs all sites in one pool capped at the full budget (see §4.3 for what that gives up).
+  - `--pool=shared` puts those sites in one pool, which counts as one participant in the budget (same floor of `2`). On a server with only shared sites it gets the whole budget. Its size is stored in `meta` as `shared_pool_max_children`, and its sites have `pm_max_children = NULL` (see §4.3 for what sharing gives up).
+  - Sites without PHP (`--html`, `--proxy`, `--alias`) take nothing from the budget.
+  - The budget assumes one PHP version. Each extra PHP version with active pools runs its own PHP-FPM master and OPcache, and shrinks the budget ([06](06-SCALING-MARIADB-REDIS.md) §1, step 6).
   - If the budget can't give every site its floor of `2`, `site create` refuses unless `--force`, and suggests `--pool=shared` or a bigger server.
 
 ### 4.2 Transactional File Mutation & Rollback Guard (`util/tx.rs`)
-Every config change uses a RAII `ConfigTransaction`:
-1. Snapshot existing target files into memory or `/var/backups/awxops/tx-<timestamp>/`.
-2. Write rendered templates to `<target>.tmp` with explicit `0644`/`0640` permissions.
-3. Atomically `rename` `<target>.tmp` -> `<target>`.
-4. Run validators (`nginx -t`, `php-fpm<ver> -t`).
-5. On error: restore all backups, reload nothing, return structured error + non-zero exit code.
-6. On success: reload affected `systemd` units cleanly (`systemctl reload nginx`).
+Every config change uses a RAII `ConfigTransaction`. Live files aren't touched until the whole new set has passed validation:
+1. **Snapshot** the current target files into `/var/backups/awxops/tx-<timestamp>/`.
+2. **Stage** a copy of each affected config tree (`/etc/nginx`, `/etc/php/<ver>/fpm`) under `/var/lib/awxops/stage/tx-<timestamp>/`, with the rendered files applied.
+3. **Validate** the staged tree in a private mount namespace: `unshare(CLONE_NEWNS)`, bind-mount the staged tree over the real path, then run `nginx -t` or `php-fpm<ver> -t`. Includes keep their absolute paths, so nothing is rewritten, and the live system never sees the staged files. On failure: stop, exit `4`, live files unchanged.
+4. **Swap**: write each file to a hidden temp name next to its target (`.<name>.awxops-tmp`, explicit `0644`/`0640`, `fsync`), then `rename(2)` it over the target. Hidden names keep half-written files out of include globs such as `sites-enabled/*`.
+5. **Reload** the affected units (`systemctl reload nginx`, `systemctl reload php<ver>-fpm`).
+6. **Health check**: the unit is active, and Nginx and PHP-FPM answer a request (the site itself, or `/fpm-ping`).
+7. **On failure in steps 4–6**: restore the snapshot, reload again, and exit `4` with the validator or service output in the error.
+
+MariaDB and Redis have no config syntax check. Their changes skip step 3, restart instead of reload, and must pass `mariadb-admin ping` / `redis-cli -s /run/redis/redis-server.sock ping` within 30 s. Failure restores the snapshot and restarts again.
 
 ### 4.3 Site Isolation Model (SpinupWP-Inspired + 1 GB Friendly)
 - **Isolated Mode (`--pool=isolated`, default for 1–3 sites)**:
@@ -149,6 +170,7 @@ Every config change uses a RAII `ConfigTransaction`:
   - Nginx (`www-data`) can read static assets via group `www-data` (`rx`), while PHP executes strictly as `awx_<slug>` via `/run/php/php<ver>-fpm-<slug>.sock` (`0660`, `awx_<slug>:www-data`).
   - Cross-site lateral compromise (a hacked plugin on Site A reading Site B's `wp-config.php` DB password) is blocked at the OS UID level. The one exception is Redis: all sites share one instance, so a compromised site can read other sites' cached objects (see 06 §3.6).
   - Every WP-CLI call `awxops` makes (install, plugin setup, cron, checksums) runs as `awx_<slug>` via `runuser`. `awxops` never passes `--allow-root`.
+  - All pools of one PHP version share one PHP-FPM master and one OPcache. `opcache.validate_permission = 1` stops a pool from running cached scripts it couldn't read itself, and a blocked `opcache.restrict_api` stops any site from listing or resetting the cache ([03](03-CONFIGS-1GB.md) §3.1).
 - **Shared Micro-Pool Mode (`--pool=shared`)**:
   - Optional flag for hosting 5–15 micro/hobby sites on a single 1 GB VPS where separate PHP-FPM master/socket overhead or OPcache fragmentation must be minimized. `open_basedir` is set per vhost with `fastcgi_param PHP_ADMIN_VALUE "open_basedir=..."`, because one pool can't carry a per-site value.
   - All sites run as one PHP user, so a compromised site can read the others. Use it only for sites you would accept losing together.
@@ -157,9 +179,12 @@ Every config change uses a RAII `ConfigTransaction`:
 ```text
 /etc/awxops/
 ├── config.toml                 # Global tool config, tuning profile, alert endpoints
-└── keys/                       # Encrypted/protected credentials or ACME keys
+├── keys/                       # Protected credentials and the ACME account key (0600)
+└── ssl/<domain>/               # fullchain.pem, key.pem (0600) for every certificate, whichever client issued it
 /var/lib/awxops/
-└── awxops.db                   # SQLite inventory (sites, dbs, php versions, ssl, checksums)
+├── awxops.db                   # SQLite inventory (sites, dbs, php versions, ssl, checksums)
+├── stage/                      # Staged config trees, validated before the swap (§4.2)
+└── acme.sh/                    # Only present once a non-Cloudflare DNS provider is used (§4.7)
 /var/log/awxops/
 ├── awxops.log                  # CLI action audit log
 └── monitor.log                 # Telemetry & security alerts
@@ -171,7 +196,7 @@ Every config change uses a RAII `ConfigTransaction`:
 └── backups/                    # Local staging/pre-update snapshots (optional)
 /etc/nginx/
 ├── nginx.conf
-├── conf.d/                     # Extra http-level config (gzip, rate-limit zones)
+├── conf.d/                     # 00-default-server.conf (catch-all, QUIC reuseport)
 ├── common/                     # Shared WP/PHP/Cache location blocks (wpfc.conf, wp-security.conf)
 ├── snippets/                   # Small includes for server/location blocks (security-headers.conf)
 ├── sites-available/            # Generated site vhosts
@@ -190,8 +215,8 @@ tools_port = 22222
 repo = "nginx_org"              # nginx_org | distro
 branch = "mainline"             # mainline | stable
 cache_storage = "disk"          # disk (/var/cache/nginx) | tmpfs (/var/cache/nginx-tmpfs)
-fastcgi_inactive = "60m"
-fastcgi_valid_200 = "60m"
+fastcgi_inactive = "24h"
+fastcgi_valid_200 = "24h"
 fastcgi_valid_other = "1m"
 
 [php]
@@ -205,6 +230,14 @@ db_heavy = false
 
 [redis]                         # always installed (core stack); no on/off key
 persist = false                 # false -> save "" (pure cache); true -> RDB/AOF (>=2GB)
+
+[ssl]
+email = ""                      # ACME account contact (optional, recommended)
+ca = "letsencrypt"              # letsencrypt | letsencrypt_staging
+renew_before_days = 30          # fallback when the CA offers no ARI renewal window
+
+[ssl.cloudflare]                # native DNS-01 for --dns=dns_cf
+api_token_env = "AWXOPS_CF_TOKEN"   # scoped token: Zone.DNS edit on the site's zone only
 
 [monitor]
 enabled = true
@@ -225,8 +258,53 @@ chat_id = ""
 
 [alerts.webhook]
 enabled = false
-url = ""
+url = ""                        # Slack-compatible, Discord or custom JSON endpoint
+
+[alerts.slack]
+enabled = false
+webhook_url_env = "AWXOPS_SLACK_WEBHOOK"
+
+[alerts.smtp]                   # transactional relay only; no local mail server
+enabled = false
+host = ""
+port = 587
+username = ""
+password_env = "AWXOPS_SMTP_PASSWORD"
+from = ""
+to = ""
 ```
+
+### 4.6 Supported Releases
+
+| Release | Status (Dec 2026) | Distro Nginx | Notes |
+| :--- | :--- | :--- | :--- |
+| Ubuntu 22.04 LTS | Standard support until Apr 2027 | 1.18 | Old `listen ... http2` syntax and no QUIC when `repo = "distro"` |
+| Ubuntu 24.04 LTS | Supported | 1.24 | Old `listen ... http2` syntax and no QUIC when `repo = "distro"` |
+| Ubuntu 26.04 LTS | Supported | detected | |
+| Debian 12 (bookworm) | Oldstable; Debian LTS security until Jun 2028 | 1.22 | Old `listen ... http2` syntax and no QUIC when `repo = "distro"` |
+| Debian 13 (trixie) | Stable | 1.26 | `/tmp` is a RAM-backed `tmpfs` by default on new installs (see below) |
+
+- **Release check:** `awxops` reads `ID`, `VERSION_ID` and `VERSION_CODENAME` from `/etc/os-release`. Any other release fails preflight with exit `4`.
+- **Behaviour comes from detection, not the release name.** Nginx features come from `nginx -v` / `nginx -V` (1.25+ gets `http2 on`; QUIC lines only when `http_v3_module` is built in), PHP and MariaDB features from their reported versions. A new release then mostly needs a CI entry, not code.
+- **APT sources:** upstream repos (`nginx.org`, `packages.sury.org` / Ondřej PPA, `deb.mariadb.org`, `packages.redis.io`) are written as deb822 `/etc/apt/sources.list.d/awxops-<name>.sources` files with `Signed-By:` keyrings in `/etc/apt/keyrings/`, on every release. `apt-key` is never used. The suite is the detected codename.
+- **Debian 13 `/tmp`:** files in `/tmp` use RAM, which matters on 1 GB. PHP already uses each site's on-disk `tmp/` (03 §3.2), and `awxops` keeps its own temporary work (staging, backups, downloads) under `/var/lib/awxops` and `/var/tmp`. It leaves the `/tmp` mount alone, but `awxops info --ram` reports `/tmp` usage so it isn't invisible.
+- **Release upgrades:** after an in-place upgrade (for example Debian 12 → 13), `awxops maintenance --sync-repos` rewrites the upstream sources for the new codename, and `awxops sync` re-renders configs that depend on detected versions.
+
+### 4.7 Certificates (ACME)
+`awxops` issues certificates itself and uses `acme.sh` only where writing provider code isn't worth it:
+
+| Request | Client | Challenge |
+| :--- | :--- | :--- |
+| `-le` / `--letsencrypt` (apex + `www`) | Native (`instant-acme`) | HTTP-01 via `/var/www/<domain>/htdocs/.well-known/acme-challenge/` |
+| `--le=wildcard --dns=dns_cf` | Native | DNS-01 through the Cloudflare API |
+| `--le=wildcard --dns=<any other dns_*>` | `acme.sh` | DNS-01 through that acme.sh provider |
+
+- **Native client:** one account key in `/etc/awxops/keys/acme-account.key`. Errors map straight onto exit codes and the `--json` error shape (04 §1). HTTP-01 challenge files are written as the site user and removed after validation.
+- **acme.sh fallback, installed on first use only.** `awxops` downloads the release tag pinned in the awxops binary and checks it against the SHA-256 also built into the binary; a mismatch aborts with exit `6`. It installs with `--nocron` under `/var/lib/awxops/acme.sh`, and every call passes `--server letsencrypt` (acme.sh otherwise defaults to ZeroSSL). Provider credentials are passed as environment variables read from `/etc/awxops/secrets/dns-<provider>.env` (`0600`).
+- **One output path.** Both clients install certificates into `/etc/awxops/ssl/<domain>/`, so vhosts never care which client issued them.
+- **One renewal path.** `awxops-ssl-renew.timer` runs `awxops ssl renew` twice a day. For native certificates it asks the CA for its ARI renewal window and renews inside it, or `renew_before_days` before expiry if the CA has none; this copes with Let's Encrypt's announced move to shorter certificate lifetimes. acme.sh certificates are renewed by `awxops` calling `acme.sh --renew` from the same command. acme.sh never runs its own cron.
+- **Every renewal reloads Nginx through the transaction guard (§4.2)**, and a failed renewal raises an `ssl` alert.
+- **WordOps import:** certificates under `/etc/letsencrypt/live/<domain>/` are copied into `/etc/awxops/ssl/<domain>/` and kept until their next renewal, which the native client does (or acme.sh, for wildcards on other DNS providers).
 
 ---
 
@@ -237,10 +315,15 @@ Because `awxops` will primarily be built by a coding agent, the implementation m
 1. **Phase-by-Phase Build Order**:
    - **Milestone 1**: CLI skeleton (`clap`), SQLite schema (`rusqlite`), RAM profiler, Askama template rendering, and **golden snapshot tests** verifying exact output of all Nginx/PHP/MariaDB/Redis configs.
    - **Milestone 2**: `os` layer (APT wrapper with `DEBIAN_FRONTEND=noninteractive` + dpkg lock wait, `systemd`, `zram`/swap, `ufw`/`nftables`) + `stack install`.
-   - **Milestone 3**: `site create/update/delete/list/info/enable/disable` + WP-CLI integration + `acme.sh`/ACME SSL.
-   - **Milestone 4**: `clean`, `secure`, `maintenance`, `info`, `log`.
-   - **Milestone 5**: `monitor` daemon + WP security auditor + `backup`/`restore`.
+   - **Milestone 3**: `site create/update/delete/list/info/enable/disable` + WP-CLI integration + ACME SSL with `ssl renew` and its timer + `cron run` and its timer (sites are created with `DISABLE_WP_CRON`, so cron must ship with them) + the FastCGI purge queue + `sync`.
+   - **Milestone 4**: `clean`, `secure`, `maintenance`, `info`, `log`, `db tune/optimize/slowlog`. This completes Phase 1 ([01](01-PRD.md) §5).
+   - **Milestone 5** (Phase 2): `monitor` daemon + alerts + WP security auditor.
+   - **Milestone 6** (Phase 3): `backup`/`restore`, `site clone`, `stack tune`, `import --from-wordops`.
 2. **Test Harness**:
    - **Unit tests**: CLI flag parsing (all WordOps flags), RAM math calculations, password/salt generation, Nginx vhost rendering diffs.
-   - **Containerized E2E Tests**: `systemd`-enabled containers for every supported release (Ubuntu 22.04/24.04/26.04, Debian 12) on **both `linux/amd64` and `linux/arm64`** running `awxops stack install` -> `awxops site create test.local --wpfc` -> `curl` verifying `X-Cache-Status: MISS` then `HIT`, Redis Unix socket connectivity, security headers present on PHP & static responses, and idle memory `< 400 MB` (excluding page cache).
+   - **Containerized E2E Tests**: `systemd`-enabled containers for every supported release (Ubuntu 22.04/24.04/26.04, Debian 12/13) on **both `linux/amd64` and `linux/arm64`** running `awxops stack install` -> `awxops site create test.local --wpfc` -> `curl` verifying `X-Cache-Status: MISS` then `HIT`, Redis Unix socket connectivity, security headers present on PHP & static responses, and idle memory `< 400 MB` (excluding page cache).
    - **WordOps Parity Matrix Tests**: Automated CLI parser tests ensuring every documented WordOps command invocation parses without error.
+   - **Nginx Rule Tests** (E2E): `/wp-config.php`, `/wp-content/uploads/x.php` and `/.env` return `403`; a tracking-only query string (`?utm_source=x`) gets `HIT`; a static asset carries the security headers and exactly one `Cache-Control`.
+   - **Purge Tests** (E2E): editing a post through WP-CLI makes its next request a `MISS`, while another site's cached pages stay `HIT`.
+   - **Upgrade Test**: a Debian 12 server with two sites is `dist-upgrade`d to Debian 13; after `awxops maintenance --sync-repos`, `awxops sync` and `awxops stack tune --profile=auto --apply`, both sites still pass the cache and header checks.
+   - **Rollback Tests**: a deliberately broken template fails validation, exits `4`, and leaves every live file byte-for-byte unchanged.

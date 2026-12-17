@@ -36,7 +36,7 @@ These hold across every doc. If a later detail contradicts one of them, the deta
 
 1. **1 GB is the floor, not the ceiling.** Idle stays under 400 MB and peak under 790 MB on 1 vCPU / 1 GB, with no OOM kills. Larger servers get settings scaled up automatically.
 2. **WordOps grammar.** Commands, flags, and filesystem paths (`/var/www/<domain>/htdocs`) match WordOps unless a doc says otherwise.
-3. **No silent breakage.** Every change follows plan → write temp file → validate (`nginx -t`, `php-fpm -t`) → atomic swap → reload. Anything that fails rolls back.
+3. **No silent breakage.** Every change follows plan → stage a copy → validate the staged copy (`nginx -t`, `php-fpm -t`) → atomic swap → reload → health check. Live files aren't touched until validation passes. Anything that fails rolls back.
 4. **Built for machines too.** Every command supports `--json`, `--dry-run`, and `--yes`, with documented exit codes.
 5. **One binary, native services.** `awxops` itself needs no Python, Docker, or SaaS. Fail2Ban (Python) is the one deliberate exception in the default stack. Services are APT packages managed by systemd.
 
@@ -75,8 +75,19 @@ Settled on 2026-12-15. The docs already reflect these.
 - **Fail2Ban handles brute-force blocking.** "No Python" applies to `awxops` itself, not to everything on the server.
 - **The scaling formulas in 06 are the source of truth.** The tier tables are their output, and a golden test fails if doc and code disagree.
 - **The 1 GB PHP worker budget is 7.** Peak is ~782 MB, so the peak target is under 790 MB.
-- **Supported OS:** Ubuntu 22.04, 24.04 and 26.04 LTS, and Debian 12.
+- **Supported OS:** Ubuntu 22.04, 24.04 and 26.04 LTS, and Debian 12 and 13 (02 §4.6).
 - **The idle RAM gate is `< 400 MB`** everywhere, CI included.
+
+Settled on 2026-12-17:
+
+- **awxops purges the FastCGI cache, not WordPress.** Under per-site isolation PHP can't reach `/var/cache/nginx`, so a small mu-plugin queues changed URLs and a root-side `awxops` unit deletes the cache files (03 §2.6). `nginx-helper` isn't installed.
+- **Every WordPress site gets the Redis object cache**, whatever its cache type. `--redis` on `site create` is accepted for WordOps scripts and changes nothing.
+- **Config is validated before it goes live.** New files are staged in a copy of the config tree and checked in a private mount namespace; only then are they swapped in (02 §4.2).
+- **OPcache is locked down.** All pools of one PHP version share one OPcache, so `opcache.validate_permission = 1` is set and `opcache.restrict_api` is blocked. `clean --opcache` reloads PHP-FPM instead.
+- **The sshd drop-in is `00-awxops.conf`.** sshd keeps the first value it reads, so a `99-` file would lose to cloud images' `50-cloud-init.conf`.
+- **Debian 13 is supported**, alongside Debian 12. Release-specific behaviour comes from detection, not from the release name (02 §4.6).
+- **ACME is native, with acme.sh as a fallback.** `awxops` issues HTTP-01 and Cloudflare DNS-01 certificates itself. Only a wildcard request for another DNS provider (`--dns=dns_*`) installs `acme.sh`, pinned and checksummed, with awxops still owning renewals (02 §4.7).
+- **Shared Nginx files stay shared.** `common/*.conf` and the security-headers snippet read per-site values (PHP socket, HSTS, `Alt-Svc`) from variables the vhost sets (03 §2.5).
 
 ## Out of scope (v1)
 

@@ -190,8 +190,8 @@ tools_port = 22222
 repo = "nginx_org"              # nginx_org | distro
 branch = "mainline"             # mainline | stable
 cache_storage = "disk"          # disk (/var/cache/nginx) | tmpfs (/var/cache/nginx-tmpfs)
-fastcgi_inactive = "60m"
-fastcgi_valid_200 = "60m"
+fastcgi_inactive = "24h"
+fastcgi_valid_200 = "24h"
 fastcgi_valid_other = "1m"
 
 [php]

@@ -175,7 +175,7 @@ CREATE TABLE IF NOT EXISTS sites (
     slug            TEXT NOT NULL UNIQUE,       -- e.g. example_com
     site_type       TEXT NOT NULL,              -- html | php | mysql | wp | wpsubdir | wpsubdomain | proxy | alias
     cache_type        TEXT NOT NULL DEFAULT 'none', -- none | wpfc | wpredis | wprocket | wpce | wpsc
-    cache_valid_200   TEXT,                         -- e.g. "60m" (NULL = inherit global)
+    cache_valid_200   TEXT,                         -- e.g. "24h" (NULL = inherit global)
     cache_valid_other TEXT,                         -- e.g. "1m" (NULL = inherit global)
     object_cache      INTEGER NOT NULL DEFAULT 0,   -- 1 if Redis object cache enabled
     redis_db          INTEGER UNIQUE,               -- Redis database index 1–63 (NULL for non-WordPress sites)

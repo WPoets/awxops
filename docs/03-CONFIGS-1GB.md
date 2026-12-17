@@ -190,7 +190,7 @@ location ~ \.php$ {
 
     # FastCGI Cache Directives
     fastcgi_cache WORDPRESS;
-    fastcgi_cache_valid 200 301 302 60m;
+    fastcgi_cache_valid 200 301 302 24h;        # nginx-helper purges edited posts, so long-lived is safe
     fastcgi_cache_valid 404 1m;
     fastcgi_cache_bypass $skip_cache;
     fastcgi_no_cache $skip_cache;

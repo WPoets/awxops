@@ -85,6 +85,9 @@ pub struct StackComponentFlags {
     pub phpmyadmin: bool,
 
     #[arg(long)]
+    pub phpredisadmin: bool,
+
+    #[arg(long)]
     pub all: bool,
 }
 
@@ -108,6 +111,7 @@ impl StackComponentFlags {
             || self.monitor
             || self.adminer
             || self.phpmyadmin
+            || self.phpredisadmin
             || self.all
     }
 

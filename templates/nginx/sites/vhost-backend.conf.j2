@@ -34,7 +34,7 @@ server {
     auth_basic_user_file /etc/awxops/htpasswd/22222;
 {%- endif %}
 
-    set $awx_php_sock "unix:/run/php/php{{ php_version }}-fpm-shared.sock";
+    set $awx_php_sock "unix:/run/php/php{{ php_version }}-fpm-22222.sock";
     set $awx_hsts     "";
     set $awx_alt_svc  "";
 

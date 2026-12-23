@@ -18,7 +18,9 @@ use crate::config::profile::{
 use crate::config::{AwxConfig, CONFIG_PATH};
 use crate::db::StateDb;
 use crate::error::{AwxError, Result};
-use crate::os::apt::{apt_install, apt_remove, apt_update, apt_upgrade, sync_upstream_repos};
+use crate::os::apt::{
+    apt_install, apt_install_only_upgrade, apt_remove, apt_update, apt_upgrade, sync_upstream_repos,
+};
 use crate::os::firewall::configure_default_ufw;
 use crate::os::release::{detect_nginx_capabilities, detect_os_release};
 use crate::os::swap::{probe_zram_available, setup_zram_and_swap};
@@ -206,25 +208,30 @@ fn install_stack(
     }
 
     let php_ver = selected_php_version(&flags, &cfg);
-    cfg.php.default_version = php_ver.clone();
-
     let default_bundle = !flags.any_selected();
-    let want_nginx = default_bundle || flags.all || flags.nginx;
-    let want_php = default_bundle
-        || flags.all
+    let full_install = default_bundle || flags.all;
+
+    if full_install {
+        cfg.php.default_version = php_ver.clone();
+    }
+
+    let want_nginx = full_install || flags.nginx;
+    let want_php = full_install
         || flags.php
         || flags.php83
         || flags.php84
         || flags.php85;
-    let want_mariadb = default_bundle || flags.all || flags.mysql;
-    let want_redis = default_bundle || flags.all || flags.redis || want_php;
-    let want_wpcli = default_bundle || flags.all || flags.wpcli;
+    let want_mariadb = full_install || flags.mysql;
+    let want_redis = full_install || flags.redis;
+    let want_wpcli = full_install || flags.wpcli;
     let want_composer = flags.all || flags.composer;
-    let want_ufw = default_bundle || flags.all || flags.ufw;
-    let want_fail2ban = default_bundle || flags.all || flags.fail2ban;
-    let want_monitor = default_bundle || flags.all || flags.monitor;
+    let want_ufw = full_install || flags.ufw;
+    let want_fail2ban = full_install || flags.fail2ban;
+    let want_monitor = full_install || flags.monitor;
     let want_adminer = flags.all || flags.adminer;
     let want_phpmyadmin = flags.phpmyadmin;
+    let want_phpredisadmin = flags.phpredisadmin;
+    let want_backend_tools = want_adminer || want_phpmyadmin || want_phpredisadmin;
 
     let os = detect_os_release().or_else(|e| {
         if global.dry_run {
@@ -263,16 +270,21 @@ fn install_stack(
         },
     );
 
-    let mut packages: Vec<String> = vec![
-        "curl".to_string(),
-        "gnupg2".to_string(),
-        "ca-certificates".to_string(),
-        "lsb-release".to_string(),
-        "zstd".to_string(),
-        "logrotate".to_string(),
-        "unzip".to_string(),
-        "sqlite3".to_string(),
-    ];
+    let mut packages: Vec<String> = Vec::new();
+    if full_install {
+        for base in [
+            "curl",
+            "gnupg2",
+            "ca-certificates",
+            "lsb-release",
+            "zstd",
+            "logrotate",
+            "unzip",
+            "sqlite3",
+        ] {
+            packages.push(base.to_string());
+        }
+    }
     if want_nginx {
         packages.push("nginx".to_string());
     }
@@ -283,6 +295,8 @@ fn install_stack(
         ] {
             packages.push(format!("php{php_ver}-{ext}"));
         }
+    } else if want_composer && !Path::new("/usr/bin/php").exists() {
+        packages.push(format!("php{php_ver}-cli"));
     }
     if want_mariadb {
         packages.push("mariadb-server".to_string());
@@ -300,21 +314,52 @@ fn install_stack(
     }
 
     let mut tx = ConfigTransaction::default_new();
-    stage_all_service_configs(&mut tx, &computed, &cfg, &php_ver)?;
+    if want_nginx {
+        stage_nginx_configs(&mut tx, &computed, &cfg)?;
+    }
+    if want_php {
+        stage_php_configs(&mut tx, &computed, &cfg, &php_ver)?;
+    }
+    if want_mariadb {
+        stage_mariadb_config(&mut tx, &computed)?;
+    }
+    if want_redis {
+        stage_redis_config(&mut tx, &computed, cfg.redis.persist)?;
+    }
 
     if global.dry_run {
         let mut steps = tx.dry_run_steps();
-        steps.insert(
-            0,
-            crate::util::output::PlanStep::Run {
+        if !packages.is_empty() {
+            steps.insert(
+                0,
+                crate::util::output::PlanStep::Run {
+                    command: format!(
+                        "apt-get install -y {} (arch={}, codename={})",
+                        packages.join(" "),
+                        os.apt_arch,
+                        os.codename
+                    ),
+                },
+            );
+        }
+        if want_wpcli {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: "install WP-CLI -> /usr/local/bin/wp".to_string(),
+            });
+        }
+        if want_composer {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: "install Composer -> /usr/local/bin/composer".to_string(),
+            });
+        }
+        if want_backend_tools {
+            steps.push(crate::util::output::PlanStep::Run {
                 command: format!(
-                    "apt-get install -y {} (arch={}, codename={})",
-                    packages.join(" "),
-                    os.apt_arch,
-                    os.codename
+                    "install backend tools on port {} (adminer={}, phpmyadmin={}, phpredisadmin={})",
+                    cfg.general.tools_port, want_adminer, want_phpmyadmin, want_phpredisadmin
                 ),
-            },
-        );
+            });
+        }
         out.print_dry_run(&steps);
         return Ok(());
     }
@@ -325,42 +370,50 @@ fn install_stack(
     fs::create_dir_all("/etc/awxops/ssl")?;
     fs::create_dir_all("/var/log/awxops")?;
     fs::create_dir_all("/var/lib/awxops/shared-tmp")?;
-    cfg.save_to(Path::new(CONFIG_PATH))?;
+    if full_install || flags.nginx_repo.is_some() || flags.redis_persist {
+        cfg.save_to(Path::new(CONFIG_PATH))?;
+    }
     let db = StateDb::open_default()?;
-    db.set_meta("stack_installed", "1")?;
-    db.set_meta("default_php", &php_ver)?;
+    if full_install {
+        db.set_meta("stack_installed", "1")?;
+        db.set_meta("default_php", &php_ver)?;
+    }
 
-    // 2. Sync upstream deb822 APT repos & install packages
-    sync_upstream_repos(&os, &cfg.nginx.repo, &cfg.nginx.branch, false)?;
-    apt_update()?;
-    let pkg_refs: Vec<&str> = packages.iter().map(|s| s.as_str()).collect();
-    apt_install(&pkg_refs)?;
+    // 2. Sync upstream deb822 APT repos & install selected packages
+    if !packages.is_empty() {
+        sync_upstream_repos(&os, &cfg.nginx.repo, &cfg.nginx.branch, false)?;
+        apt_update()?;
+        let pkg_refs: Vec<&str> = packages.iter().map(|s| s.as_str()).collect();
+        apt_install(&pkg_refs)?;
+    }
 
-    // 3. OS Kernel / ZRAM / Swap tuning
-    setup_zram_and_swap(computed.zram_mb, computed.swapfile_mb)?;
+    // 3. OS Kernel / ZRAM / Swap tuning (full install only)
+    if full_install {
+        setup_zram_and_swap(computed.zram_mb, computed.swapfile_mb)?;
 
-    // 4. Write sysctl, journald, THP tmpfiles, logrotate
-    atomic_write_file(
-        Path::new("/etc/sysctl.d/99-awxops.conf"),
-        SysctlTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/systemd/journald.conf.d/99-awxops.conf"),
-        JournaldTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/tmpfiles.d/awxops-thp.conf"),
-        TmpfilesThpTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/logrotate.d/awxops"),
-        LogrotateTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    apply_kernel_configs()?;
+        // 4. Write sysctl, journald, THP tmpfiles, logrotate
+        atomic_write_file(
+            Path::new("/etc/sysctl.d/99-awxops.conf"),
+            SysctlTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        atomic_write_file(
+            Path::new("/etc/systemd/journald.conf.d/99-awxops.conf"),
+            JournaldTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        atomic_write_file(
+            Path::new("/etc/tmpfiles.d/awxops-thp.conf"),
+            TmpfilesThpTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        atomic_write_file(
+            Path::new("/etc/logrotate.d/awxops"),
+            LogrotateTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        apply_kernel_configs()?;
+    }
 
     // 5. Remove distro default PHP www pool and Nginx default site
     if want_php {
@@ -409,19 +462,45 @@ fn install_stack(
     }
 
     // 7. Write systemd drop-ins & core timers/units
-    install_systemd_units(&php_ver, want_monitor)?;
-
-    // 8. Re-stage configs now that nginx/php/mariadb/redis are installed, then validate & swap
-    let mut live_tx = ConfigTransaction::default_new();
-    stage_all_service_configs(&mut live_tx, &computed, &cfg, &php_ver)?;
-    live_tx.remove_file("/etc/nginx/conf.d/default.conf");
-    live_tx.remove_file("/etc/nginx/sites-enabled/default");
-    live_tx.remove_file(format!("/etc/php/{php_ver}/fpm/pool.d/www.conf"));
-    for reload in &mut live_tx.reloads {
-        reload.restart = true;
-        let _ = crate::os::systemd::run_systemctl(&["enable", &reload.unit]);
+    if full_install || want_php || want_mariadb || want_monitor {
+        install_systemd_units_scoped(
+            full_install,
+            want_php.then_some(php_ver.as_str()),
+            want_mariadb,
+            want_monitor,
+        )?;
     }
-    live_tx.commit()?;
+
+    // 8. Re-stage only selected services now that packages are installed, then validate & swap
+    let mut live_tx = ConfigTransaction::default_new();
+    if want_nginx {
+        stage_nginx_configs(&mut live_tx, &computed, &cfg)?;
+        live_tx.remove_file("/etc/nginx/conf.d/default.conf");
+        live_tx.remove_file("/etc/nginx/sites-enabled/default");
+    }
+    if want_php {
+        stage_php_configs(&mut live_tx, &computed, &cfg, &php_ver)?;
+        live_tx.remove_file(format!("/etc/php/{php_ver}/fpm/pool.d/www.conf"));
+        if !full_install {
+            let sites = db.list_sites().unwrap_or_default();
+            if !sites.is_empty() {
+                let _ = rebalance_php_pools_into_tx(&mut live_tx, &db, &sites, &computed, &cfg, true);
+            }
+        }
+    }
+    if want_mariadb {
+        stage_mariadb_config(&mut live_tx, &computed)?;
+    }
+    if want_redis {
+        stage_redis_config(&mut live_tx, &computed, cfg.redis.persist)?;
+    }
+    if !live_tx.ops.is_empty() {
+        for reload in &mut live_tx.reloads {
+            reload.restart = true;
+            let _ = crate::os::systemd::run_systemctl(&["enable", &reload.unit]);
+        }
+        live_tx.commit()?;
+    }
 
     // 9. WP-CLI & Composer
     if want_wpcli {
@@ -455,8 +534,15 @@ fn install_stack(
         enable_now("fail2ban")?;
     }
 
-    if want_adminer || want_phpmyadmin {
-        install_backend_tools(want_adminer, want_phpmyadmin, &cfg, &php_ver)?;
+    if want_backend_tools {
+        install_backend_tools(
+            want_adminer,
+            want_phpmyadmin,
+            want_phpredisadmin,
+            &cfg,
+            &php_ver,
+            out,
+        )?;
     }
 
     if global.json {
@@ -514,26 +600,62 @@ fn remove_stack(
         pkgs.push("fail2ban".to_string());
     }
 
+    let mut removed_paths: Vec<String> = Vec::new();
+    if all || flags.adminer {
+        removed_paths.push("/var/www/22222/htdocs/db/adminer".to_string());
+    }
+    if all || flags.phpmyadmin {
+        removed_paths.push("/var/www/22222/htdocs/db/pma".to_string());
+    }
+    if all || flags.phpredisadmin {
+        removed_paths.push("/var/www/22222/htdocs/cache/redis/phpRedisAdmin".to_string());
+    }
+    if all || flags.wpcli {
+        removed_paths.push("/usr/local/bin/wp".to_string());
+    }
+    if all || flags.composer {
+        removed_paths.push("/usr/local/bin/composer".to_string());
+    }
+
     if global.dry_run {
         let action = if purge { "purge" } else { "remove" };
-        out.print_dry_run(&[crate::util::output::PlanStep::Run {
-            command: format!("apt-get {action} -y {}", pkgs.join(" ")),
-        }]);
+        let mut steps = Vec::new();
+        if !pkgs.is_empty() {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: format!("apt-get {action} -y {}", pkgs.join(" ")),
+            });
+        }
+        for p in &removed_paths {
+            steps.push(crate::util::output::PlanStep::Remove { path: p.clone() });
+        }
+        out.print_dry_run(&steps);
         return Ok(());
     }
 
-    let refs: Vec<&str> = pkgs.iter().map(|s| s.as_str()).collect();
-    apt_remove(&refs, purge)?;
+    if !pkgs.is_empty() {
+        let refs: Vec<&str> = pkgs.iter().map(|s| s.as_str()).collect();
+        apt_remove(&refs, purge)?;
+    }
+    for p in &removed_paths {
+        let path = Path::new(p);
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        } else if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
     if global.json {
         out.print_json_ok(&serde_json::json!({
             "removed": pkgs,
+            "removed_paths": removed_paths,
             "purged": purge
         }));
     } else {
         out.info(format!(
-            "{} packages: {}",
+            "{}: packages={:?}, paths={:?}",
             if purge { "Purged" } else { "Removed" },
-            pkgs.join(", ")
+            pkgs,
+            removed_paths
         ));
     }
     Ok(())
@@ -548,17 +670,134 @@ fn upgrade_stack(
     if !global.dry_run {
         require_root()?;
     }
+
+    let cfg = AwxConfig::load_default_path()?;
+    let php_ver = selected_php_version(&flags, &cfg);
+    let full_upgrade = !flags.any_selected() || flags.all;
+
+    let mut apt_pkgs: Vec<String> = Vec::new();
+    if !full_upgrade {
+        if flags.nginx {
+            apt_pkgs.push("nginx".to_string());
+        }
+        if flags.php || flags.php83 || flags.php84 || flags.php85 {
+            for ext in [
+                "fpm", "cli", "common", "curl", "gd", "imagick", "intl", "mbstring", "mysql",
+                "redis", "xml", "zip", "bcmath", "opcache",
+            ] {
+                apt_pkgs.push(format!("php{php_ver}-{ext}"));
+            }
+        }
+        if flags.mysql {
+            apt_pkgs.push("mariadb-server".to_string());
+            apt_pkgs.push("mariadb-client".to_string());
+        }
+        if flags.redis {
+            apt_pkgs.push("redis-server".to_string());
+        }
+        if flags.ufw {
+            apt_pkgs.push("ufw".to_string());
+        }
+        if flags.fail2ban {
+            apt_pkgs.push("fail2ban".to_string());
+        }
+    }
+
+    let do_wpcli = flags.wpcli || (full_upgrade && Path::new("/usr/local/bin/wp").exists());
+    let do_composer = flags.composer || (full_upgrade && Path::new("/usr/local/bin/composer").exists());
+    let do_backend_tools = flags.adminer || flags.phpmyadmin || flags.phpredisadmin;
+
     if global.dry_run {
-        out.print_dry_run(&[crate::util::output::PlanStep::Run {
-            command: "apt-get update && apt-get dist-upgrade -y".to_string(),
-        }]);
+        let mut steps = Vec::new();
+        if full_upgrade {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: "apt-get update && apt-get dist-upgrade -y".to_string(),
+            });
+        } else if !apt_pkgs.is_empty() {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: format!("apt-get update && apt-get install --only-upgrade -y {}", apt_pkgs.join(" ")),
+            });
+        }
+        if do_wpcli {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: "wp cli update --yes".to_string(),
+            });
+        }
+        if do_composer {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: "composer self-update".to_string(),
+            });
+        }
+        if do_backend_tools {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: "refresh selected backend tools on port 22222".to_string(),
+            });
+        }
+        out.print_dry_run(&steps);
         return Ok(());
     }
-    apt_upgrade(false)?;
+
+    let mut upgraded: Vec<String> = Vec::new();
+    if full_upgrade {
+        apt_upgrade(false)?;
+        upgraded.push("apt:dist-upgrade".to_string());
+    } else if !apt_pkgs.is_empty() {
+        apt_update()?;
+        let refs: Vec<&str> = apt_pkgs.iter().map(|s| s.as_str()).collect();
+        apt_install_only_upgrade(&refs)?;
+        upgraded.extend(apt_pkgs);
+    }
+
+    if do_wpcli {
+        if Path::new("/usr/local/bin/wp").exists() {
+            let _ = Command::new("wp").args(["cli", "update", "--yes"]).status();
+        } else {
+            install_wpcli()?;
+        }
+        upgraded.push("wp-cli".to_string());
+    }
+
+    if do_composer {
+        if Path::new("/usr/local/bin/composer").exists() {
+            let status = Command::new("composer")
+                .arg("self-update")
+                .status()
+                .map_err(|e| AwxError::ExternalCommandFailed {
+                    cmd: "composer self-update".to_string(),
+                    detail: e.to_string(),
+                })?;
+            if !status.success() {
+                return Err(AwxError::ExternalCommandFailed {
+                    cmd: "composer self-update".to_string(),
+                    detail: "Composer self-update failed".to_string(),
+                });
+            }
+        } else {
+            install_composer()?;
+        }
+        upgraded.push("composer".to_string());
+    }
+
+    if do_backend_tools {
+        install_backend_tools(
+            flags.adminer,
+            flags.phpmyadmin,
+            flags.phpredisadmin,
+            &cfg,
+            &php_ver,
+            out,
+        )?;
+        upgraded.push("backend-tools".to_string());
+    }
+
+    if flags.monitor {
+        out.info("To upgrade the awxops binary/monitor itself, run `sudo awxops self-update`.");
+    }
+
     if global.json {
-        out.print_json_ok(&serde_json::json!({ "upgraded": true }));
+        out.print_json_ok(&serde_json::json!({ "upgraded": upgraded }));
     } else {
-        out.info("Stack packages upgraded.");
+        out.info(format!("Upgraded: {}", upgraded.join(", ")));
     }
     Ok(())
 }
@@ -937,56 +1176,71 @@ fn ensure_nginx_tmpfs_mount(computed: &ComputedProfile) -> Result<()> {
     Ok(())
 }
 
-fn install_systemd_units(php_ver: &str, enable_monitor: bool) -> Result<()> {
-    atomic_write_file(
-        Path::new(&format!("/etc/systemd/system/php{php_ver}-fpm.service.d/awxops.conf")),
-        SystemdPhpFpmDropInTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/systemd/system/mariadb.service.d/awxops.conf"),
-        SystemdMariaDbDropInTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/systemd/system/awxops-purge@.path"),
-        SystemdPurgePathTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/systemd/system/awxops-purge@.service"),
-        SystemdPurgeServiceTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/systemd/system/awxops-ssl-renew.service"),
-        SystemdSslRenewServiceTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/systemd/system/awxops-ssl-renew.timer"),
-        SystemdSslRenewTimerTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/systemd/system/awxops-wpcron.service"),
-        SystemdWpCronServiceTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/systemd/system/awxops-wpcron.timer"),
-        SystemdWpCronTimerTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
-    atomic_write_file(
-        Path::new("/etc/systemd/system/awxops-monitor.service"),
-        SystemdMonitorServiceTemplate.render()?.as_bytes(),
-        0o644,
-    )?;
+fn install_systemd_units_scoped(
+    full_install: bool,
+    php_ver: Option<&str>,
+    want_mariadb: bool,
+    enable_monitor: bool,
+) -> Result<()> {
+    if let Some(ver) = php_ver {
+        atomic_write_file(
+            Path::new(&format!("/etc/systemd/system/php{ver}-fpm.service.d/awxops.conf")),
+            SystemdPhpFpmDropInTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+    }
+    if want_mariadb {
+        atomic_write_file(
+            Path::new("/etc/systemd/system/mariadb.service.d/awxops.conf"),
+            SystemdMariaDbDropInTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+    }
+    if full_install {
+        atomic_write_file(
+            Path::new("/etc/systemd/system/awxops-purge@.path"),
+            SystemdPurgePathTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        atomic_write_file(
+            Path::new("/etc/systemd/system/awxops-purge@.service"),
+            SystemdPurgeServiceTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        atomic_write_file(
+            Path::new("/etc/systemd/system/awxops-ssl-renew.service"),
+            SystemdSslRenewServiceTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        atomic_write_file(
+            Path::new("/etc/systemd/system/awxops-ssl-renew.timer"),
+            SystemdSslRenewTimerTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        atomic_write_file(
+            Path::new("/etc/systemd/system/awxops-wpcron.service"),
+            SystemdWpCronServiceTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        atomic_write_file(
+            Path::new("/etc/systemd/system/awxops-wpcron.timer"),
+            SystemdWpCronTimerTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+    }
+    if full_install || enable_monitor {
+        atomic_write_file(
+            Path::new("/etc/systemd/system/awxops-monitor.service"),
+            SystemdMonitorServiceTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+    }
 
     daemon_reload()?;
-    enable_now("awxops-ssl-renew.timer")?;
-    enable_now("awxops-wpcron.timer")?;
+    if full_install {
+        enable_now("awxops-ssl-renew.timer")?;
+        enable_now("awxops-wpcron.timer")?;
+    }
     if enable_monitor {
         enable_now("awxops-monitor.service")?;
     }
@@ -1047,29 +1301,82 @@ fn install_composer() -> Result<()> {
 fn install_backend_tools(
     adminer: bool,
     phpmyadmin: bool,
+    phpredisadmin: bool,
     cfg: &AwxConfig,
     php_ver: &str,
+    out: &mut OutputContext,
 ) -> Result<()> {
     fs::create_dir_all("/var/www/22222/htdocs")?;
     if adminer {
         fs::create_dir_all("/var/www/22222/htdocs/db/adminer")?;
-        let _ = Command::new("curl")
+        let status = Command::new("curl")
             .args([
                 "-fsSL",
                 "https://www.adminer.org/latest.php",
                 "-o",
                 "/var/www/22222/htdocs/db/adminer/index.php",
             ])
-            .status();
+            .status()
+            .map_err(|e| AwxError::ExternalCommandFailed {
+                cmd: "curl adminer".to_string(),
+                detail: e.to_string(),
+            })?;
+        if !status.success() {
+            return Err(AwxError::ExternalCommandFailed {
+                cmd: "curl adminer".to_string(),
+                detail: "Failed to download Adminer".to_string(),
+            });
+        }
     }
     if phpmyadmin {
         fs::create_dir_all("/var/www/22222/htdocs/db/pma")?;
-        let _ = Command::new("sh")
+        let status = Command::new("sh")
             .args([
                 "-c",
                 "curl -fsSL https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-all-languages.tar.gz | tar xz --strip-components=1 -C /var/www/22222/htdocs/db/pma",
             ])
-            .status();
+            .status()
+            .map_err(|e| AwxError::ExternalCommandFailed {
+                cmd: "install phpmyadmin".to_string(),
+                detail: e.to_string(),
+            })?;
+        if !status.success() {
+            return Err(AwxError::ExternalCommandFailed {
+                cmd: "install phpmyadmin".to_string(),
+                detail: "Failed to download/extract phpMyAdmin".to_string(),
+            });
+        }
+    }
+    if phpredisadmin {
+        install_phpredisadmin()?;
+    }
+
+    let _ = crate::os::users::chown_recursive(Path::new("/var/www/22222/htdocs"), "www-data", "www-data");
+
+    // Dedicated ondemand PHP-FPM pool for port 22222 backend tools (0 idle workers)
+    let pool_22222 = format!(
+        "[awxops-22222]\n\
+         user = www-data\n\
+         group = www-data\n\
+         listen = /run/php/php{php_ver}-fpm-22222.sock\n\
+         listen.owner = www-data\n\
+         listen.group = www-data\n\
+         listen.mode = 0660\n\
+         pm = ondemand\n\
+         pm.max_children = 2\n\
+         pm.process_idle_timeout = 10s\n\
+         pm.max_requests = 200\n\
+         php_admin_value[open_basedir] = /var/www/22222/htdocs:/var/lib/awxops/shared-tmp:/usr/share/php:/run/redis\n\
+         php_admin_value[session.save_path] = /var/lib/awxops/shared-tmp\n\
+         php_admin_value[upload_tmp_dir] = /var/lib/awxops/shared-tmp\n"
+    );
+
+    let auth_enabled = Path::new("/etc/awxops/htpasswd/22222").exists();
+    if !auth_enabled {
+        out.warn(format!(
+            "Backend port {} has no HTTP Basic Auth yet; run `sudo awxops secure --auth <user> <pass>` and `sudo awxops secure --ip <cidr>` before exposing it.",
+            cfg.general.tools_port
+        ));
     }
 
     let caps = detect_nginx_capabilities();
@@ -1081,11 +1388,18 @@ fn install_backend_tools(
         ssl_cert_path: String::new(),
         ssl_key_path: String::new(),
         allow_ips: Vec::new(),
-        auth_enabled: Path::new("/etc/awxops/htpasswd/22222").exists(),
+        auth_enabled,
     }
     .render()?;
 
     let mut tx = ConfigTransaction::default_new();
+    tx.write_file(
+        format!("/etc/php/{php_ver}/fpm/pool.d/22222.conf"),
+        pool_22222,
+        0o644,
+    );
+    tx.add_validator(ValidationTarget::PhpFpm(php_ver.to_string()));
+    tx.add_reload(format!("php{php_ver}-fpm.service"), false);
     tx.write_file("/etc/nginx/sites-available/22222", vhost, 0o644);
     tx.symlink(
         "/etc/nginx/sites-available/22222",
@@ -1094,6 +1408,81 @@ fn install_backend_tools(
     tx.add_validator(ValidationTarget::Nginx);
     tx.add_reload("nginx.service", false);
     tx.commit()?;
+    Ok(())
+}
+
+fn install_phpredisadmin() -> Result<()> {
+    let dir = "/var/www/22222/htdocs/cache/redis/phpRedisAdmin";
+    fs::create_dir_all(format!("{dir}/vendor/predis"))?;
+    let pra_status = Command::new("sh")
+        .args([
+            "-c",
+            &format!(
+                "curl -fsSL https://github.com/erikdubbelboer/phpRedisAdmin/archive/refs/tags/v1.29.0.tar.gz | tar xz --strip-components=1 -C {dir}"
+            ),
+        ])
+        .status()
+        .map_err(|e| AwxError::ExternalCommandFailed {
+            cmd: "install phpRedisAdmin".to_string(),
+            detail: e.to_string(),
+        })?;
+    if !pra_status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: "install phpRedisAdmin".to_string(),
+            detail: "Failed to download/extract phpRedisAdmin".to_string(),
+        });
+    }
+
+    let predis_status = Command::new("sh")
+        .args([
+            "-c",
+            &format!(
+                "curl -fsSL https://github.com/predis/predis/archive/refs/tags/v3.8.2.tar.gz | tar xz --strip-components=1 -C {dir}/vendor/predis"
+            ),
+        ])
+        .status()
+        .map_err(|e| AwxError::ExternalCommandFailed {
+            cmd: "install predis".to_string(),
+            detail: e.to_string(),
+        })?;
+    if !predis_status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: "install predis".to_string(),
+            detail: "Failed to download/extract predis".to_string(),
+        });
+    }
+
+    let autoload = "<?php\nrequire_once __DIR__ . '/predis/src/Autoloader.php';\nPredis\\Autoloader::register();\n";
+    atomic_write_file(
+        Path::new(&format!("{dir}/vendor/autoload.php")),
+        autoload.as_bytes(),
+        0o644,
+    )?;
+
+    let config_inc = r#"<?php
+$config = array(
+  'servers' => array(
+    array(
+      'name'      => 'awxops-local-redis',
+      'scheme'    => 'unix',
+      'path'      => '/run/redis/redis-server.sock',
+      'databases' => 64,
+      'filter'    => '*',
+      'hide'      => false,
+    ),
+  ),
+  'seperator' => ':',
+  'showEmptyNamespaceAsKey' => false,
+  'hideEmptyDBs' => true,
+  'allow_no_auth' => true,
+  'cookie_auth' => false,
+);
+"#;
+    atomic_write_file(
+        Path::new(&format!("{dir}/includes/config.inc.php")),
+        config_inc.as_bytes(),
+        0o640,
+    )?;
     Ok(())
 }
 

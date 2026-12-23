@@ -79,6 +79,10 @@ awxops stack install --dry-run
 # 2. Install Nginx + PHP-FPM 8.4 + MariaDB + Redis + WP-CLI + UFW + Fail2Ban + Monitor
 sudo awxops stack install --yes
 
+# Optional components (Composer, Adminer, phpMyAdmin, phpRedisAdmin behind port 22222)
+sudo awxops stack install --composer --yes
+sudo awxops stack install --adminer --phpredisadmin --yes
+
 # 3. Create a WordPress site with FastCGI page cache, Redis object cache, and Let's Encrypt SSL
 sudo awxops site create example.com --wpfc -le --hsts
 

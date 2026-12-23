@@ -108,6 +108,51 @@ fn dry_run_self_update_outputs_valid_json_plan() {
 }
 
 #[test]
+fn dry_run_scoped_stack_install_and_upgrade() {
+    let out_composer = awxops()
+        .args(["stack", "install", "--composer", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(out_composer.status.success());
+    let v_comp: serde_json::Value = serde_json::from_slice(&out_composer.stdout).unwrap();
+    let plan_comp = v_comp["data"]["plan"].as_array().unwrap();
+    assert!(plan_comp
+        .iter()
+        .any(|p| p["command"].as_str().is_some_and(|c| c.contains("Composer"))));
+    assert!(!plan_comp
+        .iter()
+        .any(|p| p["path"].as_str().is_some_and(|s| s.contains("nginx.conf"))));
+
+    let out_pra = awxops()
+        .args(["stack", "install", "--phpredisadmin", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(out_pra.status.success());
+    let v_pra: serde_json::Value = serde_json::from_slice(&out_pra.stdout).unwrap();
+    assert!(v_pra["data"]["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("phpredisadmin=true"))));
+
+    let out_upg = awxops()
+        .args(["stack", "upgrade", "--nginx", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(out_upg.status.success());
+    let v_upg: serde_json::Value = serde_json::from_slice(&out_upg.stdout).unwrap();
+    assert!(v_upg["data"]["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("--only-upgrade -y nginx"))));
+}
+
+#[test]
 fn dry_run_tune_profiles_and_cache_valid() {
     for prof in ["1gb", "2gb", "4gb", "8gb", "16gb"] {
         let out = awxops()

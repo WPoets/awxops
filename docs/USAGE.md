@@ -81,6 +81,14 @@ awxops stack install --dry-run --json
 # Install default stack: Nginx, PHP 8.4, MariaDB, Redis, WP-CLI, UFW, Fail2Ban, Monitor, ZRAM + swap
 sudo awxops stack install --yes
 
+# Install optional or individual components cleanly
+sudo awxops stack install --composer --yes
+sudo awxops stack install --adminer --phpredisadmin --yes
+
+# Upgrade individual components (or run full stack upgrade)
+sudo awxops stack upgrade --nginx --yes
+sudo awxops stack upgrade --composer --wpcli --yes
+
 # Check service health and memory usage
 awxops stack status
 

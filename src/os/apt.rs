@@ -82,6 +82,24 @@ pub fn apt_install(packages: &[&str]) -> Result<()> {
     run_apt(&args)
 }
 
+pub fn apt_install_only_upgrade(packages: &[&str]) -> Result<()> {
+    if packages.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec![
+        "install",
+        "--only-upgrade",
+        "-y",
+        "-q",
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+    ];
+    args.extend_from_slice(packages);
+    run_apt(&args)
+}
+
 pub fn apt_remove(packages: &[&str], purge: bool) -> Result<()> {
     if packages.is_empty() {
         return Ok(());

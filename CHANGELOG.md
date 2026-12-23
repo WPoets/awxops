@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to `awxops` are documented in this file.
+
+## [Unreleased]
+
+### What Changed
+- No unreleased changes yet.
+
+## [v0.1.4] - 2026-12-23
+
+### What Changed
+- **Added `--phpredisadmin` stack option**: Installs `phpRedisAdmin` (`v1.29.0`) with `predis` (`v3.8.2`) under `/var/www/22222/htdocs/cache/redis/phpRedisAdmin`, preconfigured for the `/run/redis/redis-server.sock` Unix socket across all 64 databases (`0..63`) without requiring Composer.
+- **Dedicated `22222` PHP-FPM pool**: Backend tools (`--adminer`, `--phpmyadmin`, `--phpredisadmin`) now run on a dedicated zero-idle `ondemand` pool (`/run/php/php<ver>-fpm-22222.sock`, `max_children = 2`) instead of relying on `-shared.sock`, and warn when `/etc/awxops/htpasswd/22222` is not yet configured.
+- **Scoped single-item `stack install`, `stack upgrade`, and `stack remove`**: Passing component flags (such as `--composer`, `--wpcli`, `--phpredisadmin`, `--nginx`, or `--php85`) now installs, upgrades (`apt-get install --only-upgrade`, `wp cli update`, `composer self-update`), or removes only the requested component instead of touching unrelated services or running a full `dist-upgrade`.
+- **Fail2Ban IPv6 default**: Added `allowipv6 = auto` under `[DEFAULT]` in `/etc/fail2ban/jail.d/awxops.conf` to silence the Fail2Ban reload warning.
+
+## [v0.1.3] - 2026-12-23
+
+### What Changed
+- **Zero-idle PHP-FPM health pool (`00-awxops-ping.conf`)**: Writes a minimal `ondemand` `[awxops-ping]` pool (`max_children = 1`, `0` workers at idle) so `php-fpm -t` and service startup succeed before any sites are created.
+- **Clean post-install service activation**: Explicitly enables and restarts `nginx`, `php-fpm`, `mariadb`, and `redis-server` after `apt-get install` so newly written `php.ini`, `99-awxops.cnf`, `awxops.conf`, and systemd drop-ins take effect immediately.
+- **Fail2Ban empty glob fix**: Added `/var/log/nginx/access.log` to `[awxops-wplogin]` and pre-created `/var/log/nginx/{access,error}.log` so `fail2ban` starts cleanly when no `/var/www/*/logs/access.log` files exist yet.
+
+## [v0.1.2] - 2026-12-23
+
+### What Changed
+- **Added `awxops self-update`**: Checks GitHub Releases (`--check`), downloads `awxops-linux-<amd64|arm64>` + `SHA256SUMS.txt` (`--version`, `--force`, `--dry-run`, `--json`), verifies the SHA-256 digest, and atomically replaces the running binary.
+
+## [v0.1.1] - 2026-12-23
+
+### What Changed
+- **One-command installer (`install.sh`)**: Added `install.sh` (uploaded directly as a GitHub Release asset to avoid `raw.githubusercontent.com` TLS/ISP blocks) with `--version`, `--wo`/`--no-wo`, `--stack`, and SHA-256 verification, and isolated `/etc/os-release` in a subshell so Ubuntu's `VERSION` does not override the release tag variable.
+- **Fixed Redis & MariaDB APT keyrings**: Switched Redis key fetch from retired `https://packages.redis.io/gpg` (`403`) to `https://packages.redis.io/keys/deb`, dearmored MariaDB's ASCII-armored `mariadb_release_signing_key.pgp`, enforced `0644` keyring permissions, and ensured `curl` + `gnupg` exist before syncing repos.
+- **Fixed `nginx.org` install staging**: Created Nginx directories (`modules-enabled`, `conf.d`, `common`, `snippets`, `sites-available`, `sites-enabled`), removed `nginx.org`'s `conf.d/default.conf` inside the transaction so `nginx -t` avoids duplicate `default_server` errors, ensured `/run/redis` ownership, and re-staged configs after `apt_install`.
+
+## [v0.1.0] - 2026-12-23
+
+### What Changed
+- **Initial release of `awxops`**: Single-binary Rust WordOps-compatible LEMP + WordPress provisioning, scaling, hardening, and monitoring CLI targeting Ubuntu 22.04/24.04/26.04 LTS and Debian 12/13 (`amd64` & `arm64`).
+- **Core subsystems**: `clap` CLI + `wo` compatibility & `-le` flag normalizer, `/etc/awxops/config.toml` & continuous RAM scaling engine (`1gb`..`16gb+` + PHP worker budget allocator), SQLite state DB (`/var/lib/awxops/awxops.db`), Askama templates, private mount-namespace config validator + atomic rollback guard, native ACME HTTP-01/Cloudflare DNS-01 + pinned `acme.sh` fallback, FastCGI purge queue (`O_NOFOLLOW`), WP-Cron runner, `db tune/optimize/slowlog`, `secure`, `monitor` daemon + alerts, `backup/restore`, `site clone`, and `import --from-wordops`.
+- **Docs & CI/Release automation**: Added [docs/USAGE.md](docs/USAGE.md), updated [README.md](README.md) with Ubuntu install and usage guides, and added GitHub Actions CI + cross-compiled `amd64`/`arm64` release workflows.

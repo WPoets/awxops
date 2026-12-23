@@ -60,13 +60,36 @@ jobs:
         run: |
           cd dist
           sha256sum awxops-linux-amd64 awxops-linux-arm64 > SHA256SUMS.txt
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ["TAG"]
+          with open("CHANGELOG.md", encoding="utf-8") as f:
+              text = f.read()
+          pattern = rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          m = re.search(pattern, text, flags=re.MULTILINE | re.DOTALL)
+          body = m.group(1).strip() if m else ""
+          with open("dist/RELEASE_NOTES.md", "w", encoding="utf-8") as out:
+              out.write(body)
+          print(f"Extracted {len(body)} chars for {tag}")
+          PY
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+          if [ -s dist/RELEASE_NOTES.md ]; then
+            if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+              gh release create "$TAG" -R "$REPO" --title "$TAG" --notes-file dist/RELEASE_NOTES.md
+            else
+              gh release edit "$TAG" -R "$REPO" --notes-file dist/RELEASE_NOTES.md
+            fi
+          elif ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release create "$TAG" -R "$REPO" --title "$TAG" --generate-notes
           fi
           gh release upload "$TAG" -R "$REPO" dist/awxops-linux-amd64 dist/awxops-linux-arm64 dist/SHA256SUMS.txt install.sh --clobber

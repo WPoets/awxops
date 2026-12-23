@@ -139,6 +139,12 @@ pub fn sync_upstream_repos(
     let codename = &os.codename;
     let arch = &os.apt_arch;
 
+    // 0. Ensure curl & gpg exist before fetching upstream keys
+    if !dry_run && (!Path::new("/usr/bin/gpg").exists() || !Path::new("/usr/bin/curl").exists()) {
+        apt_update()?;
+        apt_install(&["curl", "gnupg", "ca-certificates"])?;
+    }
+
     // 1. Nginx upstream (nginx.org) if selected
     if nginx_repo == "nginx_org" {
         let suite_prefix = if nginx_branch == "stable" {
@@ -196,7 +202,7 @@ pub fn sync_upstream_repos(
             "Types: deb\nURIs: https://deb.mariadb.org/11.8/{distro}\nSuites: {codename}\nComponents: main\nArchitectures: {arch}\nSigned-By: {keyring}\n"
         );
         if !dry_run {
-            download_raw_key(
+            fetch_dearmor_key(
                 "https://mariadb.org/mariadb_release_signing_key.pgp",
                 Path::new(&keyring),
             )?;
@@ -214,7 +220,7 @@ pub fn sync_upstream_repos(
         );
         if !dry_run {
             fetch_dearmor_key(
-                "https://packages.redis.io/gpg",
+                "https://packages.redis.io/keys/deb",
                 Path::new(&keyring),
             )?;
             atomic_write_file(Path::new(&sources_path), content.as_bytes(), 0o644)?;
@@ -260,6 +266,11 @@ fn fetch_dearmor_key(url: &str, dest: &Path) -> Result<()> {
             detail: format!("Failed to dearmor key from {url}"),
         });
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o644));
+    }
     Ok(())
 }
 
@@ -280,6 +291,11 @@ fn download_raw_key(url: &str, dest: &Path) -> Result<()> {
             cmd: format!("curl {url}"),
             detail: "Failed to download keyring".to_string(),
         });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o644));
     }
     Ok(())
 }

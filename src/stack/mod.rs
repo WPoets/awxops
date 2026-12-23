@@ -374,7 +374,18 @@ fn install_stack(
             .status();
     }
     if want_nginx {
+        for dir in [
+            "/etc/nginx/modules-enabled",
+            "/etc/nginx/conf.d",
+            "/etc/nginx/common",
+            "/etc/nginx/snippets",
+            "/etc/nginx/sites-available",
+            "/etc/nginx/sites-enabled",
+        ] {
+            fs::create_dir_all(dir)?;
+        }
         let _ = fs::remove_file("/etc/nginx/sites-enabled/default");
+        let _ = fs::remove_file("/etc/nginx/conf.d/default.conf");
         fs::create_dir_all("/var/cache/nginx")?;
         let _ = Command::new("chown")
             .args(["www-data:www-data", "/var/cache/nginx"])
@@ -392,13 +403,20 @@ fn install_stack(
         ensure_redis_include()?;
         add_user_to_group("www-data", "redis");
         fs::create_dir_all("/run/redis")?;
+        let _ = Command::new("chown")
+            .args(["redis:redis", "/run/redis"])
+            .status();
     }
 
     // 7. Write systemd drop-ins & core timers/units
     install_systemd_units(&php_ver, want_monitor)?;
 
-    // 8. Validate and swap service configs atomically
-    tx.commit()?;
+    // 8. Re-stage configs now that nginx/php/mariadb/redis are installed, then validate & swap
+    let mut live_tx = ConfigTransaction::default_new();
+    stage_all_service_configs(&mut live_tx, &computed, &cfg, &php_ver)?;
+    live_tx.remove_file("/etc/nginx/conf.d/default.conf");
+    live_tx.remove_file("/etc/nginx/sites-enabled/default");
+    live_tx.commit()?;
 
     // 9. WP-CLI & Composer
     if want_wpcli {

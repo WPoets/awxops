@@ -13,8 +13,8 @@ usage() {
 Install awxops prebuilt release binary on Ubuntu/Debian (amd64 & arm64).
 
 Usage:
-  curl -fsSL https://raw.githubusercontent.com/WPoets/awxops/main/install.sh | sudo bash
-  curl -fsSL https://raw.githubusercontent.com/WPoets/awxops/main/install.sh | sudo bash -s -- [OPTIONS]
+  curl -fsSL https://github.com/WPoets/awxops/releases/latest/download/install.sh | sudo bash
+  curl -fsSL https://github.com/WPoets/awxops/releases/latest/download/install.sh | sudo bash -s -- [OPTIONS]
 
 Options:
   --version <tag|latest>   Install a specific release tag (e.g. v0.1.0) or latest (default)

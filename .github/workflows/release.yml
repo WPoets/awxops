@@ -51,6 +51,7 @@ jobs:
     runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -68,4 +69,4 @@ jobs:
           if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release create "$TAG" -R "$REPO" --title "$TAG" --generate-notes
           fi
-          gh release upload "$TAG" -R "$REPO" dist/awxops-linux-amd64 dist/awxops-linux-arm64 dist/SHA256SUMS.txt --clobber
+          gh release upload "$TAG" -R "$REPO" dist/awxops-linux-amd64 dist/awxops-linux-arm64 dist/SHA256SUMS.txt install.sh --clobber

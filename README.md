@@ -27,13 +27,13 @@ Supported architectures: `amd64` (`x86_64`) and `arm64` (`aarch64`). Also suppor
 Downloads the `amd64` or `arm64` release binary, verifies its SHA-256 checksum, installs `/usr/local/bin/awxops`, and links `wo` (unless `wo` already exists):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WPoets/awxops/main/install.sh | sudo bash
+curl -fsSL https://github.com/WPoets/awxops/releases/latest/download/install.sh | sudo bash
 ```
 
 To install the binary **and** provision the full LEMP + Redis stack in one command:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WPoets/awxops/main/install.sh | sudo bash -s -- --stack
+curl -fsSL https://github.com/WPoets/awxops/releases/latest/download/install.sh | sudo bash -s -- --stack
 ```
 
 Optional shell helper for `awxops site cd`:

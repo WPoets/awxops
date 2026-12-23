@@ -12,11 +12,11 @@
 
 ### One-Command Install (Ubuntu / Debian, `amd64` & `arm64`)
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WPoets/awxops/main/install.sh | sudo bash
+curl -fsSL https://github.com/WPoets/awxops/releases/latest/download/install.sh | sudo bash
 ```
 Pass `--stack` to install the LEMP + Redis stack immediately too:
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WPoets/awxops/main/install.sh | sudo bash -s -- --stack
+curl -fsSL https://github.com/WPoets/awxops/releases/latest/download/install.sh | sudo bash -s -- --stack
 ```
 
 ### Manual Prebuilt Binary Install

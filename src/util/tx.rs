@@ -497,8 +497,7 @@ fn validate_in_mount_ns(staged: &Path, live: &Path, bin: &str, args: &[&str]) ->
     cmd.args(args);
     unsafe {
         cmd.pre_exec(move || {
-            unshare(CloneFlags::CLONE_NEWNS)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            unshare(CloneFlags::CLONE_NEWNS).map_err(std::io::Error::other)?;
             mount(
                 None::<&str>,
                 "/",
@@ -506,7 +505,7 @@ fn validate_in_mount_ns(staged: &Path, live: &Path, bin: &str, args: &[&str]) ->
                 MsFlags::MS_REC | MsFlags::MS_PRIVATE,
                 None::<&str>,
             )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
             mount(
                 Some(staged_owned.as_path()),
                 live_owned.as_path(),
@@ -514,7 +513,7 @@ fn validate_in_mount_ns(staged: &Path, live: &Path, bin: &str, args: &[&str]) ->
                 MsFlags::MS_BIND | MsFlags::MS_REC,
                 None::<&str>,
             )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
             Ok(())
         });
     }

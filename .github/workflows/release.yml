@@ -63,8 +63,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "$TAG" --generate-notes
+          if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$REPO" --title "$TAG" --generate-notes
           fi
-          gh release upload "$TAG" dist/awxops-linux-amd64 dist/awxops-linux-arm64 dist/SHA256SUMS.txt --clobber
+          gh release upload "$TAG" -R "$REPO" dist/awxops-linux-amd64 dist/awxops-linux-arm64 dist/SHA256SUMS.txt --clobber

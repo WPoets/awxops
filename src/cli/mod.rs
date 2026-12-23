@@ -105,6 +105,24 @@ pub enum Commands {
 
     /// Import existing sites from WordOps (/var/lib/wo/dbase.db)
     Import(import::ImportArgs),
+
+    /// Update the awxops binary to the latest GitHub Release
+    SelfUpdate(SelfUpdateArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SelfUpdateArgs {
+    /// Check if a newer release is available without installing
+    #[arg(long)]
+    pub check: bool,
+
+    /// Target release tag (e.g. v0.1.2) or latest
+    #[arg(long, default_value = "latest")]
+    pub version: String,
+
+    /// Reinstall even if already on the target version
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Normalize WordOps single-dash multi-letter flags (e.g. `-le` -> `--le`, `-le=wildcard` -> `--le=wildcard`).

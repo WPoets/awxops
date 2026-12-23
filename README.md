@@ -88,11 +88,12 @@ awxops info --ram
 awxops site list
 awxops site info example.com
 
-# 5. Re-tune after resizing a VPS, clean caches, optimize DB, or harden SSH
+# 5. Re-tune after resizing a VPS, clean caches, optimize DB, harden SSH, or self-update
 sudo awxops stack tune --profile=auto --apply
 sudo awxops clean --all
 sudo awxops db optimize example.com --convert-innodb --clean-transients
 sudo awxops secure --ssh
+sudo awxops self-update
 awxops monitor status --json
 ```
 

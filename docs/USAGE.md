@@ -159,6 +159,7 @@ sudo awxops monitor test-alert
 ```bash
 sudo awxops maintenance --sync-repos          # Refresh upstream deb822 APT sources & keyrings
 sudo awxops maintenance --security-only       # Non-interactive security updates
+sudo awxops self-update                       # Update awxops binary to latest release (or --check)
 sudo awxops ssl renew                         # Renew native & acme.sh certs (also run by timer)
 sudo awxops cron run                          # Run due WP-Cron events as each site's Linux user
 sudo awxops backup create example.com         # Low-I/O MariaDB dump + tar.zst archive

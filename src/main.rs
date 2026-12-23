@@ -87,5 +87,6 @@ fn dispatch(cli: Cli, out: &mut OutputContext) -> error::Result<()> {
         Commands::Backup(args) => ops::handle_backup(args, g, out),
         Commands::ShellInit => ops::handle_shell_init(g, out),
         Commands::Import(args) => site::handle_import(args, g, out),
+        Commands::SelfUpdate(args) => ops::handle_self_update(args, g, out),
     }
 }

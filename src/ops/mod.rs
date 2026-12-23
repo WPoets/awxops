@@ -4,13 +4,14 @@ use std::process::Command;
 
 use chrono::Utc;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use sysinfo::System;
 
 use crate::cli::backup::{BackupArgs, BackupSubcommand};
 use crate::cli::info::InfoArgs;
 use crate::cli::log::{LogArgs, LogSubcommand};
 use crate::cli::maintenance::MaintenanceArgs;
-use crate::cli::GlobalOpts;
+use crate::cli::{GlobalOpts, SelfUpdateArgs};
 use crate::config::profile::{compute_profile, detect_hardware, ProfileName, ScalingOptions};
 use crate::config::AwxConfig;
 use crate::db::StateDb;
@@ -403,6 +404,283 @@ wo() {
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub struct SelfUpdateReport {
+    pub current_version: String,
+    pub target_tag: String,
+    pub target_version: String,
+    pub update_available: bool,
+    pub updated: bool,
+    pub binary_path: String,
+}
+
+pub fn handle_self_update(
+    args: SelfUpdateArgs,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => {
+            if !global.dry_run {
+                return Err(AwxError::PreflightFailed(format!(
+                    "Self-update supports Linux x86_64/aarch64 binaries (current arch: {other})"
+                )));
+            }
+            "amd64"
+        }
+    };
+    if !global.dry_run && !args.check && std::env::consts::OS != "linux" {
+        return Err(AwxError::PreflightFailed(format!(
+            "Self-update installs Linux binaries only (current OS: {})",
+            std::env::consts::OS
+        )));
+    }
+
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let exe_path = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/awxops"));
+    let asset_name = format!("awxops-linux-{arch}");
+
+    if global.dry_run {
+        let base = if args.version == "latest" {
+            "https://github.com/WPoets/awxops/releases/latest/download".to_string()
+        } else {
+            let tag = normalize_tag(&args.version);
+            format!("https://github.com/WPoets/awxops/releases/download/{tag}")
+        };
+        out.print_dry_run(&[
+            crate::util::output::PlanStep::Run {
+                command: format!("download {base}/{asset_name} + SHA256SUMS.txt and verify SHA-256"),
+            },
+            crate::util::output::PlanStep::Write {
+                path: exe_path.display().to_string(),
+                diff: None,
+            },
+        ]);
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AwxError::Runtime(format!("Async runtime error: {e}")))?;
+
+    let client = reqwest::Client::builder()
+        .user_agent(format!("awxops/{current_version}"))
+        .build()
+        .map_err(|e| AwxError::Runtime(format!("HTTP client error: {e}")))?;
+
+    let api_url = if args.version == "latest" {
+        "https://api.github.com/repos/WPoets/awxops/releases/latest".to_string()
+    } else {
+        let tag = normalize_tag(&args.version);
+        format!("https://api.github.com/repos/WPoets/awxops/releases/tags/{tag}")
+    };
+
+    let release: serde_json::Value = rt.block_on(async {
+        let resp = client.get(&api_url).send().await.map_err(|e| {
+            AwxError::ExternalCommandFailed {
+                cmd: format!("GET {api_url}"),
+                detail: e.to_string(),
+            }
+        })?;
+        if !resp.status().is_success() {
+            return Err(AwxError::ExternalCommandFailed {
+                cmd: format!("GET {api_url}"),
+                detail: format!("HTTP {}", resp.status()),
+            });
+        }
+        resp.json().await.map_err(|e| AwxError::ExternalCommandFailed {
+            cmd: format!("parse release JSON from {api_url}"),
+            detail: e.to_string(),
+        })
+    })?;
+
+    let target_tag = release["tag_name"]
+        .as_str()
+        .ok_or_else(|| AwxError::Runtime("Missing tag_name in release metadata".into()))?
+        .to_string();
+    let target_version = target_tag.trim_start_matches('v').to_string();
+    let update_available = is_newer_version(&current_version, &target_version);
+
+    if args.check {
+        let report = SelfUpdateReport {
+            current_version,
+            target_tag,
+            target_version,
+            update_available,
+            updated: false,
+            binary_path: exe_path.display().to_string(),
+        };
+        if global.json {
+            out.print_json_ok(&report);
+        } else if report.update_available {
+            out.info(format!(
+                "Update available: {} -> {} ({}). Run `sudo awxops self-update`.",
+                report.current_version, report.target_version, report.target_tag
+            ));
+        } else {
+            out.info(format!(
+                "awxops {} is up to date (latest: {}).",
+                report.current_version, report.target_tag
+            ));
+        }
+        return Ok(());
+    }
+
+    if args.version == "latest" && !update_available && !args.force {
+        let report = SelfUpdateReport {
+            current_version: current_version.clone(),
+            target_tag: target_tag.clone(),
+            target_version,
+            update_available: false,
+            updated: false,
+            binary_path: exe_path.display().to_string(),
+        };
+        if global.json {
+            out.print_json_ok(&report);
+        } else {
+            out.info(format!(
+                "awxops {current_version} is already up to date ({target_tag})."
+            ));
+        }
+        return Ok(());
+    }
+
+    require_root()?;
+
+    let assets = release["assets"].as_array();
+    let bin_url = find_asset_url(assets, &asset_name).unwrap_or_else(|| {
+        format!("https://github.com/WPoets/awxops/releases/download/{target_tag}/{asset_name}")
+    });
+    let sums_url = find_asset_url(assets, "SHA256SUMS.txt").unwrap_or_else(|| {
+        format!("https://github.com/WPoets/awxops/releases/download/{target_tag}/SHA256SUMS.txt")
+    });
+
+    let (sums_text, bin_bytes) = rt.block_on(async {
+        let sums_resp = client.get(&sums_url).send().await.map_err(|e| {
+            AwxError::ExternalCommandFailed {
+                cmd: format!("GET {sums_url}"),
+                detail: e.to_string(),
+            }
+        })?;
+        if !sums_resp.status().is_success() {
+            return Err(AwxError::ExternalCommandFailed {
+                cmd: format!("GET {sums_url}"),
+                detail: format!("HTTP {}", sums_resp.status()),
+            });
+        }
+        let sums_text = sums_resp.text().await.map_err(|e| {
+            AwxError::ExternalCommandFailed {
+                cmd: format!("read {sums_url}"),
+                detail: e.to_string(),
+            }
+        })?;
+
+        let bin_resp = client.get(&bin_url).send().await.map_err(|e| {
+            AwxError::ExternalCommandFailed {
+                cmd: format!("GET {bin_url}"),
+                detail: e.to_string(),
+            }
+        })?;
+        if !bin_resp.status().is_success() {
+            return Err(AwxError::ExternalCommandFailed {
+                cmd: format!("GET {bin_url}"),
+                detail: format!("HTTP {}", bin_resp.status()),
+            });
+        }
+        let bin_bytes = bin_resp.bytes().await.map_err(|e| {
+            AwxError::ExternalCommandFailed {
+                cmd: format!("read {bin_url}"),
+                detail: e.to_string(),
+            }
+        })?;
+        Ok((sums_text, bin_bytes))
+    })?;
+
+    let expected_sha = parse_sha256sums_for_asset(&sums_text, &asset_name)?;
+    let actual_sha = hex::encode(Sha256::digest(&bin_bytes));
+    if actual_sha != expected_sha {
+        return Err(AwxError::ChecksumMismatch(format!(
+            "{asset_name} SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+        )));
+    }
+
+    crate::util::tx::atomic_write_file(&exe_path, &bin_bytes, 0o755)?;
+
+    let report = SelfUpdateReport {
+        current_version: current_version.clone(),
+        target_tag: target_tag.clone(),
+        target_version: target_version.clone(),
+        update_available,
+        updated: true,
+        binary_path: exe_path.display().to_string(),
+    };
+    if global.json {
+        out.print_json_ok(&report);
+    } else {
+        out.info(format!(
+            "Updated awxops {current_version} -> {target_version} at {}",
+            exe_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_tag(v: &str) -> String {
+    let trimmed = v.trim();
+    if trimmed.starts_with('v') {
+        trimmed.to_string()
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+    let clean = v.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some(c), Some(n)) => n > c,
+        _ => candidate.trim_start_matches('v') != current.trim_start_matches('v'),
+    }
+}
+
+fn find_asset_url(assets: Option<&Vec<serde_json::Value>>, name: &str) -> Option<String> {
+    let list = assets?;
+    for a in list {
+        if a["name"].as_str() == Some(name) {
+            if let Some(url) = a["browser_download_url"].as_str() {
+                return Some(url.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_sha256sums_for_asset(sums_text: &str, asset: &str) -> Result<String> {
+    for line in sums_text.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(hash), Some(file)) = (parts.next(), parts.next()) {
+            let file_clean = file.trim_start_matches('*');
+            if file_clean == asset && hash.len() == 64 {
+                return Ok(hash.to_ascii_lowercase());
+            }
+        }
+    }
+    Err(AwxError::ChecksumMismatch(format!(
+        "No SHA-256 entry for {asset} in SHA256SUMS.txt"
+    )))
+}
+
 fn cmd_version(bin: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(bin).args(args).output().ok()?;
     let combined = format!(
@@ -427,4 +705,25 @@ fn detect_tmp_usage_mb() -> Option<f64> {
     let cols: Vec<&str> = line.split_whitespace().collect();
     let used_kb: f64 = cols.get(2)?.parse().ok()?;
     Some((used_kb / 1024.0 * 10.0).round() / 10.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_self_update_semver_and_checksum_parsing() {
+        assert!(is_newer_version("0.1.1", "0.1.2"));
+        assert!(is_newer_version("0.1.1", "v0.2.0"));
+        assert!(!is_newer_version("0.1.2", "0.1.2"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+
+        let sums = "ab2e0c74f486a1cd08e55c72639694b2cf4cdfeba4ed72deb5d3367dfb5d1229  awxops-linux-amd64\n\
+                    b0cc0edcfd1a7aaa066dd12d78b815fbee1d6753e9db471c51d0bdfab7bb4c9f  awxops-linux-arm64\n";
+        assert_eq!(
+            parse_sha256sums_for_asset(sums, "awxops-linux-amd64").unwrap(),
+            "ab2e0c74f486a1cd08e55c72639694b2cf4cdfeba4ed72deb5d3367dfb5d1229"
+        );
+        assert!(parse_sha256sums_for_asset(sums, "missing-asset").is_err());
+    }
 }

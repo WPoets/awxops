@@ -96,6 +96,18 @@ fn dry_run_site_create_wordops_matrix() {
 }
 
 #[test]
+fn dry_run_self_update_outputs_valid_json_plan() {
+    let out = awxops()
+        .args(["self-update", "--dry-run", "--json", "--version", "v0.1.2"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["data"]["dry_run"], true);
+}
+
+#[test]
 fn dry_run_tune_profiles_and_cache_valid() {
     for prof in ["1gb", "2gb", "4gb", "8gb", "16gb"] {
         let out = awxops()

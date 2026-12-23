@@ -416,6 +416,11 @@ fn install_stack(
     stage_all_service_configs(&mut live_tx, &computed, &cfg, &php_ver)?;
     live_tx.remove_file("/etc/nginx/conf.d/default.conf");
     live_tx.remove_file("/etc/nginx/sites-enabled/default");
+    live_tx.remove_file(format!("/etc/php/{php_ver}/fpm/pool.d/www.conf"));
+    for reload in &mut live_tx.reloads {
+        reload.restart = true;
+        let _ = crate::os::systemd::run_systemctl(&["enable", &reload.unit]);
+    }
     live_tx.commit()?;
 
     // 9. WP-CLI & Composer
@@ -431,6 +436,12 @@ fn install_stack(
         configure_default_ufw(22)?;
     }
     if want_fail2ban {
+        let _ = fs::create_dir_all("/var/log/nginx");
+        for p in ["/var/log/nginx/access.log", "/var/log/nginx/error.log"] {
+            if !Path::new(p).exists() {
+                let _ = fs::OpenOptions::new().create(true).append(true).open(p);
+            }
+        }
         atomic_write_file(
             Path::new("/etc/fail2ban/filter.d/awxops-wplogin.conf"),
             Fail2BanWpLoginFilterTemplate.render()?.as_bytes(),
@@ -743,6 +754,25 @@ pub fn stage_php_configs(
             php_version: php_ver.to_string(),
         }
         .render()?,
+        0o644,
+    );
+    // Keep one zero-idle ondemand health pool so `php-fpm -t` passes when 0 sites exist
+    let ping_pool = format!(
+        "[awxops-ping]\n\
+         user = www-data\n\
+         group = www-data\n\
+         listen = /run/php/php{php_ver}-fpm-ping.sock\n\
+         listen.owner = www-data\n\
+         listen.group = www-data\n\
+         listen.mode = 0660\n\
+         pm = ondemand\n\
+         pm.max_children = 1\n\
+         pm.process_idle_timeout = 5s\n\
+         ping.path = /fpm-ping\n"
+    );
+    tx.write_file(
+        format!("/etc/php/{php_ver}/fpm/pool.d/00-awxops-ping.conf"),
+        ping_pool,
         0o644,
     );
     tx.add_validator(ValidationTarget::PhpFpm(php_ver.to_string()));

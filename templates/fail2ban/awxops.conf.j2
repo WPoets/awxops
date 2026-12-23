@@ -20,7 +20,8 @@ logpath = /var/log/nginx/error.log
 enabled = true
 filter = awxops-wplogin
 port = http,https
-logpath = /var/www/*/logs/access.log
+logpath = /var/log/nginx/access.log
+          /var/www/*/logs/access.log
 findtime = 2m
 maxretry = 8
 

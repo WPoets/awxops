@@ -4,7 +4,7 @@ set -euo pipefail
 REPO="WPoets/awxops"
 INSTALL_DIR="/usr/local/bin"
 BIN_PATH="${INSTALL_DIR}/awxops"
-VERSION="${AWXOPS_VERSION:-latest}"
+AWXOPS_REL_VERSION="${AWXOPS_VERSION:-latest}"
 CREATE_WO_SYMLINK="auto"
 INSTALL_STACK=0
 
@@ -28,15 +28,15 @@ EOF
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
-            VERSION="${2:-}"
-            if [ -z "$VERSION" ]; then
+            AWXOPS_REL_VERSION="${2:-}"
+            if [ -z "$AWXOPS_REL_VERSION" ]; then
                 echo "Error: --version requires an argument" >&2
                 exit 2
             fi
             shift 2
             ;;
         --version=*)
-            VERSION="${1#*=}"
+            AWXOPS_REL_VERSION="${1#*=}"
             shift
             ;;
         --wo)
@@ -80,12 +80,15 @@ case "$ARCH_RAW" in
 esac
 
 if [ -r /etc/os-release ]; then
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    case "${ID:-}:${VERSION_ID:-}" in
+    OS_KEY="$(
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        printf '%s:%s' "${ID:-}" "${VERSION_ID:-}"
+    )"
+    case "$OS_KEY" in
         ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12|debian:13) ;;
         *)
-            echo "Warning: ${ID:-unknown} ${VERSION_ID:-unknown} is outside the tested Ubuntu 22.04/24.04/26.04 & Debian 12/13 matrix." >&2
+            echo "Warning: ${OS_KEY} is outside the tested Ubuntu 22.04/24.04/26.04 & Debian 12/13 matrix." >&2
             ;;
     esac
 fi
@@ -113,21 +116,21 @@ download_file() {
     fi
 }
 
-if [ "$VERSION" = "latest" ]; then
+if [ "$AWXOPS_REL_VERSION" = "latest" ]; then
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
-    case "$VERSION" in
+    case "$AWXOPS_REL_VERSION" in
         v*) ;;
-        *) VERSION="v${VERSION}" ;;
+        *) AWXOPS_REL_VERSION="v${AWXOPS_REL_VERSION}" ;;
     esac
-    BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+    BASE_URL="https://github.com/${REPO}/releases/download/${AWXOPS_REL_VERSION}"
 fi
 
 ASSET="awxops-linux-${ARCH}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "Downloading ${ASSET} (${VERSION})..."
+echo "Downloading ${ASSET} (${AWXOPS_REL_VERSION})..."
 download_file "${BASE_URL}/${ASSET}" "${TMP_DIR}/${ASSET}"
 download_file "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
 

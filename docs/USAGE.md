@@ -10,7 +10,16 @@
 - **OS:** Ubuntu `22.04`, `24.04`, `26.04` LTS and Debian `12`, `13`
 - **Architectures:** `x86_64` (`amd64`) and `aarch64` (`arm64`)
 
-### Install Prebuilt Binary (Ubuntu / Debian)
+### One-Command Install (Ubuntu / Debian, `amd64` & `arm64`)
+```bash
+curl -fsSL https://raw.githubusercontent.com/WPoets/awxops/main/install.sh | sudo bash
+```
+Pass `--stack` to install the LEMP + Redis stack immediately too:
+```bash
+curl -fsSL https://raw.githubusercontent.com/WPoets/awxops/main/install.sh | sudo bash -s -- --stack
+```
+
+### Manual Prebuilt Binary Install
 ```bash
 ARCH=$(dpkg --print-architecture) # amd64 or arm64
 curl -fsSL "https://github.com/WPoets/awxops/releases/latest/download/awxops-linux-${ARCH}" -o /tmp/awxops

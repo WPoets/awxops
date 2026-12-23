@@ -22,7 +22,28 @@ The existing tools each solve part of the problem:
 
 Supported architectures: `amd64` (`x86_64`) and `arm64` (`aarch64`). Also supports Debian 12 and 13.
 
-### Option 1: Install prebuilt release binary (recommended)
+### Option 1: One-command install (recommended)
+
+Downloads the `amd64` or `arm64` release binary, verifies its SHA-256 checksum, installs `/usr/local/bin/awxops`, and links `wo` (unless `wo` already exists):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/WPoets/awxops/main/install.sh | sudo bash
+```
+
+To install the binary **and** provision the full LEMP + Redis stack in one command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/WPoets/awxops/main/install.sh | sudo bash -s -- --stack
+```
+
+Optional shell helper for `awxops site cd`:
+
+```bash
+echo 'eval "$(awxops shell-init)"' >> ~/.bashrc
+```
+
+<details>
+<summary>Manual binary download & checksum verification</summary>
 
 ```bash
 ARCH=$(dpkg --print-architecture) # amd64 or arm64
@@ -31,11 +52,10 @@ curl -fsSL "https://github.com/WPoets/awxops/releases/latest/download/SHA256SUMS
 (cd /tmp && grep "awxops-linux-${ARCH}$" SHA256SUMS.txt | sed "s/awxops-linux-${ARCH}/awxops/" | sha256sum -c -)
 sudo install -m 0755 /tmp/awxops /usr/local/bin/awxops
 rm -f /tmp/awxops /tmp/SHA256SUMS.txt
-
-# Optional: WordOps compatibility symlink + shell helper for `awxops site cd`
 sudo ln -sf /usr/local/bin/awxops /usr/local/bin/wo
-echo 'eval "$(awxops shell-init)"' >> ~/.bashrc
 ```
+
+</details>
 
 ### Option 2: Build from source on Ubuntu
 

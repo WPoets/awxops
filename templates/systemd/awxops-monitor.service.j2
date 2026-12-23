@@ -1,0 +1,14 @@
+[Unit]
+Description=awxops Lightweight Telemetry & Watchdog Daemon
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/awxops monitor daemon
+Restart=always
+RestartSec=10s
+MemoryMax=32M
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

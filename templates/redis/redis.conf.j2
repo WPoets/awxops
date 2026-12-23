@@ -1,0 +1,31 @@
+# Listen on Unix socket only
+port 0
+unixsocket /run/redis/redis-server.sock
+unixsocketperm 770
+
+# Hard RAM Ceiling
+maxmemory {{ redis_maxmemory }}
+maxmemory-policy allkeys-lru
+maxmemory-samples 5
+
+{%- if redis_persist %}
+save 900 1
+save 300 10
+save 60 10000
+appendonly yes
+{%- else %}
+# Disable disk snapshots & AOF for pure cache workloads (prevents fork() OOM spikes!)
+save ""
+appendonly no
+{%- endif %}
+
+# Connection & latency hygiene
+timeout 300
+tcp-keepalive 60
+databases 64
+lazyfree-lazy-eviction yes
+lazyfree-lazy-expire yes
+activedefrag yes
+{%- if redis_io_threads > 1 %}
+io-threads {{ redis_io_threads }}
+{%- endif %}

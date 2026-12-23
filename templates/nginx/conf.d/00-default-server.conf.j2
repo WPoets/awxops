@@ -1,0 +1,12 @@
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+{%- if has_quic %}
+    listen 443 quic reuseport default_server;
+    listen [::]:443 quic reuseport default_server;
+{%- endif %}
+    ssl_reject_handshake on;
+    return 444;
+}

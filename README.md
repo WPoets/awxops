@@ -2,7 +2,7 @@
 
 A single Rust binary that sets up and runs WordPress servers (Nginx, PHP-FPM, MariaDB, Redis) using WordOps commands, and stays stable on a 1 GB VPS.
 
-> **Status:** Specification only. There is no code yet. These docs are the blueprint for an AI coding agent building `awxops`.
+> **Status:** Alpha implementation complete (`cargo build --release` / `cargo test`). See [Quick Documentation](docs/USAGE.md) for build, CLI, and workflow instructions.
 
 ---
 
@@ -18,15 +18,65 @@ The existing tools each solve part of the problem:
 
 `awxops` keeps the WordOps CLI and adds low-memory tuning, per-site isolation, safe config changes, and built-in monitoring. It ships as one binary with no runtime dependencies.
 
-## What it looks like
+## Install on Ubuntu (22.04 / 24.04 / 26.04 LTS)
+
+Supported architectures: `amd64` (`x86_64`) and `arm64` (`aarch64`). Also supports Debian 12 and 13.
+
+### Option 1: Install prebuilt release binary (recommended)
 
 ```bash
-awxops stack install                              # Nginx + PHP + MariaDB + Redis, tuned to detected RAM
-awxops site create example.com --wpfc -le         # WordPress + FastCGI cache + Redis + Let's Encrypt
-awxops stack tune --profile=auto --apply          # re-tune after resizing the VPS
-awxops db optimize example.com --clean-transients
+ARCH=$(dpkg --print-architecture) # amd64 or arm64
+curl -fsSL "https://github.com/WPoets/awxops/releases/latest/download/awxops-linux-${ARCH}" -o /tmp/awxops
+curl -fsSL "https://github.com/WPoets/awxops/releases/latest/download/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt
+(cd /tmp && grep "awxops-linux-${ARCH}$" SHA256SUMS.txt | sed "s/awxops-linux-${ARCH}/awxops/" | sha256sum -c -)
+sudo install -m 0755 /tmp/awxops /usr/local/bin/awxops
+rm -f /tmp/awxops /tmp/SHA256SUMS.txt
+
+# Optional: WordOps compatibility symlink + shell helper for `awxops site cd`
+sudo ln -sf /usr/local/bin/awxops /usr/local/bin/wo
+echo 'eval "$(awxops shell-init)"' >> ~/.bashrc
+```
+
+### Option 2: Build from source on Ubuntu
+
+```bash
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config curl git
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+
+git clone https://github.com/WPoets/awxops.git
+cd awxops
+cargo build --release
+sudo install -m 0755 target/release/awxops /usr/local/bin/awxops
+```
+
+## Quick Start & Usage
+
+```bash
+# 1. Preview what will be installed and tuned for your server's RAM/CPU
+awxops stack install --dry-run
+
+# 2. Install Nginx + PHP-FPM 8.4 + MariaDB + Redis + WP-CLI + UFW + Fail2Ban + Monitor
+sudo awxops stack install --yes
+
+# 3. Create a WordPress site with FastCGI page cache, Redis object cache, and Let's Encrypt SSL
+sudo awxops site create example.com --wpfc -le --hsts
+
+# 4. Inspect stack services, RAM, and site details
+awxops stack status
+awxops info --ram
+awxops site list
+awxops site info example.com
+
+# 5. Re-tune after resizing a VPS, clean caches, optimize DB, or harden SSH
+sudo awxops stack tune --profile=auto --apply
+sudo awxops clean --all
+sudo awxops db optimize example.com --convert-innodb --clean-transients
+sudo awxops secure --ssh
 awxops monitor status --json
 ```
+
+See [Quick Documentation](docs/USAGE.md) for the full command cheat sheet, global flags (`--json`, `--dry-run`, `--yes`, `--profile`), exit codes, and paths.
 
 Existing `wo` scripts keep working: symlink `wo` to `awxops`, or replace `wo` with `awxops` in the scripts.
 
@@ -46,6 +96,7 @@ Read in order. Each doc answers one question.
 
 | # | Doc | Answers |
 | :-- | :-- | :-- |
+| — | [Quick documentation](docs/USAGE.md) | How do I build, install, and run `awxops`? Quick-start workflows, flags, exit codes, and paths. |
 | 01 | [PRD](docs/01-PRD.md) | What are we building, for whom, and in which phase? Memory budget, WordOps parity matrix, roadmap. |
 | 02 | [Architecture](docs/02-ARCHITECTURE.md) | How is the Rust code organised? Crates, module layout, rollback guard, site isolation, `config.toml` schema, build milestones, test harness. |
 | 03 | [1 GB configs](docs/03-CONFIGS-1GB.md) | What exactly gets written to disk on a 1 GB server? Full sysctl, journald, Nginx, PHP-FPM, MariaDB, Redis, logrotate, and WP-Cron configs. |

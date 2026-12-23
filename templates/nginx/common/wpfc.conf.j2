@@ -1,0 +1,43 @@
+set $skip_cache 0;
+
+# Never cache POST, or URLs with real query args (tracking-only args are ignored via $clean_args)
+if ($request_method = POST) { set $skip_cache 1; }
+if ($clean_args != "") { set $skip_cache 1; }
+
+# Never cache admin, login, feeds, sitemaps, or WooCommerce dynamic routes
+if ($request_uri ~* "/wp-admin/|/wp-json/|/xmlrpc.php|wp-.*\.php|^/feed/|/index\.php|sitemap(_index)?\.xml|/cart/|/checkout/|/my-account/|/addons/") {
+    set $skip_cache 1;
+}
+
+# Never cache logged-in WordPress users, commenters, or active WooCommerce carts
+if ($http_cookie ~* "comment_author|wordpress_[a-f0-9]+|wp-postpass|wordpress_no_cache|wordpress_logged_in|woocommerce_items_in_cart|woocommerce_cart_hash|wp_woocommerce_session_") {
+    set $skip_cache 1;
+}
+
+location / {
+    try_files $uri $uri/ /index.php?$args;
+}
+
+location ~ \.php$ {
+    try_files $uri =404;
+    include fastcgi_params;
+    fastcgi_index index.php;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass $awx_php_sock;
+    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
+
+    # FastCGI Cache Directives
+    fastcgi_cache WORDPRESS;
+    fastcgi_cache_valid 200 301 302 {{ fastcgi_valid_200 }};
+    fastcgi_cache_valid 404 {{ fastcgi_valid_other }};
+    fastcgi_cache_bypass $skip_cache;
+    fastcgi_no_cache $skip_cache;
+
+    # Keep buffers lean for 1GB RAM
+    fastcgi_buffers 16 16k;
+    fastcgi_buffer_size 32k;
+    fastcgi_read_timeout 120s;
+
+    include /etc/nginx/snippets/security-headers.conf;
+    add_header X-Cache-Status $upstream_cache_status always;
+}

@@ -1,0 +1,43 @@
+[{{ pool_slug }}]
+user = {{ site_user }}
+group = {{ site_user }}
+
+listen = /run/php/php{{ php_version }}-fpm-{{ pool_slug }}.sock
+listen.owner = {{ site_user }}
+listen.group = www-data
+listen.mode = 0660
+
+pm = {{ pm_mode }}
+pm.max_children = {{ pm_max_children }}
+{%- if pm_mode == "dynamic" %}
+pm.start_servers = {{ pm_start_servers }}
+pm.min_spare_servers = {{ pm_min_spare_servers }}
+pm.max_spare_servers = {{ pm_max_spare_servers }}
+{%- else %}
+pm.process_idle_timeout = 10s
+{%- endif %}
+pm.max_requests = 500
+
+pm.status_path = /fpm-status-{{ pool_slug }}
+ping.path = /fpm-ping
+request_terminate_timeout = 120s
+request_slowlog_timeout = 10s
+slowlog = {{ slowlog_path }}
+
+{%- if is_isolated %}
+php_admin_value[open_basedir] = /var/www/{{ domain }}/htdocs:/var/www/{{ domain }}/tmp:/usr/share/php
+php_admin_value[session.save_path] = /var/www/{{ domain }}/tmp
+php_admin_value[upload_tmp_dir] = /var/www/{{ domain }}/tmp
+php_admin_value[sys_temp_dir] = /var/www/{{ domain }}/tmp
+env[TMPDIR] = /var/www/{{ domain }}/tmp
+{%- else %}
+php_admin_value[session.save_path] = /var/lib/awxops/shared-tmp
+php_admin_value[upload_tmp_dir] = /var/lib/awxops/shared-tmp
+php_admin_value[sys_temp_dir] = /var/lib/awxops/shared-tmp
+env[TMPDIR] = /var/lib/awxops/shared-tmp
+{%- endif %}
+
+php_admin_value[disable_functions] = exec,passthru,shell_exec,system,popen,proc_open,pcntl_exec,show_source
+{%- if woo_memory_limit %}
+php_admin_value[memory_limit] = {{ woo_memory_limit_val }}
+{%- endif %}

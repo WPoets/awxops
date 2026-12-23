@@ -1,0 +1,12 @@
+PermitRootLogin prohibit-password
+{%- if !allow_password %}
+PasswordAuthentication no
+{%- endif %}
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+MaxAuthTries 3
+LoginGraceTime 30
+X11Forwarding no
+{%- if ssh_port != 22 %}
+Port {{ ssh_port }}
+{%- endif %}

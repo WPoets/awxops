@@ -1,0 +1,14 @@
+# Block dotfiles except ACME /.well-known/
+location ~ /\.(?!well-known).* {
+    deny all;
+    access_log off;
+    log_not_found off;
+}
+
+# Static asset caching + suppress noisy logs
+location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
+    access_log off;
+    log_not_found off;
+    include /etc/nginx/snippets/security-headers.conf;
+    add_header Cache-Control "public, max-age=15552000, immutable";
+}

@@ -1,0 +1,18 @@
+location / {
+    try_files $uri $uri/ /index.php?$args;
+}
+
+location ~ \.php$ {
+    try_files $uri =404;
+    include fastcgi_params;
+    fastcgi_index index.php;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass $awx_php_sock;
+    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
+
+    fastcgi_buffers 16 16k;
+    fastcgi_buffer_size 32k;
+    fastcgi_read_timeout 120s;
+
+    include /etc/nginx/snippets/security-headers.conf;
+}

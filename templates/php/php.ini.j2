@@ -1,0 +1,30 @@
+[PHP]
+memory_limit = {{ memory_limit }}
+max_execution_time = 120
+max_input_time = 60
+max_input_vars = 3000
+upload_max_filesize = 64M
+post_max_size = 64M
+expose_php = Off
+cgi.fix_pathinfo = 0
+
+; disable_functions is set per pool, not here, so one site can be relaxed without relaxing all.
+
+[opcache]
+opcache.enable = 1
+opcache.enable_cli = 0
+opcache.memory_consumption = {{ opcache_memory_consumption }}
+opcache.interned_strings_buffer = 16
+opcache.max_accelerated_files = {{ opcache_max_accelerated_files }}
+opcache.revalidate_freq = 60
+opcache.validate_timestamps = 1
+opcache.save_comments = 1
+opcache.validate_permission = 1
+opcache.restrict_api = /usr/lib/awxops/opcache-api-disabled/
+{%- if jit_enabled %}
+opcache.jit = tracing
+opcache.jit_buffer_size = {{ opcache_jit_buffer_size }}
+{%- else %}
+opcache.jit = disable
+opcache.jit_buffer_size = 0
+{%- endif %}

@@ -1,0 +1,4 @@
+[Definition]
+# A failed WordPress login re-renders the form (200); a successful one redirects (302). 429 = already rate-limited.
+failregex = ^<HOST> \S+ \S+ \[[^\]]+\] "POST /wp-login\.php[^"]*" (?:200|429)
+ignoreregex =

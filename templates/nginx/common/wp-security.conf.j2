@@ -1,0 +1,51 @@
+# Block dotfiles except ACME /.well-known/
+location ~ /\.(?!well-known).* {
+    deny all;
+    access_log off;
+    log_not_found off;
+}
+
+# Block sensitive WordPress & backup files
+location ~* /(?:wp-config\.php|wp-config-sample\.php|readme\.html|license\.txt|debug\.log|\.(?:bak|conf|dist|fla|in[ci]|log|psd|sh|sql|sw[op]))$ {
+    deny all;
+    access_log off;
+    log_not_found off;
+}
+
+# Block PHP execution inside uploads & wp-content/cache
+location ~* /(?:uploads|files|wp-content/uploads)/.*\.php$ {
+    deny all;
+}
+
+# Rate-limit wp-login.php against credential stuffing
+location = /wp-login.php {
+    limit_req zone=wp_login burst=5 nodelay;
+    limit_req_status 429;
+    include fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass $awx_php_sock;
+    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
+    include /etc/nginx/snippets/security-headers.conf;
+}
+
+# Block xmlrpc.php by default (toggleable via `awxops site update --xmlrpc=on`)
+location = /xmlrpc.php {
+    if ($awx_xmlrpc = "0") {
+        return 403;
+    }
+    limit_req zone=wp_xmlrpc burst=2 nodelay;
+    limit_req_status 429;
+    include fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass $awx_php_sock;
+    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
+    include /etc/nginx/snippets/security-headers.conf;
+}
+
+# Static asset caching + suppress noisy logs
+location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
+    access_log off;
+    log_not_found off;
+    include /etc/nginx/snippets/security-headers.conf;
+    add_header Cache-Control "public, max-age=15552000, immutable";
+}

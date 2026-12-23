@@ -1,0 +1,91 @@
+mod cli;
+mod config;
+mod db;
+mod error;
+mod monitor;
+mod ops;
+mod os;
+mod security;
+mod site;
+mod stack;
+mod templates;
+mod util;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+
+use cli::{normalize_argv, Cli, Commands};
+use util::output::OutputContext;
+
+fn main() -> ExitCode {
+    let norm_args = normalize_argv(std::env::args());
+    let parsed = match Cli::try_parse_from(&norm_args) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = if e.use_stderr() { 2 } else { 0 };
+            let _ = e.print();
+            return ExitCode::from(code);
+        }
+    };
+
+    let filter = if parsed.global.verbose {
+        "debug"
+    } else if parsed.global.quiet {
+        "error"
+    } else {
+        "info"
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new(filter))
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    let mut out = OutputContext {
+        json: parsed.global.json,
+        quiet: parsed.global.quiet,
+        verbose: parsed.global.verbose,
+        warnings: Vec::new(),
+    };
+
+    let res = dispatch(parsed, &mut out);
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            if out.json {
+                out.print_json_err(&e);
+            } else {
+                eprintln!("Error (code {}): {e}", e.exit_code());
+                if let Some(detail) = e.detail() {
+                    if !detail.is_empty() {
+                        eprintln!("{detail}");
+                    }
+                }
+            }
+            ExitCode::from(e.exit_code() as u8)
+        }
+    }
+}
+
+fn dispatch(cli: Cli, out: &mut OutputContext) -> error::Result<()> {
+    let g = &cli.global;
+    match cli.command {
+        Commands::Stack(args) => stack::handle_stack(args, g, out),
+        Commands::Site(args) => site::handle_site(*args, g, out),
+        Commands::Db(args) => stack::db_tools::handle_db(args, g, out),
+        Commands::Tune(args) => stack::handle_tune(args, g, out),
+        Commands::Ssl(args) => stack::acme::handle_ssl(args, g, out),
+        Commands::Cron(args) => site::handle_cron(args, g, out),
+        Commands::Clean(args) => site::handle_clean(args, g, out),
+        Commands::Secure(args) => security::handle_secure(args, g, out),
+        Commands::Maintenance(args) => ops::handle_maintenance(args, g, out),
+        Commands::Info(args) => ops::handle_info(args, g, out),
+        Commands::Log(args) => ops::handle_log(args, g, out),
+        Commands::Sync => site::handle_sync(g, out),
+        Commands::Monitor(args) => monitor::handle_monitor(args, g, out),
+        Commands::Backup(args) => ops::handle_backup(args, g, out),
+        Commands::ShellInit => ops::handle_shell_init(g, out),
+        Commands::Import(args) => site::handle_import(args, g, out),
+    }
+}

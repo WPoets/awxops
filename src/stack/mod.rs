@@ -1,0 +1,1062 @@
+pub mod acme;
+pub mod db_tools;
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use askama::Template;
+use serde::Serialize;
+
+use crate::cli::stack::{StackArgs, StackComponentFlags, StackSubcommand};
+use crate::cli::tune::TuneArgs;
+use crate::cli::GlobalOpts;
+use crate::config::profile::{
+    allocate_php_worker_budget, compute_profile, detect_hardware, ComputedProfile, ProfileName,
+    ScalingOptions,
+};
+use crate::config::{AwxConfig, CONFIG_PATH};
+use crate::db::StateDb;
+use crate::error::{AwxError, Result};
+use crate::os::apt::{apt_install, apt_remove, apt_update, apt_upgrade, sync_upstream_repos};
+use crate::os::firewall::configure_default_ufw;
+use crate::os::release::{detect_nginx_capabilities, detect_os_release};
+use crate::os::swap::{probe_zram_available, setup_zram_and_swap};
+use crate::os::systemd::{apply_kernel_configs, daemon_reload, enable_now, is_active, unit_memory_bytes};
+use crate::os::users::{add_user_to_group, require_root};
+use crate::templates::*;
+use crate::util::output::OutputContext;
+use crate::util::tx::{atomic_write_file, ConfigTransaction, ValidationTarget};
+
+#[derive(Debug, Serialize)]
+pub struct StackStatusReport {
+    pub profile: ComputedProfile,
+    pub services: Vec<ServiceStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServiceStatus {
+    pub name: String,
+    pub active: bool,
+    pub memory_mb: Option<f64>,
+}
+
+pub fn handle_stack(args: StackArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    match args.command {
+        StackSubcommand::Install(flags) => install_stack(flags, global, out),
+        StackSubcommand::Remove(flags) => remove_stack(flags, false, global, out),
+        StackSubcommand::Purge(flags) => remove_stack(flags, true, global, out),
+        StackSubcommand::Upgrade(flags) => upgrade_stack(flags, global, out),
+        StackSubcommand::Status => stack_status(global, out),
+        StackSubcommand::Reset(flags) => reset_stack(flags, global, out),
+        StackSubcommand::Tune(tune) => handle_tune(tune, global, out),
+    }
+}
+
+pub fn handle_tune(tune: TuneArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    if !global.dry_run && tune.apply {
+        require_root()?;
+    }
+
+    let mut cfg = AwxConfig::load_default_path()?;
+    let db = StateDb::open_default().or_else(|_| StateDb::open_in_memory())?;
+    let sites = db.list_sites().unwrap_or_default();
+
+    if let Some(ref cv) = tune.cache_valid {
+        let parts: Vec<&str> = cv.split(',').map(|s| s.trim()).collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+            return Err(AwxError::InvalidArgs(
+                "--cache-valid requires <200_ttl,inactive,301_404_ttl>, e.g. 1h,20m,10m".to_string(),
+            ));
+        }
+        cfg.nginx.fastcgi_valid_200 = parts[0].to_string();
+        cfg.nginx.fastcgi_inactive = parts[1].to_string();
+        cfg.nginx.fastcgi_valid_other = parts[2].to_string();
+    }
+    if let Some(ref cs) = tune.cache_storage {
+        match cs.as_str() {
+            "disk" | "tmpfs" => cfg.nginx.cache_storage = cs.clone(),
+            other => {
+                return Err(AwxError::InvalidArgs(format!(
+                    "Invalid --cache-storage '{other}'; expected disk|tmpfs"
+                )));
+            }
+        }
+    }
+    if tune.db_heavy {
+        cfg.mariadb.db_heavy = true;
+    }
+    if tune.strict_acid {
+        cfg.mariadb.strict_acid = true;
+    }
+    if tune.redis_persist {
+        cfg.redis.persist = true;
+    }
+    if tune.no_jit {
+        cfg.php.jit_enabled = false;
+    }
+
+    let profile_name = ProfileName::parse(&global.profile)?;
+    let hw = detect_hardware(profile_name);
+    let woo_present = sites.iter().any(|s| s.woo_profile);
+    let mut php_versions: Vec<String> = sites
+        .iter()
+        .filter_map(|s| s.php_version.clone())
+        .collect();
+    php_versions.sort();
+    php_versions.dedup();
+    let php_version_count = php_versions.len().max(1);
+
+    let scaling_opts = ScalingOptions {
+        db_heavy: cfg.mariadb.db_heavy,
+        strict_acid: cfg.mariadb.strict_acid,
+        woo_present,
+        php_versions: php_version_count,
+        zram_available: hw.has_zram || probe_zram_available(),
+        jit_enabled: cfg.php.jit_enabled,
+        redis_persist: cfg.redis.persist,
+    };
+    let computed = compute_profile(&hw, &scaling_opts);
+
+    let mut tx = ConfigTransaction::default_new();
+    let php_ver = cfg.php.default_version.clone();
+    stage_all_service_configs(&mut tx, &computed, &cfg, &php_ver)?;
+
+    // Rebalance existing PHP pools from the new global budget
+    if !sites.is_empty() {
+        rebalance_php_pools_into_tx(&mut tx, &db, &sites, &computed, &cfg, false)?;
+    }
+
+    if global.dry_run || !tune.apply {
+        if global.dry_run {
+            out.print_dry_run(&tx.dry_run_steps());
+        } else if global.json {
+            out.print_json_ok(&serde_json::json!({
+                "applied": false,
+                "profile": computed,
+                "hint": "Pass --apply to write and reload configurations"
+            }));
+        } else {
+            out.info(format!(
+                "Computed profile: {} ({} MB RAM, {} vCPU)",
+                computed.tier_label, computed.ram_mb, computed.cpu_cores
+            ));
+            out.info(format!(
+                "  MariaDB InnoDB pool: {}M | Log: {}M | max_connections: {} | perf_schema: {}",
+                computed.innodb_buffer_pool_size_mb,
+                computed.innodb_log_file_size_mb,
+                computed.mariadb_max_connections,
+                if computed.mariadb_performance_schema { "ON" } else { "OFF" }
+            ));
+            out.info(format!(
+                "  PHP-FPM global max_children: {} (pm={}, OPcache={}M) | Redis maxmemory: {}mb",
+                computed.php_global_max_children,
+                computed.php_default_pm,
+                computed.opcache_memory_consumption,
+                computed.redis_maxmemory_mb
+            ));
+            out.info("Pass --apply to write and reload configurations.");
+        }
+        return Ok(());
+    }
+
+    cfg.save_to(Path::new(CONFIG_PATH))?;
+    if cfg.nginx.cache_storage == "tmpfs" {
+        ensure_nginx_tmpfs_mount(&computed)?;
+    }
+    tx.commit()?;
+
+    if global.json {
+        out.print_json_ok(&serde_json::json!({
+            "applied": true,
+            "profile": computed
+        }));
+    } else {
+        out.info(format!(
+            "Applied tuning profile '{}' and reloaded services.",
+            computed.tier_label
+        ));
+    }
+    Ok(())
+}
+
+fn install_stack(
+    flags: StackComponentFlags,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    flags.check_eol_php()?;
+    if !global.dry_run {
+        require_root()?;
+    }
+
+    let mut cfg = AwxConfig::load_default_path()?;
+    if let Some(ref repo) = flags.nginx_repo {
+        match repo.as_str() {
+            "nginx_org" | "distro" => cfg.nginx.repo = repo.clone(),
+            other => {
+                return Err(AwxError::InvalidArgs(format!(
+                    "Invalid --nginx-repo '{other}'; expected nginx_org|distro"
+                )));
+            }
+        }
+    }
+    if flags.redis_persist {
+        cfg.redis.persist = true;
+    }
+
+    let php_ver = selected_php_version(&flags, &cfg);
+    cfg.php.default_version = php_ver.clone();
+
+    let default_bundle = !flags.any_selected();
+    let want_nginx = default_bundle || flags.all || flags.nginx;
+    let want_php = default_bundle
+        || flags.all
+        || flags.php
+        || flags.php83
+        || flags.php84
+        || flags.php85;
+    let want_mariadb = default_bundle || flags.all || flags.mysql;
+    let want_redis = default_bundle || flags.all || flags.redis || want_php;
+    let want_wpcli = default_bundle || flags.all || flags.wpcli;
+    let want_composer = flags.all || flags.composer;
+    let want_ufw = default_bundle || flags.all || flags.ufw;
+    let want_fail2ban = default_bundle || flags.all || flags.fail2ban;
+    let want_monitor = default_bundle || flags.all || flags.monitor;
+    let want_adminer = flags.all || flags.adminer;
+    let want_phpmyadmin = flags.phpmyadmin;
+
+    let os = detect_os_release().or_else(|e| {
+        if global.dry_run {
+            Ok(crate::os::release::OsRelease {
+                distro: crate::os::release::Distro::Ubuntu,
+                version_id: "24.04".to_string(),
+                codename: "noble".to_string(),
+                apt_arch: "amd64".to_string(),
+            })
+        } else {
+            Err(e)
+        }
+    })?;
+
+    let profile_name = ProfileName::parse(&global.profile)?;
+    let hw = detect_hardware(profile_name);
+    let zram_ok = if global.dry_run {
+        true
+    } else {
+        probe_zram_available()
+    };
+    if !zram_ok {
+        out.warn("zram kernel module unavailable; expanding /swapfile to 2G fallback");
+    }
+
+    let computed = compute_profile(
+        &hw,
+        &ScalingOptions {
+            db_heavy: cfg.mariadb.db_heavy,
+            strict_acid: cfg.mariadb.strict_acid,
+            woo_present: false,
+            php_versions: 1,
+            zram_available: zram_ok,
+            jit_enabled: cfg.php.jit_enabled,
+            redis_persist: cfg.redis.persist,
+        },
+    );
+
+    let mut packages: Vec<String> = vec![
+        "curl".to_string(),
+        "gnupg2".to_string(),
+        "ca-certificates".to_string(),
+        "lsb-release".to_string(),
+        "zstd".to_string(),
+        "logrotate".to_string(),
+        "unzip".to_string(),
+        "sqlite3".to_string(),
+    ];
+    if want_nginx {
+        packages.push("nginx".to_string());
+    }
+    if want_php {
+        for ext in [
+            "fpm", "cli", "common", "curl", "gd", "imagick", "intl", "mbstring", "mysql",
+            "redis", "xml", "zip", "bcmath", "opcache",
+        ] {
+            packages.push(format!("php{php_ver}-{ext}"));
+        }
+    }
+    if want_mariadb {
+        packages.push("mariadb-server".to_string());
+        packages.push("mariadb-client".to_string());
+    }
+    if want_redis {
+        packages.push("redis-server".to_string());
+    }
+    if want_ufw {
+        packages.push("ufw".to_string());
+    }
+    if want_fail2ban {
+        packages.push("fail2ban".to_string());
+        packages.push("python3-systemd".to_string());
+    }
+
+    let mut tx = ConfigTransaction::default_new();
+    stage_all_service_configs(&mut tx, &computed, &cfg, &php_ver)?;
+
+    if global.dry_run {
+        let mut steps = tx.dry_run_steps();
+        steps.insert(
+            0,
+            crate::util::output::PlanStep::Run {
+                command: format!(
+                    "apt-get install -y {} (arch={}, codename={})",
+                    packages.join(" "),
+                    os.apt_arch,
+                    os.codename
+                ),
+            },
+        );
+        out.print_dry_run(&steps);
+        return Ok(());
+    }
+
+    // 1. Save /etc/awxops/config.toml & open SQLite DB
+    fs::create_dir_all("/etc/awxops/keys")?;
+    fs::create_dir_all("/etc/awxops/secrets")?;
+    fs::create_dir_all("/etc/awxops/ssl")?;
+    fs::create_dir_all("/var/log/awxops")?;
+    fs::create_dir_all("/var/lib/awxops/shared-tmp")?;
+    cfg.save_to(Path::new(CONFIG_PATH))?;
+    let db = StateDb::open_default()?;
+    db.set_meta("stack_installed", "1")?;
+    db.set_meta("default_php", &php_ver)?;
+
+    // 2. Sync upstream deb822 APT repos & install packages
+    sync_upstream_repos(&os, &cfg.nginx.repo, &cfg.nginx.branch, false)?;
+    apt_update()?;
+    let pkg_refs: Vec<&str> = packages.iter().map(|s| s.as_str()).collect();
+    apt_install(&pkg_refs)?;
+
+    // 3. OS Kernel / ZRAM / Swap tuning
+    setup_zram_and_swap(computed.zram_mb, computed.swapfile_mb)?;
+
+    // 4. Write sysctl, journald, THP tmpfiles, logrotate
+    atomic_write_file(
+        Path::new("/etc/sysctl.d/99-awxops.conf"),
+        SysctlTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/systemd/journald.conf.d/99-awxops.conf"),
+        JournaldTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/tmpfiles.d/awxops-thp.conf"),
+        TmpfilesThpTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/logrotate.d/awxops"),
+        LogrotateTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    apply_kernel_configs()?;
+
+    // 5. Remove distro default PHP www pool and Nginx default site
+    if want_php {
+        let _ = fs::remove_file(format!("/etc/php/{php_ver}/fpm/pool.d/www.conf"));
+        fs::create_dir_all("/var/lib/awxops/shared-tmp")?;
+        let _ = Command::new("chown")
+            .args(["www-data:www-data", "/var/lib/awxops/shared-tmp"])
+            .status();
+        let _ = Command::new("chmod")
+            .args(["0750", "/var/lib/awxops/shared-tmp"])
+            .status();
+    }
+    if want_nginx {
+        let _ = fs::remove_file("/etc/nginx/sites-enabled/default");
+        fs::create_dir_all("/var/cache/nginx")?;
+        let _ = Command::new("chown")
+            .args(["www-data:www-data", "/var/cache/nginx"])
+            .status();
+        let _ = Command::new("chmod")
+            .args(["0700", "/var/cache/nginx"])
+            .status();
+        if cfg.nginx.cache_storage == "tmpfs" {
+            ensure_nginx_tmpfs_mount(&computed)?;
+        }
+    }
+
+    // 6. Ensure Redis socket include in /etc/redis/redis.conf and group membership
+    if want_redis {
+        ensure_redis_include()?;
+        add_user_to_group("www-data", "redis");
+        fs::create_dir_all("/run/redis")?;
+    }
+
+    // 7. Write systemd drop-ins & core timers/units
+    install_systemd_units(&php_ver, want_monitor)?;
+
+    // 8. Validate and swap service configs atomically
+    tx.commit()?;
+
+    // 9. WP-CLI & Composer
+    if want_wpcli {
+        install_wpcli()?;
+    }
+    if want_composer {
+        install_composer()?;
+    }
+
+    // 10. UFW & Fail2Ban
+    if want_ufw {
+        configure_default_ufw(22)?;
+    }
+    if want_fail2ban {
+        atomic_write_file(
+            Path::new("/etc/fail2ban/filter.d/awxops-wplogin.conf"),
+            Fail2BanWpLoginFilterTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        atomic_write_file(
+            Path::new("/etc/fail2ban/jail.d/awxops.conf"),
+            Fail2BanJailTemplate { ssh_port: 22 }.render()?.as_bytes(),
+            0o644,
+        )?;
+        enable_now("fail2ban")?;
+    }
+
+    if want_adminer || want_phpmyadmin {
+        install_backend_tools(want_adminer, want_phpmyadmin, &cfg, &php_ver)?;
+    }
+
+    if global.json {
+        out.print_json_ok(&serde_json::json!({
+            "installed": true,
+            "profile": computed,
+            "php_version": php_ver,
+            "os": os
+        }));
+    } else {
+        out.info(format!(
+            "awxops stack installed ({} profile, {} MB RAM, PHP {php_ver}).",
+            computed.tier_label, computed.ram_mb
+        ));
+    }
+    Ok(())
+}
+
+fn remove_stack(
+    flags: StackComponentFlags,
+    purge: bool,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    flags.check_eol_php()?;
+    // Spec 04 §2.1: Redis can't be left out of the stack; stack remove/purge --redis exits 2.
+    if flags.redis && !flags.all {
+        return Err(AwxError::InvalidArgs(
+            "Redis is a mandatory core component and cannot be removed independently; use --all to remove the entire stack".to_string(),
+        ));
+    }
+    if !global.dry_run {
+        require_root()?;
+    }
+
+    let cfg = AwxConfig::load_default_path()?;
+    let php_ver = selected_php_version(&flags, &cfg);
+    let mut pkgs: Vec<String> = Vec::new();
+    let all = flags.all || !flags.any_selected();
+
+    if all || flags.nginx {
+        pkgs.push("nginx".to_string());
+    }
+    if all || flags.php || flags.php83 || flags.php84 || flags.php85 {
+        pkgs.push(format!("php{php_ver}-fpm"));
+        pkgs.push(format!("php{php_ver}-cli"));
+    }
+    if all || flags.mysql {
+        pkgs.push("mariadb-server".to_string());
+    }
+    if all {
+        pkgs.push("redis-server".to_string());
+    }
+    if all || flags.fail2ban {
+        pkgs.push("fail2ban".to_string());
+    }
+
+    if global.dry_run {
+        let action = if purge { "purge" } else { "remove" };
+        out.print_dry_run(&[crate::util::output::PlanStep::Run {
+            command: format!("apt-get {action} -y {}", pkgs.join(" ")),
+        }]);
+        return Ok(());
+    }
+
+    let refs: Vec<&str> = pkgs.iter().map(|s| s.as_str()).collect();
+    apt_remove(&refs, purge)?;
+    if global.json {
+        out.print_json_ok(&serde_json::json!({
+            "removed": pkgs,
+            "purged": purge
+        }));
+    } else {
+        out.info(format!(
+            "{} packages: {}",
+            if purge { "Purged" } else { "Removed" },
+            pkgs.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn upgrade_stack(
+    flags: StackComponentFlags,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    flags.check_eol_php()?;
+    if !global.dry_run {
+        require_root()?;
+    }
+    if global.dry_run {
+        out.print_dry_run(&[crate::util::output::PlanStep::Run {
+            command: "apt-get update && apt-get dist-upgrade -y".to_string(),
+        }]);
+        return Ok(());
+    }
+    apt_upgrade(false)?;
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "upgraded": true }));
+    } else {
+        out.info("Stack packages upgraded.");
+    }
+    Ok(())
+}
+
+fn stack_status(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    let cfg = AwxConfig::load_default_path()?;
+    let hw = detect_hardware(ProfileName::parse(&global.profile)?);
+    let computed = compute_profile(&hw, &ScalingOptions::default());
+
+    let php_unit = format!("php{}-fpm.service", cfg.php.default_version);
+    let candidates = [
+        "nginx.service",
+        php_unit.as_str(),
+        "mariadb.service",
+        "redis-server.service",
+        "fail2ban.service",
+        "awxops-monitor.service",
+    ];
+    let services: Vec<ServiceStatus> = candidates
+        .iter()
+        .map(|name| ServiceStatus {
+            name: (*name).to_string(),
+            active: is_active(name),
+            memory_mb: unit_memory_bytes(name)
+                .map(|b| ((b as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0),
+        })
+        .collect();
+
+    let report = StackStatusReport {
+        profile: computed,
+        services,
+    };
+
+    if global.json {
+        out.print_json_ok(&report);
+    } else {
+        out.info(format!(
+            "Profile: {} ({} MB RAM, {} vCPU)",
+            report.profile.tier_label, report.profile.ram_mb, report.profile.cpu_cores
+        ));
+        for s in &report.services {
+            let state = if s.active { "active" } else { "inactive" };
+            let mem = s
+                .memory_mb
+                .map(|m| format!("{m:.1} MB"))
+                .unwrap_or_else(|| "-".to_string());
+            out.info(format!("  {:<24} {:<10} {}", s.name, state, mem));
+        }
+    }
+    Ok(())
+}
+
+fn reset_stack(
+    flags: StackComponentFlags,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    flags.check_eol_php()?;
+    if !global.dry_run {
+        require_root()?;
+    }
+
+    let cfg = AwxConfig::load_default_path()?;
+    let php_ver = selected_php_version(&flags, &cfg);
+    let hw = detect_hardware(ProfileName::parse(&global.profile)?);
+    let computed = compute_profile(
+        &hw,
+        &ScalingOptions {
+            db_heavy: cfg.mariadb.db_heavy,
+            strict_acid: cfg.mariadb.strict_acid,
+            woo_present: false,
+            php_versions: 1,
+            zram_available: hw.has_zram,
+            jit_enabled: cfg.php.jit_enabled,
+            redis_persist: cfg.redis.persist,
+        },
+    );
+
+    let all = flags.all || !flags.any_selected();
+    let mut tx = ConfigTransaction::default_new();
+    if all || flags.nginx {
+        stage_nginx_configs(&mut tx, &computed, &cfg)?;
+    }
+    if all || flags.php || flags.php83 || flags.php84 || flags.php85 {
+        stage_php_configs(&mut tx, &computed, &cfg, &php_ver)?;
+    }
+    if all || flags.mysql {
+        stage_mariadb_config(&mut tx, &computed)?;
+    }
+    if all || flags.redis {
+        stage_redis_config(&mut tx, &computed, cfg.redis.persist)?;
+    }
+
+    if global.dry_run {
+        out.print_dry_run(&tx.dry_run_steps());
+        return Ok(());
+    }
+
+    tx.commit()?;
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "reset": true }));
+    } else {
+        out.info("Stack service configurations reset and reloaded.");
+    }
+    Ok(())
+}
+
+pub fn stage_all_service_configs(
+    tx: &mut ConfigTransaction,
+    computed: &ComputedProfile,
+    cfg: &AwxConfig,
+    php_ver: &str,
+) -> Result<()> {
+    stage_nginx_configs(tx, computed, cfg)?;
+    stage_php_configs(tx, computed, cfg, php_ver)?;
+    stage_mariadb_config(tx, computed)?;
+    stage_redis_config(tx, computed, cfg.redis.persist)?;
+    Ok(())
+}
+
+pub fn stage_nginx_configs(
+    tx: &mut ConfigTransaction,
+    computed: &ComputedProfile,
+    cfg: &AwxConfig,
+) -> Result<()> {
+    let caps = detect_nginx_capabilities();
+    tx.write_file(
+        "/etc/nginx/nginx.conf",
+        NginxConfTemplate::from_profile(computed, cfg).render()?,
+        0o644,
+    );
+    tx.write_file(
+        "/etc/nginx/conf.d/00-default-server.conf",
+        DefaultServerTemplate {
+            has_quic: caps.has_quic,
+        }
+        .render()?,
+        0o644,
+    );
+    tx.write_file(
+        "/etc/nginx/snippets/security-headers.conf",
+        SecurityHeadersTemplate.render()?,
+        0o644,
+    );
+    tx.write_file(
+        "/etc/nginx/common/wpfc.conf",
+        WpfcConfTemplate {
+            fastcgi_valid_200: cfg.nginx.fastcgi_valid_200.clone(),
+            fastcgi_valid_other: cfg.nginx.fastcgi_valid_other.clone(),
+        }
+        .render()?,
+        0o644,
+    );
+    tx.write_file(
+        "/etc/nginx/common/wp-security.conf",
+        WpSecurityConfTemplate.render()?,
+        0o644,
+    );
+    tx.write_file(
+        "/etc/nginx/common/wp-security-auth.conf",
+        WpSecurityAuthConfTemplate.render()?,
+        0o644,
+    );
+    tx.write_file(
+        "/etc/nginx/common/wpcommon-php.conf",
+        WpCommonPhpConfTemplate.render()?,
+        0o644,
+    );
+    tx.write_file(
+        "/etc/nginx/common/locations.conf",
+        LocationsConfTemplate.render()?,
+        0o644,
+    );
+    tx.add_validator(ValidationTarget::Nginx);
+    tx.add_reload("nginx.service", false);
+    Ok(())
+}
+
+pub fn stage_php_configs(
+    tx: &mut ConfigTransaction,
+    computed: &ComputedProfile,
+    cfg: &AwxConfig,
+    php_ver: &str,
+) -> Result<()> {
+    tx.write_file(
+        format!("/etc/php/{php_ver}/fpm/conf.d/99-awxops.ini"),
+        PhpIniTemplate::from_profile(computed, cfg.php.jit_enabled).render()?,
+        0o644,
+    );
+    tx.write_file(
+        format!("/etc/php/{php_ver}/fpm/php-fpm.conf"),
+        PhpFpmConfTemplate {
+            php_version: php_ver.to_string(),
+        }
+        .render()?,
+        0o644,
+    );
+    tx.add_validator(ValidationTarget::PhpFpm(php_ver.to_string()));
+    tx.add_reload(format!("php{php_ver}-fpm.service"), false);
+    Ok(())
+}
+
+pub fn stage_mariadb_config(tx: &mut ConfigTransaction, computed: &ComputedProfile) -> Result<()> {
+    tx.write_file(
+        "/etc/mysql/mariadb.conf.d/99-awxops.cnf",
+        MariaDbConfTemplate::from_profile(computed).render()?,
+        0o644,
+    );
+    tx.add_validator(ValidationTarget::MariaDb);
+    tx.add_reload("mariadb.service", true);
+    Ok(())
+}
+
+pub fn stage_redis_config(
+    tx: &mut ConfigTransaction,
+    computed: &ComputedProfile,
+    persist: bool,
+) -> Result<()> {
+    tx.write_file(
+        "/etc/redis/awxops.conf",
+        RedisConfTemplate::from_profile(computed, persist).render()?,
+        0o644,
+    );
+    tx.add_validator(ValidationTarget::Redis);
+    tx.add_reload("redis-server.service", true);
+    Ok(())
+}
+
+pub fn rebalance_php_pools_into_tx(
+    tx: &mut ConfigTransaction,
+    db: &StateDb,
+    sites: &[crate::db::SiteRecord],
+    computed: &ComputedProfile,
+    cfg: &AwxConfig,
+    force: bool,
+) -> Result<()> {
+    let isolated_sites: Vec<&crate::db::SiteRecord> = sites
+        .iter()
+        .filter(|s| s.php_version.is_some() && s.pool_mode == "isolated" && s.is_enabled)
+        .collect();
+    let shared_sites: Vec<&crate::db::SiteRecord> = sites
+        .iter()
+        .filter(|s| s.php_version.is_some() && s.pool_mode == "shared" && s.is_enabled)
+        .collect();
+
+    let participants = isolated_sites.len() + usize::from(!shared_sites.is_empty());
+    if participants == 0 {
+        return Ok(());
+    }
+
+    let allocs = allocate_php_worker_budget(computed.php_global_max_children, participants, force)?;
+
+    for (idx, site) in isolated_sites.iter().enumerate() {
+        let max_children = allocs[idx];
+        let php_ver = site
+            .php_version
+            .as_deref()
+            .unwrap_or(&cfg.php.default_version);
+        let user = site
+            .linux_user
+            .as_deref()
+            .unwrap_or("www-data");
+        let pool_conf = PhpPoolTemplate {
+            pool_slug: site.slug.clone(),
+            site_user: user.to_string(),
+            php_version: php_ver.to_string(),
+            pm_mode: site.pm_mode.clone(),
+            pm_max_children: max_children,
+            pm_start_servers: 1,
+            pm_min_spare_servers: 1,
+            pm_max_spare_servers: max_children.min(2),
+            slowlog_path: format!("/var/www/{}/logs/php-slow.log", site.domain),
+            is_isolated: true,
+            domain: site.domain.clone(),
+            woo_memory_limit: site.woo_profile,
+            woo_memory_limit_val: computed.php_memory_limit_woo.clone(),
+        }
+        .render()?;
+        tx.write_file(
+            format!("/etc/php/{php_ver}/fpm/pool.d/{}.conf", site.slug),
+            pool_conf,
+            0o644,
+        );
+        tx.add_validator(ValidationTarget::PhpFpm(php_ver.to_string()));
+        tx.add_reload(format!("php{php_ver}-fpm.service"), false);
+
+        let mut updated = (*site).clone();
+        updated.pm_max_children = Some(max_children as i64);
+        let _ = db.update_site(&updated);
+    }
+
+    if !shared_sites.is_empty() {
+        let shared_max = *allocs.last().unwrap_or(&2);
+        let _ = db.set_meta("shared_pool_max_children", &shared_max.to_string());
+        let php_ver = &cfg.php.default_version;
+        let woo_any = shared_sites.iter().any(|s| s.woo_profile);
+        let pool_conf = PhpPoolTemplate {
+            pool_slug: "shared".to_string(),
+            site_user: "www-data".to_string(),
+            php_version: php_ver.to_string(),
+            pm_mode: computed.php_default_pm.clone(),
+            pm_max_children: shared_max,
+            pm_start_servers: 1,
+            pm_min_spare_servers: 1,
+            pm_max_spare_servers: shared_max.min(2),
+            slowlog_path: "/var/log/awxops/php-shared-slow.log".to_string(),
+            is_isolated: false,
+            domain: "shared".to_string(),
+            woo_memory_limit: woo_any,
+            woo_memory_limit_val: computed.php_memory_limit_woo.clone(),
+        }
+        .render()?;
+        tx.write_file(
+            format!("/etc/php/{php_ver}/fpm/pool.d/shared.conf"),
+            pool_conf,
+            0o644,
+        );
+        tx.add_validator(ValidationTarget::PhpFpm(php_ver.to_string()));
+        tx.add_reload(format!("php{php_ver}-fpm.service"), false);
+    }
+
+    Ok(())
+}
+
+fn ensure_redis_include() -> Result<()> {
+    let redis_conf = Path::new("/etc/redis/redis.conf");
+    if !redis_conf.exists() {
+        return Ok(());
+    }
+    let content = fs::read_to_string(redis_conf)?;
+    let include_line = "include /etc/redis/awxops.conf";
+    if !content.lines().any(|l| l.trim() == include_line) {
+        let mut updated = content;
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(include_line);
+        updated.push('\n');
+        atomic_write_file(redis_conf, updated.as_bytes(), 0o644)?;
+    }
+    Ok(())
+}
+
+fn ensure_nginx_tmpfs_mount(computed: &ComputedProfile) -> Result<()> {
+    fs::create_dir_all("/var/cache/nginx-tmpfs")?;
+    let unit = SystemdNginxTmpfsMountTemplate {
+        tmpfs_size: computed.fastcgi_max_size.clone(),
+    }
+    .render()?;
+    atomic_write_file(
+        Path::new("/etc/systemd/system/var-cache-nginx\\x2dtmpfs.mount"),
+        unit.as_bytes(),
+        0o644,
+    )?;
+    daemon_reload()?;
+    enable_now("var-cache-nginx\\x2dtmpfs.mount")?;
+    Ok(())
+}
+
+fn install_systemd_units(php_ver: &str, enable_monitor: bool) -> Result<()> {
+    atomic_write_file(
+        Path::new(&format!("/etc/systemd/system/php{php_ver}-fpm.service.d/awxops.conf")),
+        SystemdPhpFpmDropInTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/systemd/system/mariadb.service.d/awxops.conf"),
+        SystemdMariaDbDropInTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/systemd/system/awxops-purge@.path"),
+        SystemdPurgePathTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/systemd/system/awxops-purge@.service"),
+        SystemdPurgeServiceTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/systemd/system/awxops-ssl-renew.service"),
+        SystemdSslRenewServiceTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/systemd/system/awxops-ssl-renew.timer"),
+        SystemdSslRenewTimerTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/systemd/system/awxops-wpcron.service"),
+        SystemdWpCronServiceTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/systemd/system/awxops-wpcron.timer"),
+        SystemdWpCronTimerTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+    atomic_write_file(
+        Path::new("/etc/systemd/system/awxops-monitor.service"),
+        SystemdMonitorServiceTemplate.render()?.as_bytes(),
+        0o644,
+    )?;
+
+    daemon_reload()?;
+    enable_now("awxops-ssl-renew.timer")?;
+    enable_now("awxops-wpcron.timer")?;
+    if enable_monitor {
+        enable_now("awxops-monitor.service")?;
+    }
+    Ok(())
+}
+
+fn install_wpcli() -> Result<()> {
+    let dest = Path::new("/usr/local/bin/wp");
+    if dest.exists() {
+        return Ok(());
+    }
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
+            "-o",
+            "/usr/local/bin/wp",
+        ])
+        .output()
+        .map_err(|e| AwxError::ExternalCommandFailed {
+            cmd: "curl wp-cli.phar".to_string(),
+            detail: e.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: "curl wp-cli.phar".to_string(),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    let _ = Command::new("chmod").args(["0755", "/usr/local/bin/wp"]).status();
+    Ok(())
+}
+
+fn install_composer() -> Result<()> {
+    let dest = Path::new("/usr/local/bin/composer");
+    if dest.exists() {
+        return Ok(());
+    }
+    let status = Command::new("sh")
+        .args([
+            "-c",
+            "curl -fsSL https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer",
+        ])
+        .status()
+        .map_err(|e| AwxError::ExternalCommandFailed {
+            cmd: "install composer".to_string(),
+            detail: e.to_string(),
+        })?;
+    if !status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: "install composer".to_string(),
+            detail: "Composer installation failed".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn install_backend_tools(
+    adminer: bool,
+    phpmyadmin: bool,
+    cfg: &AwxConfig,
+    php_ver: &str,
+) -> Result<()> {
+    fs::create_dir_all("/var/www/22222/htdocs")?;
+    if adminer {
+        fs::create_dir_all("/var/www/22222/htdocs/db/adminer")?;
+        let _ = Command::new("curl")
+            .args([
+                "-fsSL",
+                "https://www.adminer.org/latest.php",
+                "-o",
+                "/var/www/22222/htdocs/db/adminer/index.php",
+            ])
+            .status();
+    }
+    if phpmyadmin {
+        fs::create_dir_all("/var/www/22222/htdocs/db/pma")?;
+        let _ = Command::new("sh")
+            .args([
+                "-c",
+                "curl -fsSL https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-all-languages.tar.gz | tar xz --strip-components=1 -C /var/www/22222/htdocs/db/pma",
+            ])
+            .status();
+    }
+
+    let caps = detect_nginx_capabilities();
+    let vhost = VhostBackendTemplate {
+        tools_port: cfg.general.tools_port,
+        php_version: php_ver.to_string(),
+        has_ssl: false,
+        http2_modern: caps.http2_modern,
+        ssl_cert_path: String::new(),
+        ssl_key_path: String::new(),
+        allow_ips: Vec::new(),
+        auth_enabled: Path::new("/etc/awxops/htpasswd/22222").exists(),
+    }
+    .render()?;
+
+    let mut tx = ConfigTransaction::default_new();
+    tx.write_file("/etc/nginx/sites-available/22222", vhost, 0o644);
+    tx.symlink(
+        "/etc/nginx/sites-available/22222",
+        "/etc/nginx/sites-enabled/22222",
+    );
+    tx.add_validator(ValidationTarget::Nginx);
+    tx.add_reload("nginx.service", false);
+    tx.commit()?;
+    Ok(())
+}
+
+fn selected_php_version(flags: &StackComponentFlags, cfg: &AwxConfig) -> String {
+    if flags.php83 {
+        "8.3".to_string()
+    } else if flags.php84 {
+        "8.4".to_string()
+    } else if flags.php85 {
+        "8.5".to_string()
+    } else {
+        cfg.php.default_version.clone()
+    }
+}

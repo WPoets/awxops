@@ -1,0 +1,55 @@
+server {
+{%- if has_ssl %}
+{%- if http2_modern %}
+    listen {{ tools_port }} ssl;
+    listen [::]:{{ tools_port }} ssl;
+    http2 on;
+{%- else %}
+    listen {{ tools_port }} ssl http2;
+    listen [::]:{{ tools_port }} ssl http2;
+{%- endif %}
+    ssl_certificate     {{ ssl_cert_path }};
+    ssl_certificate_key {{ ssl_key_path }};
+{%- else %}
+    listen {{ tools_port }};
+    listen [::]:{{ tools_port }};
+{%- endif %}
+    server_name _;
+
+    root /var/www/22222/htdocs;
+    index index.php index.html;
+
+    access_log /var/log/nginx/22222-access.log;
+    error_log  /var/log/nginx/22222-error.log warn;
+
+{%- for cidr in allow_ips %}
+    allow {{ cidr }};
+{%- endfor %}
+{%- if !allow_ips.is_empty() %}
+    deny all;
+{%- endif %}
+
+{%- if auth_enabled %}
+    auth_basic "awxops Backend Tools";
+    auth_basic_user_file /etc/awxops/htpasswd/22222;
+{%- endif %}
+
+    set $awx_php_sock "unix:/run/php/php{{ php_version }}-fpm-shared.sock";
+    set $awx_hsts     "";
+    set $awx_alt_svc  "";
+
+    include /etc/nginx/snippets/security-headers.conf;
+
+    location / {
+        try_files $uri $uri/ /index.php?$args;
+    }
+
+    location ~ \.php$ {
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_pass $awx_php_sock;
+        include /etc/nginx/snippets/security-headers.conf;
+    }
+}

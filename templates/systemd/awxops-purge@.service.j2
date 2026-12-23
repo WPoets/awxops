@@ -1,0 +1,7 @@
+[Unit]
+Description=awxops FastCGI Cache Purge Worker for %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/awxops clean --fastcgi --queue %i
+Nice=10

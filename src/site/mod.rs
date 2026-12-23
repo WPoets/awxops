@@ -1,0 +1,1732 @@
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use askama::Template;
+use md5::{Digest, Md5};
+use serde::Serialize;
+
+use crate::cli::clean::CleanArgs;
+use crate::cli::cron::{CronArgs, CronSubcommand};
+use crate::cli::import::ImportArgs;
+use crate::cli::site::{SiteArgs, SiteCloneArgs, SiteDeleteFlags, SiteMutateFlags, SiteSubcommand};
+use crate::cli::GlobalOpts;
+use crate::config::profile::{compute_profile, detect_hardware, ProfileName, ScalingOptions};
+use crate::config::AwxConfig;
+use crate::db::{NewSite, SiteRecord, StateDb};
+use crate::error::{AwxError, Result};
+use crate::os::release::detect_nginx_capabilities;
+use crate::os::systemd::{daemon_reload, disable_now, enable_now};
+use crate::os::users::{
+    enforce_webroot_permissions, ensure_site_user, remove_site_user, require_root, run_as_user,
+};
+use crate::stack::acme::{issue_certificate, purge_certificate};
+use crate::stack::db_tools::run_mariadb_admin_sql;
+use crate::stack::rebalance_php_pools_into_tx;
+use crate::templates::{render_site_vhost, WpPurgeMuPluginTemplate};
+use crate::util::output::OutputContext;
+use crate::util::password::{
+    domain_to_slug, random_password, random_wp_prefix, site_linux_user, validate_domain,
+};
+use crate::util::tx::{atomic_write_file, ConfigTransaction, ValidationTarget};
+
+#[derive(Debug, Serialize)]
+pub struct SiteCreateOutput {
+    pub site: SiteRecord,
+    pub wp_admin_user: Option<String>,
+    pub wp_admin_pass: Option<String>,
+}
+
+pub fn handle_site(args: SiteArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    match args.command {
+        SiteSubcommand::Create(flags) => site_create(flags, global, out),
+        SiteSubcommand::Update(flags) => site_update(flags, global, out),
+        SiteSubcommand::Delete(flags) => site_delete(flags, global, out),
+        SiteSubcommand::List => site_list(global, out),
+        SiteSubcommand::Info(t) => site_info(&t.domain, global, out),
+        SiteSubcommand::Show(t) => site_show(&t.domain, global, out),
+        SiteSubcommand::Edit(t) => site_edit(&t.domain, global, out),
+        SiteSubcommand::Enable(t) => site_toggle(&t.domain, true, global, out),
+        SiteSubcommand::Disable(t) => site_toggle(&t.domain, false, global, out),
+        SiteSubcommand::Cd(t) => site_cd(&t.domain, global, out),
+        SiteSubcommand::Clone(c) => site_clone(c, global, out),
+    }
+}
+
+fn check_eol_php_site(flags: &SiteMutateFlags) -> Result<()> {
+    for (flag, ver) in [
+        (flags.php74, "7.4"),
+        (flags.php80, "8.0"),
+        (flags.php81, "8.1"),
+        (flags.php82, "8.2"),
+    ] {
+        if flag {
+            return Err(AwxError::InvalidArgs(format!(
+                "PHP {ver} is end-of-life and unsupported by awxops; use --php83, --php84, or --php85"
+            )));
+        }
+    }
+    if let Some(ref v) = flags.php {
+        if matches!(v.as_str(), "7.4" | "8.0" | "8.1" | "8.2") {
+            return Err(AwxError::InvalidArgs(format!(
+                "PHP {v} is end-of-life and unsupported by awxops"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_site_type_and_cache(
+    flags: &SiteMutateFlags,
+    out: &mut OutputContext,
+) -> Result<(String, String)> {
+    let mut selected = Vec::new();
+    if flags.html {
+        selected.push(("html", "none"));
+    }
+    if flags.php.as_deref() == Some("") {
+        selected.push(("php", "none"));
+    }
+    if flags.mysql {
+        selected.push(("mysql", "none"));
+    }
+    if flags.wp {
+        selected.push(("wp", "none"));
+    }
+    if flags.wpfc {
+        selected.push(("wp", "wpfc"));
+    }
+    if flags.wpredis {
+        out.warn("--wpredis mapped to --wpfc + Redis object cache on upstream nginx.org builds");
+        selected.push(("wp", "wpfc"));
+    }
+    if flags.wprocket {
+        selected.push(("wp", "wprocket"));
+    }
+    if flags.wpce {
+        selected.push(("wp", "wpce"));
+    }
+    if flags.wpsc {
+        selected.push(("wp", "wpsc"));
+    }
+    if flags.wpsubdir {
+        selected.push(("wpsubdir", "wpfc"));
+    }
+    if flags.wpsubdomain {
+        selected.push(("wpsubdomain", "wpfc"));
+    }
+    if flags.proxy.is_some() {
+        selected.push(("proxy", "none"));
+    }
+    if flags.alias.is_some() {
+        selected.push(("alias", "none"));
+    }
+
+    if selected.len() > 1 {
+        return Err(AwxError::InvalidArgs(
+            "Site type flags are mutually exclusive".to_string(),
+        ));
+    }
+    if let Some((st, ct)) = selected.first() {
+        Ok(((*st).to_string(), (*ct).to_string()))
+    } else {
+        Ok(("html".to_string(), "none".to_string()))
+    }
+}
+
+fn resolve_php_version(flags: &SiteMutateFlags, cfg: &AwxConfig) -> String {
+    if flags.php83 {
+        "8.3".to_string()
+    } else if flags.php84 {
+        "8.4".to_string()
+    } else if flags.php85 {
+        "8.5".to_string()
+    } else if let Some(ref v) = flags.php {
+        if !v.is_empty() {
+            v.clone()
+        } else {
+            cfg.php.default_version.clone()
+        }
+    } else {
+        cfg.php.default_version.clone()
+    }
+}
+
+fn parse_two_ttls(spec: &str) -> Result<(String, String)> {
+    let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
+    if parts.len() != 2 || parts.iter().any(|p| p.is_empty()) {
+        return Err(AwxError::InvalidArgs(
+            "--cache-valid on site requires <200_ttl,301_404_ttl>, e.g. 1h,10m".to_string(),
+        ));
+    }
+    Ok((parts[0].to_string(), parts[1].to_string()))
+}
+
+fn site_create(
+    flags: SiteMutateFlags,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    check_eol_php_site(&flags)?;
+    validate_domain(&flags.domain)?;
+
+    if let Some(Some(ref le_mode)) = flags.letsencrypt {
+        if le_mode == "wildcard" && flags.dns.is_none() {
+            return Err(AwxError::InvalidArgs(
+                "--le=wildcard requires --dns=<provider> (e.g. --dns=dns_cf)".to_string(),
+            ));
+        }
+    }
+
+    if !global.dry_run {
+        require_root()?;
+    }
+
+    let cfg = AwxConfig::load_default_path()?;
+    let (site_type, cache_type) = resolve_site_type_and_cache(&flags, out)?;
+    let is_wp = matches!(site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain");
+    let needs_php = matches!(
+        site_type.as_str(),
+        "php" | "mysql" | "wp" | "wpsubdir" | "wpsubdomain"
+    );
+    let needs_db = matches!(
+        site_type.as_str(),
+        "mysql" | "wp" | "wpsubdir" | "wpsubdomain"
+    );
+
+    let php_version = if needs_php {
+        Some(resolve_php_version(&flags, &cfg))
+    } else {
+        None
+    };
+
+    let pool_mode = match flags.pool.as_deref() {
+        Some("isolated") => "isolated".to_string(),
+        Some("shared") => "shared".to_string(),
+        Some(other) => {
+            return Err(AwxError::InvalidArgs(format!(
+                "Invalid --pool '{other}'; expected isolated|shared"
+            )));
+        }
+        None => cfg.php.pool_mode.clone(),
+    };
+
+    let hw = detect_hardware(ProfileName::parse(&global.profile)?);
+    let db = if global.dry_run {
+        StateDb::open_default().or_else(|_| StateDb::open_in_memory())?
+    } else {
+        StateDb::open_default()?
+    };
+
+    if db.get_site(&flags.domain)?.is_some() {
+        return Err(AwxError::PreflightFailed(format!(
+            "Site '{}' already exists",
+            flags.domain
+        )));
+    }
+
+    let existing_sites = db.list_sites()?;
+    let woo_present = flags.woo || existing_sites.iter().any(|s| s.woo_profile);
+    let mut active_php_vers: Vec<String> = existing_sites
+        .iter()
+        .filter_map(|s| s.php_version.clone())
+        .collect();
+    if let Some(ref pv) = php_version {
+        active_php_vers.push(pv.clone());
+    }
+    active_php_vers.sort();
+    active_php_vers.dedup();
+    let computed = compute_profile(
+        &hw,
+        &ScalingOptions {
+            db_heavy: cfg.mariadb.db_heavy,
+            strict_acid: cfg.mariadb.strict_acid,
+            woo_present,
+            php_versions: active_php_vers.len().max(1),
+            zram_available: hw.has_zram,
+            jit_enabled: cfg.php.jit_enabled,
+            redis_persist: cfg.redis.persist,
+        },
+    );
+
+    let pm_mode = flags
+        .pm
+        .clone()
+        .unwrap_or_else(|| computed.php_default_pm.clone());
+
+    let (cache_valid_200, cache_valid_other) = if let Some(ref cv) = flags.cache_valid {
+        let (a, b) = parse_two_ttls(cv)?;
+        (Some(a), Some(b))
+    } else {
+        (None, None)
+    };
+
+    let slug = domain_to_slug(&flags.domain);
+    let linux_user = if needs_php {
+        if pool_mode == "isolated" {
+            Some(site_linux_user(&slug))
+        } else {
+            Some("www-data".to_string())
+        }
+    } else {
+        None
+    };
+
+    let redis_db = if is_wp {
+        Some(db.allocate_redis_db()?)
+    } else {
+        None
+    };
+
+    let (db_name, db_user) = if needs_db {
+        let base = format!("wp_{}", slug.chars().take(24).collect::<String>());
+        (Some(base.clone()), Some(base))
+    } else {
+        (None, None)
+    };
+
+    let webroot = format!("/var/www/{}/htdocs", flags.domain);
+
+    let new_site = SiteRecord {
+        id: 0,
+        domain: flags.domain.clone(),
+        slug: slug.clone(),
+        site_type: site_type.clone(),
+        cache_type: cache_type.clone(),
+        cache_valid_200,
+        cache_valid_other,
+        object_cache: is_wp,
+        redis_db,
+        php_version: php_version.clone(),
+        pool_mode: pool_mode.clone(),
+        pm_mode,
+        pm_max_children: None,
+        woo_profile: flags.woo,
+        linux_user: linux_user.clone(),
+        webroot: webroot.clone(),
+        db_name: db_name.clone(),
+        db_user: db_user.clone(),
+        db_host: if needs_db {
+            Some("localhost".to_string())
+        } else {
+            None
+        },
+        ssl_enabled: false,
+        ssl_provider: None,
+        ssl_client: None,
+        dns_provider: None,
+        ssl_expires_at: None,
+        hsts_enabled: flags.hsts,
+        xmlrpc_enabled: flags.xmlrpc.as_deref() == Some("on"),
+        wp_admin_auth: false,
+        is_enabled: true,
+        proxy_target: flags.proxy.clone(),
+        alias_target: flags.alias.clone(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let caps = detect_nginx_capabilities();
+    let vhost_http = render_site_vhost(&new_site, caps.http2_modern, caps.has_quic)?;
+    let mut all_sites_for_budget = existing_sites.clone();
+    all_sites_for_budget.push(new_site.clone());
+
+    let mut tx = ConfigTransaction::default_new();
+    tx.write_file(
+        format!("/etc/nginx/sites-available/{}", flags.domain),
+        vhost_http,
+        0o644,
+    );
+    tx.symlink(
+        format!("/etc/nginx/sites-available/{}", flags.domain),
+        format!("/etc/nginx/sites-enabled/{}", flags.domain),
+    );
+    tx.add_validator(ValidationTarget::Nginx);
+    tx.add_reload("nginx.service", false);
+    rebalance_php_pools_into_tx(
+        &mut tx,
+        &db,
+        &all_sites_for_budget,
+        &computed,
+        &cfg,
+        flags.force,
+    )?;
+
+    if global.dry_run {
+        out.print_dry_run(&tx.dry_run_steps());
+        return Ok(());
+    }
+
+    // 1. Create Linux user and site directories
+    let site_base = format!("/var/www/{}", flags.domain);
+    fs::create_dir_all(format!("{site_base}/htdocs"))?;
+    fs::create_dir_all(format!("{site_base}/tmp/wp-cli"))?;
+    fs::create_dir_all(format!("{site_base}/conf/nginx"))?;
+    fs::create_dir_all(format!("{site_base}/logs"))?;
+    fs::create_dir_all(format!("{site_base}/backups"))?;
+
+    if let Some(ref user) = linux_user {
+        if user != "www-data" {
+            ensure_site_user(user)?;
+        }
+        enforce_webroot_permissions(Path::new(&webroot), user)?;
+        let _ = Command::new("chown")
+            .args(["-R", &format!("{user}:{user}"), &format!("{site_base}/tmp")])
+            .status();
+        let _ = Command::new("chmod")
+            .args(["0750", &format!("{site_base}/tmp")])
+            .status();
+    }
+
+    // 2. Create MariaDB database & user if needed
+    let db_pass = if let (Some(ref dn), Some(ref du)) = (&db_name, &db_user) {
+        let pass = random_password(24);
+        let sql = format!(
+            "CREATE DATABASE IF NOT EXISTS `{dn}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; \
+             CREATE USER IF NOT EXISTS '{du}'@'localhost' IDENTIFIED BY '{pass}'; \
+             GRANT ALL PRIVILEGES ON `{dn}`.* TO '{du}'@'localhost'; \
+             FLUSH PRIVILEGES;"
+        );
+        run_mariadb_admin_sql(&sql)?;
+        let secret_toml = format!("db_name = \"{dn}\"\ndb_user = \"{du}\"\ndb_pass = \"{pass}\"\n");
+        atomic_write_file(
+            Path::new(&format!("/etc/awxops/secrets/{slug}.toml")),
+            secret_toml.as_bytes(),
+            0o600,
+        )?;
+        Some(pass)
+    } else {
+        None
+    };
+
+    // 3. Persist SQLite record & commit Nginx + PHP-FPM transaction
+    let mut inserted = db.insert_site(&NewSite {
+        domain: new_site.domain.clone(),
+        slug: new_site.slug.clone(),
+        site_type: new_site.site_type.clone(),
+        cache_type: new_site.cache_type.clone(),
+        cache_valid_200: new_site.cache_valid_200.clone(),
+        cache_valid_other: new_site.cache_valid_other.clone(),
+        object_cache: new_site.object_cache,
+        redis_db: new_site.redis_db,
+        php_version: new_site.php_version.clone(),
+        pool_mode: new_site.pool_mode.clone(),
+        pm_mode: new_site.pm_mode.clone(),
+        pm_max_children: new_site.pm_max_children,
+        woo_profile: new_site.woo_profile,
+        linux_user: new_site.linux_user.clone(),
+        webroot: new_site.webroot.clone(),
+        db_name: new_site.db_name.clone(),
+        db_user: new_site.db_user.clone(),
+        db_host: new_site.db_host.clone(),
+        ssl_enabled: false,
+        ssl_provider: None,
+        ssl_client: None,
+        dns_provider: None,
+        ssl_expires_at: None,
+        hsts_enabled: new_site.hsts_enabled,
+        xmlrpc_enabled: new_site.xmlrpc_enabled,
+        wp_admin_auth: false,
+        is_enabled: true,
+        proxy_target: new_site.proxy_target.clone(),
+        alias_target: new_site.alias_target.clone(),
+    })?;
+
+    tx.commit()?;
+
+    // 4. Install WordPress via WP-CLI as the site's own user (never --allow-root)
+    let mut wp_admin_user = None;
+    let mut wp_admin_pass = None;
+    if is_wp && !flags.vhostonly {
+        let user_for_wp = linux_user.as_deref().unwrap_or("www-data");
+        let tmp_dir = format!("{site_base}/tmp");
+        let cache_dir = format!("{tmp_dir}/wp-cli");
+        let env = [("HOME", tmp_dir.as_str()), ("WP_CLI_CACHE_DIR", cache_dir.as_str())];
+
+        run_as_user(
+            user_for_wp,
+            &env,
+            "wp",
+            &["core", "download", &format!("--path={webroot}")],
+        )?;
+
+        let prefix = flags.prefix.clone().unwrap_or_else(|| {
+            if flags.wo_compat {
+                "wp_".to_string()
+            } else {
+                random_wp_prefix()
+            }
+        });
+        let rdb = redis_db.unwrap_or(1);
+        let extra_php = format!(
+            "define('DISALLOW_FILE_EDIT', true);\n\
+             define('DISABLE_WP_CRON', true);\n\
+             define('FS_CHMOD_DIR', 02750);\n\
+             define('FS_CHMOD_FILE', 0640);\n\
+             define('WP_REDIS_SCHEME', 'unix');\n\
+             define('WP_REDIS_PATH', '/run/redis/redis-server.sock');\n\
+             define('WP_REDIS_DATABASE', {rdb});\n"
+        );
+
+        run_as_user(
+            user_for_wp,
+            &env,
+            "wp",
+            &[
+                "config",
+                "create",
+                &format!("--path={webroot}"),
+                &format!("--dbname={}", db_name.as_deref().unwrap_or("")),
+                &format!("--dbuser={}", db_user.as_deref().unwrap_or("")),
+                &format!("--dbpass={}", db_pass.as_deref().unwrap_or("")),
+                "--dbhost=localhost",
+                &format!("--dbprefix={prefix}"),
+                &format!("--extra-php={extra_php}"),
+            ],
+        )?;
+
+        let admin_user = flags.user.clone().unwrap_or_else(|| "awxadmin".to_string());
+        let admin_pass = flags.pass.clone().unwrap_or_else(|| random_password(20));
+        let admin_email = flags
+            .email
+            .clone()
+            .unwrap_or_else(|| format!("admin@{}", flags.domain));
+        let title = flags.title.clone().unwrap_or_else(|| flags.domain.clone());
+        let install_cmd = match site_type.as_str() {
+            "wpsubdir" => "multisite-install",
+            "wpsubdomain" => "multisite-install",
+            _ => "install",
+        };
+        let mut install_args = vec![
+            "core".to_string(),
+            install_cmd.to_string(),
+            format!("--path={webroot}"),
+            format!("--url=http://{}", flags.domain),
+            format!("--title={title}"),
+            format!("--admin_user={admin_user}"),
+            format!("--admin_password={admin_pass}"),
+            format!("--admin_email={admin_email}"),
+            "--skip-email".to_string(),
+        ];
+        if site_type == "wpsubdomain" {
+            install_args.push("--subdomains".to_string());
+        }
+        let arg_refs: Vec<&str> = install_args.iter().map(|s| s.as_str()).collect();
+        run_as_user(user_for_wp, &env, "wp", &arg_refs)?;
+
+        // Install & activate Redis Object Cache on every WP site
+        let _ = run_as_user(
+            user_for_wp,
+            &env,
+            "wp",
+            &[
+                "plugin",
+                "install",
+                "redis-cache",
+                "--activate",
+                &format!("--path={webroot}"),
+            ],
+        );
+        let _ = run_as_user(
+            user_for_wp,
+            &env,
+            "wp",
+            &["redis", "enable", &format!("--path={webroot}")],
+        );
+
+        // Install awxops-purge mu-plugin and systemd path unit on --wpfc
+        if cache_type == "wpfc" {
+            let mu_dir = format!("{webroot}/wp-content/mu-plugins");
+            fs::create_dir_all(&mu_dir)?;
+            let mu_code = WpPurgeMuPluginTemplate {
+                domain: flags.domain.clone(),
+            }
+            .render()?;
+            atomic_write_file(
+                Path::new(&format!("{mu_dir}/awxops-purge.php")),
+                mu_code.as_bytes(),
+                0o640,
+            )?;
+            let queue_file = format!("{site_base}/tmp/purge.queue");
+            atomic_write_file(Path::new(&queue_file), b"", 0o640)?;
+            let _ = Command::new("chown")
+                .args([&format!("{user_for_wp}:{user_for_wp}"), &queue_file])
+                .status();
+            let _ = daemon_reload();
+            let _ = enable_now(&format!("awxops-purge@{}.path", flags.domain));
+        }
+
+        enforce_webroot_permissions(Path::new(&webroot), user_for_wp)?;
+        wp_admin_user = Some(admin_user);
+        wp_admin_pass = Some(admin_pass);
+    } else if site_type == "html" {
+        let index = format!("{webroot}/index.html");
+        if !Path::new(&index).exists() {
+            atomic_write_file(
+                Path::new(&index),
+                format!("<h1>{}</h1>\n", flags.domain).as_bytes(),
+                0o644,
+            )?;
+        }
+    }
+
+    // 5. Issue Let's Encrypt certificate if `-le` / `--letsencrypt` requested
+    if let Some(ref le_opt) = flags.letsencrypt {
+        let wildcard = le_opt.as_deref() == Some("wildcard");
+        let issued = issue_certificate(&inserted, wildcard, flags.dns.as_deref(), &cfg)?;
+        inserted.ssl_enabled = true;
+        inserted.ssl_provider = Some(issued.ssl_provider);
+        inserted.ssl_client = Some(issued.ssl_client);
+        inserted.dns_provider = issued.dns_provider;
+        inserted.ssl_expires_at = issued.expires_at;
+        db.update_site(&inserted)?;
+
+        let vhost_ssl = render_site_vhost(&inserted, caps.http2_modern, caps.has_quic)?;
+        let mut ssl_tx = ConfigTransaction::default_new();
+        ssl_tx.write_file(
+            format!("/etc/nginx/sites-available/{}", inserted.domain),
+            vhost_ssl,
+            0o644,
+        );
+        ssl_tx.add_validator(ValidationTarget::Nginx);
+        ssl_tx.add_reload("nginx.service", false);
+        ssl_tx.commit()?;
+    }
+
+    // Reload fail2ban so log globs pick up the new site's logs (03 §7.3)
+    if Path::new("/etc/fail2ban").exists() {
+        let _ = Command::new("fail2ban-client").arg("reload").status();
+    }
+
+    let final_record = db.get_site_required(&flags.domain)?;
+    if global.json {
+        out.print_json_ok(&SiteCreateOutput {
+            site: final_record,
+            wp_admin_user,
+            wp_admin_pass,
+        });
+    } else {
+        out.info(format!(
+            "Created site {} ({}/{})",
+            final_record.domain, final_record.site_type, final_record.cache_type
+        ));
+        if let (Some(u), Some(p)) = (wp_admin_user, wp_admin_pass) {
+            out.info(format!("WordPress Admin: {u} / {p}"));
+        }
+    }
+    Ok(())
+}
+
+fn site_update(
+    flags: SiteMutateFlags,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    check_eol_php_site(&flags)?;
+    if !global.dry_run {
+        require_root()?;
+    }
+
+    let cfg = AwxConfig::load_default_path()?;
+    let db = StateDb::open_default()?;
+    let mut site = db.get_site_required(&flags.domain)?;
+
+    if flags.wpfc || flags.cache.as_deref() == Some("on") {
+        site.cache_type = "wpfc".to_string();
+    } else if flags.wp || flags.cache.as_deref() == Some("off") {
+        site.cache_type = "none".to_string();
+    }
+
+    if flags.php83 || flags.php84 || flags.php85 || flags.php.as_deref().is_some_and(|v| !v.is_empty())
+    {
+        site.php_version = Some(resolve_php_version(&flags, &cfg));
+    }
+
+    if let Some(ref pool) = flags.pool {
+        site.pool_mode = pool.clone();
+    }
+    if let Some(ref pm) = flags.pm {
+        site.pm_mode = pm.clone();
+    }
+    if flags.woo {
+        site.woo_profile = true;
+    }
+    if flags.hsts {
+        site.hsts_enabled = true;
+    }
+    if let Some(ref x) = flags.xmlrpc {
+        site.xmlrpc_enabled = x == "on";
+    }
+    if let Some(ref cv) = flags.cache_valid {
+        let (a, b) = parse_two_ttls(cv)?;
+        site.cache_valid_200 = Some(a);
+        site.cache_valid_other = Some(b);
+    }
+
+    if let Some(ref le_opt) = flags.letsencrypt {
+        match le_opt.as_deref() {
+            Some("purge") | Some("clean") => {
+                if !global.dry_run {
+                    purge_certificate(&site.domain)?;
+                }
+                site.ssl_enabled = false;
+                site.ssl_provider = None;
+                site.ssl_client = None;
+                site.dns_provider = None;
+                site.ssl_expires_at = None;
+            }
+            Some("wildcard") => {
+                if flags.dns.is_none() {
+                    return Err(AwxError::InvalidArgs(
+                        "--le=wildcard requires --dns=<provider>".to_string(),
+                    ));
+                }
+                if !global.dry_run {
+                    let issued = issue_certificate(&site, true, flags.dns.as_deref(), &cfg)?;
+                    site.ssl_enabled = true;
+                    site.ssl_provider = Some(issued.ssl_provider);
+                    site.ssl_client = Some(issued.ssl_client);
+                    site.dns_provider = issued.dns_provider;
+                    site.ssl_expires_at = issued.expires_at;
+                }
+            }
+            _ => {
+                if !global.dry_run {
+                    let issued = issue_certificate(&site, false, None, &cfg)?;
+                    site.ssl_enabled = true;
+                    site.ssl_provider = Some(issued.ssl_provider);
+                    site.ssl_client = Some(issued.ssl_client);
+                    site.dns_provider = None;
+                    site.ssl_expires_at = issued.expires_at;
+                }
+            }
+        }
+    }
+
+    let caps = detect_nginx_capabilities();
+    let vhost = render_site_vhost(&site, caps.http2_modern, caps.has_quic)?;
+    let mut tx = ConfigTransaction::default_new();
+    tx.write_file(
+        format!("/etc/nginx/sites-available/{}", site.domain),
+        vhost,
+        0o644,
+    );
+    tx.add_validator(ValidationTarget::Nginx);
+    tx.add_reload("nginx.service", false);
+
+    let hw = detect_hardware(ProfileName::parse(&global.profile)?);
+    let mut all_sites = db.list_sites()?;
+    for s in &mut all_sites {
+        if s.domain == site.domain {
+            *s = site.clone();
+        }
+    }
+    let computed = compute_profile(
+        &hw,
+        &ScalingOptions {
+            woo_present: all_sites.iter().any(|s| s.woo_profile),
+            ..Default::default()
+        },
+    );
+    rebalance_php_pools_into_tx(&mut tx, &db, &all_sites, &computed, &cfg, flags.force)?;
+
+    if global.dry_run {
+        out.print_dry_run(&tx.dry_run_steps());
+        return Ok(());
+    }
+
+    tx.commit()?;
+    db.update_site(&site)?;
+
+    if global.json {
+        out.print_json_ok(&site);
+    } else {
+        out.info(format!("Updated site {}", site.domain));
+    }
+    Ok(())
+}
+
+fn site_delete(
+    flags: SiteDeleteFlags,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    if !global.dry_run {
+        require_root()?;
+    }
+    let cfg = AwxConfig::load_default_path()?;
+    let db = StateDb::open_default()?;
+    let site = db.get_site_required(&flags.domain)?;
+
+    let remove_files = flags.files || !flags.db;
+    let remove_db = flags.db || !flags.files;
+
+    let mut tx = ConfigTransaction::default_new();
+    tx.remove_file(format!("/etc/nginx/sites-enabled/{}", site.domain));
+    tx.remove_file(format!("/etc/nginx/sites-available/{}", site.domain));
+    if let Some(ref pv) = site.php_version {
+        if site.pool_mode == "isolated" {
+            tx.remove_file(format!("/etc/php/{pv}/fpm/pool.d/{}.conf", site.slug));
+            tx.add_validator(ValidationTarget::PhpFpm(pv.clone()));
+            tx.add_reload(format!("php{pv}-fpm.service"), false);
+        }
+    }
+    tx.add_validator(ValidationTarget::Nginx);
+    tx.add_reload("nginx.service", false);
+
+    if global.dry_run {
+        out.print_dry_run(&tx.dry_run_steps());
+        return Ok(());
+    }
+
+    // Flush site's own Redis database before releasing its index
+    if let Some(rdb) = site.redis_db {
+        let _ = Command::new("redis-cli")
+            .args([
+                "-s",
+                "/run/redis/redis-server.sock",
+                "-n",
+                &rdb.to_string(),
+                "FLUSHDB",
+            ])
+            .status();
+    }
+
+    let _ = disable_now(&format!("awxops-purge@{}.path", site.domain));
+    tx.commit()?;
+
+    if remove_db {
+        if let (Some(ref dn), Some(ref du)) = (&site.db_name, &site.db_user) {
+            let _ = run_mariadb_admin_sql(&format!(
+                "DROP DATABASE IF EXISTS `{dn}`; DROP USER IF EXISTS '{du}'@'localhost';"
+            ));
+        }
+        let _ = fs::remove_file(format!("/etc/awxops/secrets/{}.toml", site.slug));
+    }
+
+    if remove_files {
+        let _ = fs::remove_dir_all(format!("/var/www/{}", site.domain));
+    }
+
+    if site.pool_mode == "isolated" {
+        if let Some(ref user) = site.linux_user {
+            if user != "www-data" {
+                remove_site_user(user);
+            }
+        }
+    }
+
+    db.delete_site(&site.domain)?;
+
+    // Rebalance remaining PHP pools
+    let remaining = db.list_sites()?;
+    let hw = detect_hardware(ProfileName::parse(&global.profile)?);
+    let computed = compute_profile(&hw, &ScalingOptions::default());
+    let mut reb_tx = ConfigTransaction::default_new();
+    let _ = rebalance_php_pools_into_tx(&mut reb_tx, &db, &remaining, &computed, &cfg, true);
+    let _ = reb_tx.commit();
+
+    if Path::new("/etc/fail2ban").exists() {
+        let _ = Command::new("fail2ban-client").arg("reload").status();
+    }
+
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "deleted": site.domain }));
+    } else {
+        out.info(format!("Deleted site {}", site.domain));
+    }
+    Ok(())
+}
+
+fn site_list(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    let db = StateDb::open_default()?;
+    let sites = db.list_sites()?;
+    if global.json {
+        out.print_json_ok(&sites);
+    } else if sites.is_empty() {
+        out.info("No sites managed by awxops.");
+    } else {
+        for s in &sites {
+            let status = if s.is_enabled { "enabled" } else { "disabled" };
+            let ssl = if s.ssl_enabled { "SSL" } else { "HTTP" };
+            out.info(format!(
+                "{:<30} {:<10} {:<8} {:<6} {}",
+                s.domain, s.site_type, s.cache_type, ssl, status
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn site_info(domain: &str, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    let db = StateDb::open_default()?;
+    let site = db.get_site_required(domain)?;
+    if global.json {
+        out.print_json_ok(&site);
+    } else {
+        out.info(format!("Domain:       {}", site.domain));
+        out.info(format!("Type/Cache:   {}/{}", site.site_type, site.cache_type));
+        out.info(format!("Webroot:      {}", site.webroot));
+        out.info(format!(
+            "PHP/Pool:     {} ({}, pm={}, max_children={:?})",
+            site.php_version.as_deref().unwrap_or("-"),
+            site.pool_mode,
+            site.pm_mode,
+            site.pm_max_children
+        ));
+        out.info(format!(
+            "Redis DB:     {}",
+            site.redis_db
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".into())
+        ));
+        out.info(format!(
+            "SSL:          {} ({})",
+            site.ssl_enabled,
+            site.ssl_provider.as_deref().unwrap_or("-")
+        ));
+    }
+    Ok(())
+}
+
+fn site_show(domain: &str, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    let path = format!("/etc/nginx/sites-available/{domain}");
+    if !Path::new(&path).exists() {
+        return Err(AwxError::SiteNotFound(domain.to_string()));
+    }
+    let content = fs::read_to_string(&path)?;
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "path": path, "content": content }));
+    } else {
+        print!("{content}");
+    }
+    Ok(())
+}
+
+fn site_edit(domain: &str, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    require_root()?;
+    let path = PathBuf::from(format!("/etc/nginx/sites-available/{domain}"));
+    if !path.exists() {
+        return Err(AwxError::SiteNotFound(domain.to_string()));
+    }
+    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "nano".to_string());
+    let tmp = PathBuf::from(format!("/var/lib/awxops/stage/edit-{domain}.conf"));
+    fs::create_dir_all("/var/lib/awxops/stage")?;
+    fs::copy(&path, &tmp)?;
+    let status = Command::new(&editor).arg(&tmp).status()?;
+    if !status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: editor,
+            detail: "Editor exited non-zero".to_string(),
+        });
+    }
+    let edited = fs::read(&tmp)?;
+    let _ = fs::remove_file(&tmp);
+
+    let mut tx = ConfigTransaction::default_new();
+    tx.write_file(&path, edited, 0o644);
+    tx.add_validator(ValidationTarget::Nginx);
+    tx.add_reload("nginx.service", false);
+    if global.dry_run {
+        out.print_dry_run(&tx.dry_run_steps());
+        return Ok(());
+    }
+    tx.commit()?;
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "edited": domain }));
+    } else {
+        out.info(format!("Validated and saved {domain}."));
+    }
+    Ok(())
+}
+
+fn site_toggle(
+    domain: &str,
+    enable: bool,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    if !global.dry_run {
+        require_root()?;
+    }
+    let db = StateDb::open_default()?;
+    let mut site = db.get_site_required(domain)?;
+    site.is_enabled = enable;
+
+    let mut tx = ConfigTransaction::default_new();
+    let available = format!("/etc/nginx/sites-available/{domain}");
+    let enabled = format!("/etc/nginx/sites-enabled/{domain}");
+    if enable {
+        tx.symlink(available, enabled);
+    } else {
+        tx.remove_file(enabled);
+    }
+    tx.add_validator(ValidationTarget::Nginx);
+    tx.add_reload("nginx.service", false);
+
+    if global.dry_run {
+        out.print_dry_run(&tx.dry_run_steps());
+        return Ok(());
+    }
+    tx.commit()?;
+    db.update_site(&site)?;
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "domain": domain, "enabled": enable }));
+    } else {
+        out.info(format!(
+            "{} site {domain}",
+            if enable { "Enabled" } else { "Disabled" }
+        ));
+    }
+    Ok(())
+}
+
+fn site_cd(domain: &str, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    let db = StateDb::open_default()?;
+    let site = db.get_site_required(domain)?;
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "webroot": site.webroot }));
+    } else {
+        println!("{}", site.webroot);
+    }
+    Ok(())
+}
+
+fn site_clone(
+    args: SiteCloneArgs,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    validate_domain(&args.target_domain)?;
+    if !global.dry_run {
+        require_root()?;
+    }
+    let db = StateDb::open_default()?;
+    let src = db.get_site_required(&args.source_domain)?;
+
+    // Create target site first with matching type/cache/php
+    let mut flags = SiteMutateFlags {
+        domain: args.target_domain.clone(),
+        wp: src.site_type == "wp" && src.cache_type == "none",
+        wpfc: src.site_type == "wp" && src.cache_type == "wpfc",
+        pool: Some(src.pool_mode.clone()),
+        pm: Some(src.pm_mode.clone()),
+        woo: src.woo_profile,
+        vhostonly: true,
+        ..Default::default()
+    };
+    if let Some(ref pv) = src.php_version {
+        flags.php = Some(pv.clone());
+    }
+    site_create(flags, global, out)?;
+    if global.dry_run {
+        return Ok(());
+    }
+
+    let dst = db.get_site_required(&args.target_domain)?;
+    // Copy webroot files
+    let _ = Command::new("cp")
+        .args(["-a", &format!("{}/.", src.webroot), &dst.webroot])
+        .status();
+
+    // Clone database if present
+    if let (Some(src_db), Some(dst_db)) = (&src.db_name, &dst.db_name) {
+        let dump = Command::new("mariadb-dump")
+            .arg(src_db)
+            .output()?;
+        if dump.status.success() {
+            let mut imp = Command::new("mariadb")
+                .arg(dst_db)
+                .stdin(std::process::Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = imp.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(&dump.stdout);
+            }
+            let _ = imp.wait();
+        }
+    }
+
+    if let Some(ref u) = dst.linux_user {
+        enforce_webroot_permissions(Path::new(&dst.webroot), u)?;
+        let tmp_dir = format!("/var/www/{}/tmp", dst.domain);
+        let cache_dir = format!("{tmp_dir}/wp-cli");
+        let _ = run_as_user(
+            u,
+            &[("HOME", &tmp_dir), ("WP_CLI_CACHE_DIR", &cache_dir)],
+            "wp",
+            &[
+                "search-replace",
+                &src.domain,
+                &dst.domain,
+                &format!("--path={}", dst.webroot),
+            ],
+        );
+        if args.staging {
+            let _ = run_as_user(
+                u,
+                &[("HOME", &tmp_dir), ("WP_CLI_CACHE_DIR", &cache_dir)],
+                "wp",
+                &[
+                    "option",
+                    "update",
+                    "blog_public",
+                    "0",
+                    &format!("--path={}", dst.webroot),
+                ],
+            );
+        }
+    }
+
+    if args.staging {
+        atomic_write_file(
+            Path::new(&format!("/var/www/{}/conf/nginx/staging-noindex.conf", dst.domain)),
+            b"add_header X-Robots-Tag \"noindex, nofollow\" always;\n",
+            0o644,
+        )?;
+    }
+
+    if global.json {
+        out.print_json_ok(&serde_json::json!({
+            "cloned_from": src.domain,
+            "target": dst.domain,
+            "staging": args.staging
+        }));
+    } else {
+        out.info(format!("Cloned {} -> {}", src.domain, dst.domain));
+    }
+    Ok(())
+}
+
+pub fn handle_clean(args: CleanArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    if !global.dry_run {
+        require_root()?;
+    }
+    let cfg = AwxConfig::load_default_path()?;
+    let cache_dir = if cfg.nginx.cache_storage == "tmpfs" {
+        PathBuf::from("/var/cache/nginx-tmpfs")
+    } else {
+        PathBuf::from("/var/cache/nginx")
+    };
+
+    if let Some(ref queue_domain) = args.queue {
+        let purged = process_fastcgi_purge_queue(queue_domain, &cache_dir)?;
+        if global.json {
+            out.print_json_ok(&serde_json::json!({ "queue_domain": queue_domain, "purged_files": purged }));
+        } else {
+            out.info(format!("Purged {purged} FastCGI cache entries for {queue_domain}."));
+        }
+        return Ok(());
+    }
+
+    let do_fastcgi = args.all || args.fastcgi || (!args.redis && !args.opcache);
+    let do_redis = args.all || args.redis;
+    let do_opcache = args.all || args.opcache;
+
+    if global.dry_run {
+        let mut steps = Vec::new();
+        if do_fastcgi {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: format!("purge FastCGI cache under {}", cache_dir.display()),
+            });
+        }
+        if do_redis {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: "redis-cli FLUSHDB / FLUSHALL".to_string(),
+            });
+        }
+        if do_opcache {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: "systemctl reload php*-fpm".to_string(),
+            });
+        }
+        out.print_dry_run(&steps);
+        return Ok(());
+    }
+
+    let mut purged_files = 0usize;
+    if do_fastcgi && cache_dir.exists() {
+        purged_files = purge_fastcgi_dir(&cache_dir, args.domain.as_deref())?;
+    }
+
+    if do_redis {
+        if let Some(ref d) = args.domain {
+            let db = StateDb::open_default()?;
+            let site = db.get_site_required(d)?;
+            if let Some(rdb) = site.redis_db {
+                let _ = Command::new("redis-cli")
+                    .args([
+                        "-s",
+                        "/run/redis/redis-server.sock",
+                        "-n",
+                        &rdb.to_string(),
+                        "FLUSHDB",
+                    ])
+                    .status();
+            }
+        } else {
+            let _ = Command::new("redis-cli")
+                .args(["-s", "/run/redis/redis-server.sock", "FLUSHALL"])
+                .status();
+        }
+    }
+
+    if do_opcache {
+        let ver = if let Some(ref d) = args.domain {
+            StateDb::open_default()?
+                .get_site(d)?
+                .and_then(|s| s.php_version)
+                .unwrap_or_else(|| cfg.php.default_version.clone())
+        } else {
+            cfg.php.default_version.clone()
+        };
+        let _ = Command::new("systemctl")
+            .args(["reload", &format!("php{ver}-fpm.service")])
+            .status();
+    }
+
+    if global.json {
+        out.print_json_ok(&serde_json::json!({
+            "fastcgi_purged": purged_files,
+            "redis": do_redis,
+            "opcache": do_opcache
+        }));
+    } else {
+        out.info(format!(
+            "Clean complete (fastcgi_purged={purged_files}, redis={do_redis}, opcache={do_opcache})."
+        ));
+    }
+    Ok(())
+}
+
+/// Process `/var/www/<domain>/tmp/purge.queue` per spec 03 §2.6.
+pub fn process_fastcgi_purge_queue(domain: &str, cache_dir: &Path) -> Result<usize> {
+    let tmp_dir = PathBuf::from(format!("/var/www/{domain}/tmp"));
+    let expected_uid = StateDb::open_default()
+        .ok()
+        .and_then(|db| db.get_site(domain).ok().flatten())
+        .and_then(|site| site.linux_user)
+        .and_then(|user| nix::unistd::User::from_name(&user).ok().flatten())
+        .map(|u| u.uid.as_raw());
+    process_fastcgi_purge_queue_in(domain, &tmp_dir, cache_dir, expected_uid)
+}
+
+pub fn process_fastcgi_purge_queue_in(
+    domain: &str,
+    tmp_dir: &Path,
+    cache_dir: &Path,
+    expected_uid: Option<u32>,
+) -> Result<usize> {
+    let queue_path = tmp_dir.join("purge.queue");
+    if !queue_path.exists() && !queue_path.is_symlink() {
+        return Ok(0);
+    }
+
+    let rotated = tmp_dir.join(format!("purge.queue.{}", std::process::id()));
+    fs::rename(&queue_path, &rotated)?;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&rotated)
+        .map_err(|e| {
+            let _ = fs::remove_file(&rotated);
+            AwxError::PreflightFailed(format!("Cannot open purge.queue safely: {e}"))
+        })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > 1_048_576 {
+        let _ = fs::remove_file(&rotated);
+        return Err(AwxError::PreflightFailed(
+            "Invalid purge.queue (non-regular or >1MB)".to_string(),
+        ));
+    }
+
+    if let Some(uid) = expected_uid {
+        if meta.uid() != uid && meta.uid() != 0 {
+            let _ = fs::remove_file(&rotated);
+            return Err(AwxError::PermissionDenied(format!(
+                "purge.queue for {domain} has unexpected owner UID {}",
+                meta.uid()
+            )));
+        }
+    }
+
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    let _ = fs::remove_file(&rotated);
+
+    let mut purge_all = false;
+    let mut paths = Vec::new();
+    for line in raw.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if l == "ALL" {
+            purge_all = true;
+            break;
+        }
+        if let Some(p) = extract_url_path(l) {
+            paths.push(p);
+        }
+    }
+
+    if purge_all {
+        return purge_fastcgi_dir(cache_dir, Some(domain));
+    }
+
+    let mut removed = 0usize;
+    let www_host = format!("www.{domain}");
+    for path in paths {
+        for scheme in ["http", "https"] {
+            for method in ["GET", "HEAD"] {
+                for host in [domain, www_host.as_str()] {
+                    let key = format!("{scheme}{method}{host}{path}");
+                    let hash = hex::encode(Md5::digest(key.as_bytes()));
+                    if hash.len() == 32 {
+                        let l1 = &hash[31..32];
+                        let l2 = &hash[29..31];
+                        let cache_file = cache_dir.join(l1).join(l2).join(&hash);
+                        if cache_file.exists() && fs::remove_file(&cache_file).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn extract_url_path(input: &str) -> Option<String> {
+    let without_query = input.split('?').next().unwrap_or(input);
+    if let Some(pos) = without_query.find("://") {
+        let after_scheme = &without_query[pos + 3..];
+        if let Some(slash) = after_scheme.find('/') {
+            return Some(after_scheme[slash..].to_string());
+        }
+        return Some("/".to_string());
+    }
+    if without_query.starts_with('/') {
+        Some(without_query.to_string())
+    } else {
+        Some(format!("/{without_query}"))
+    }
+}
+
+fn purge_fastcgi_dir(dir: &Path, domain_filter: Option<&str>) -> Result<usize> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    purge_fastcgi_walk(dir, domain_filter, &mut removed)?;
+    Ok(removed)
+}
+
+fn purge_fastcgi_walk(dir: &Path, domain_filter: Option<&str>, removed: &mut usize) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if entry.file_type()?.is_dir() {
+            purge_fastcgi_walk(&p, domain_filter, removed)?;
+        } else if entry.file_type()?.is_file() {
+            let should_delete = match domain_filter {
+                None => true,
+                Some(dom) => cache_file_matches_domain(&p, dom),
+            };
+            if should_delete && fs::remove_file(&p).is_ok() {
+                *removed += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cache_file_matches_domain(path: &Path, domain: &str) -> bool {
+    let Ok(f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(f);
+    let mut buf = Vec::with_capacity(512);
+    for _ in 0..8 {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if let Some(key) = line.strip_prefix("KEY:") {
+            let k = key.trim();
+            return k.contains(domain);
+        }
+    }
+    false
+}
+
+pub fn handle_cron(args: CronArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    match args.command {
+        CronSubcommand::Run { domain } => {
+            if !global.dry_run {
+                require_root()?;
+            }
+            let db = StateDb::open_default()?;
+            let sites = db.list_sites()?;
+            let mut ran = Vec::new();
+            let mut failed = Vec::new();
+
+            for site in sites {
+                if !site.is_enabled {
+                    continue;
+                }
+                if !matches!(site.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain") {
+                    continue;
+                }
+                if let Some(ref d) = domain {
+                    if &site.domain != d {
+                        continue;
+                    }
+                }
+                let user = site.linux_user.as_deref().unwrap_or("www-data");
+                if global.dry_run {
+                    ran.push(site.domain.clone());
+                    continue;
+                }
+                let tmp_dir = format!("/var/www/{}/tmp", site.domain);
+                let cache_dir = format!("{tmp_dir}/wp-cli");
+                let res = Command::new("runuser")
+                    .args([
+                        "-u",
+                        user,
+                        "--",
+                        "env",
+                        &format!("HOME={tmp_dir}"),
+                        &format!("WP_CLI_CACHE_DIR={cache_dir}"),
+                        "timeout",
+                        "300",
+                        "nice",
+                        "-n",
+                        "15",
+                        "wp",
+                        "cron",
+                        "event",
+                        "run",
+                        "--due-now",
+                        &format!("--path={}", site.webroot),
+                    ])
+                    .output();
+                match res {
+                    Ok(o) if o.status.success() => ran.push(site.domain.clone()),
+                    Ok(o) => {
+                        let msg = format!(
+                            "WP-Cron failed for {}: {}",
+                            site.domain,
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        );
+                        let _ = db.log_alert("warn", "cron", &msg);
+                        out.warn(msg);
+                        failed.push(site.domain.clone());
+                    }
+                    Err(e) => {
+                        let msg = format!("WP-Cron error for {}: {e}", site.domain);
+                        let _ = db.log_alert("warn", "cron", &msg);
+                        out.warn(msg);
+                        failed.push(site.domain.clone());
+                    }
+                }
+            }
+
+            if global.json {
+                out.print_json_ok(&serde_json::json!({ "ran": ran, "failed": failed }));
+            } else {
+                out.info(format!(
+                    "WP-Cron finished: {} succeeded, {} failed.",
+                    ran.len(),
+                    failed.len()
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    if !global.dry_run {
+        require_root()?;
+    }
+    let cfg = AwxConfig::load_default_path()?;
+    let db = StateDb::open_default()?;
+    let sites = db.list_sites()?;
+    let caps = detect_nginx_capabilities();
+    let hw = detect_hardware(ProfileName::parse(&global.profile)?);
+    let mut active_php_vers: Vec<String> = sites
+        .iter()
+        .filter_map(|s| s.php_version.clone())
+        .collect();
+    active_php_vers.sort();
+    active_php_vers.dedup();
+    let computed = compute_profile(
+        &hw,
+        &ScalingOptions {
+            woo_present: sites.iter().any(|s| s.woo_profile),
+            php_versions: active_php_vers.len().max(1),
+            ..Default::default()
+        },
+    );
+
+    let mut tx = ConfigTransaction::default_new();
+    for s in &sites {
+        let vhost = render_site_vhost(s, caps.http2_modern, caps.has_quic)?;
+        tx.write_file(
+            format!("/etc/nginx/sites-available/{}", s.domain),
+            vhost,
+            0o644,
+        );
+        if s.is_enabled {
+            tx.symlink(
+                format!("/etc/nginx/sites-available/{}", s.domain),
+                format!("/etc/nginx/sites-enabled/{}", s.domain),
+            );
+        }
+    }
+    tx.add_validator(ValidationTarget::Nginx);
+    tx.add_reload("nginx.service", false);
+    rebalance_php_pools_into_tx(&mut tx, &db, &sites, &computed, &cfg, true)?;
+
+    if global.dry_run {
+        out.print_dry_run(&tx.dry_run_steps());
+        return Ok(());
+    }
+    tx.commit()?;
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "synced_sites": sites.len() }));
+    } else {
+        out.info(format!("Synced {} site configurations.", sites.len()));
+    }
+    Ok(())
+}
+
+pub fn handle_import(args: ImportArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    if !args.from_wordops {
+        return Err(AwxError::InvalidArgs(
+            "Pass --from-wordops to import from WordOps".to_string(),
+        ));
+    }
+    if !global.dry_run {
+        require_root()?;
+    }
+    let wo_path = Path::new(&args.db_path);
+    if !wo_path.exists() {
+        return Err(AwxError::NotFound(format!(
+            "WordOps database not found at {}",
+            args.db_path
+        )));
+    }
+
+    let wo_conn = rusqlite::Connection::open(wo_path)?;
+    let mut stmt = wo_conn.prepare(
+        "SELECT sitename, site_type, cache_type, php_version, site_path, is_ssl, db_name, db_user, is_enabled FROM sites",
+    )?;
+    struct WoSiteRow {
+        domain: String,
+        stype: String,
+        ctype: String,
+        php_v: Option<String>,
+        spath: String,
+        is_ssl: i64,
+        db_name: Option<String>,
+        db_user: Option<String>,
+        is_enabled: i64,
+    }
+    let rows: Vec<WoSiteRow> = stmt
+        .query_map([], |r| {
+            Ok(WoSiteRow {
+                domain: r.get(0)?,
+                stype: r.get(1)?,
+                ctype: r.get(2)?,
+                php_v: r.get(3)?,
+                spath: r.get(4)?,
+                is_ssl: r.get(5)?,
+                db_name: r.get(6)?,
+                db_user: r.get(7)?,
+                is_enabled: r.get(8)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    if global.dry_run {
+        let steps: Vec<_> = rows
+            .iter()
+            .map(|r| crate::util::output::PlanStep::Run {
+                command: format!("import WordOps site {} ({}/{})", r.domain, r.stype, r.ctype),
+            })
+            .collect();
+        out.print_dry_run(&steps);
+        return Ok(());
+    }
+
+    let db = StateDb::open_default()?;
+    let mut imported = Vec::new();
+
+    for row in rows {
+        let WoSiteRow {
+            domain,
+            stype,
+            ctype,
+            php_v,
+            spath,
+            is_ssl,
+            db_name,
+            db_user,
+            is_enabled,
+        } = row;
+        if db.get_site(&domain)?.is_some() {
+            continue;
+        }
+        let slug = domain_to_slug(&domain);
+        let is_wp = matches!(stype.as_str(), "wp" | "wpsubdir" | "wpsubdomain");
+        let redis_db = if is_wp {
+            Some(db.allocate_redis_db()?)
+        } else {
+            None
+        };
+        let webroot = if spath.ends_with("/htdocs") {
+            spath
+        } else {
+            format!("{spath}/htdocs")
+        };
+
+        // Copy existing WordOps LE certs into /etc/awxops/ssl/<domain>/
+        let wo_le = PathBuf::from(format!("/etc/letsencrypt/live/{domain}"));
+        if is_ssl != 0 && wo_le.exists() {
+            let dst_ssl = PathBuf::from(format!("/etc/awxops/ssl/{domain}"));
+            fs::create_dir_all(&dst_ssl)?;
+            let _ = fs::copy(wo_le.join("fullchain.pem"), dst_ssl.join("fullchain.pem"));
+            let _ = fs::copy(wo_le.join("privkey.pem"), dst_ssl.join("key.pem"));
+        }
+
+        db.insert_site(&NewSite {
+            domain: domain.clone(),
+            slug: slug.clone(),
+            site_type: stype,
+            cache_type: ctype,
+            cache_valid_200: None,
+            cache_valid_other: None,
+            object_cache: is_wp,
+            redis_db,
+            php_version: php_v,
+            pool_mode: "isolated".to_string(),
+            pm_mode: "ondemand".to_string(),
+            pm_max_children: None,
+            woo_profile: false,
+            linux_user: Some(site_linux_user(&slug)),
+            webroot,
+            db_name,
+            db_user,
+            db_host: Some("localhost".to_string()),
+            ssl_enabled: is_ssl != 0,
+            ssl_provider: if is_ssl != 0 {
+                Some("letsencrypt".to_string())
+            } else {
+                None
+            },
+            ssl_client: if is_ssl != 0 {
+                Some("native".to_string())
+            } else {
+                None
+            },
+            dns_provider: None,
+            ssl_expires_at: None,
+            hsts_enabled: false,
+            xmlrpc_enabled: false,
+            wp_admin_auth: false,
+            is_enabled: is_enabled != 0,
+            proxy_target: None,
+            alias_target: None,
+        })?;
+        imported.push(domain);
+    }
+
+    if !imported.is_empty() {
+        handle_sync(global, out)?;
+    }
+
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "imported": imported }));
+    } else {
+        out.info(format!("Imported {} sites from WordOps.", imported.len()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_fastcgi_purge_queue_path_hashing() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let domain = "example.com";
+        let key = "httpsGETexample.com/hello-world/";
+        let hash = hex::encode(Md5::digest(key.as_bytes()));
+        let file_path = cache_dir
+            .join(&hash[31..32])
+            .join(&hash[29..31])
+            .join(&hash);
+        fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        fs::write(&file_path, format!("KEY: {key}\nHTTP/1.1 200 OK\n")).unwrap();
+        assert!(file_path.exists());
+
+        // Test URL path extraction + md5 matching directly via purge_fastcgi_dir
+        let purged = purge_fastcgi_dir(&cache_dir, Some(domain)).unwrap();
+        assert_eq!(purged, 1);
+        assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn test_purge_queue_url_and_symlink_rejection() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let site_tmp = tmp.path().join("site_tmp");
+        fs::create_dir_all(&site_tmp).unwrap();
+
+        let domain = "example.com";
+        let key_target = "httpsGETexample.com/post-1/";
+        let hash_target = hex::encode(Md5::digest(key_target.as_bytes()));
+        let file_target = cache_dir
+            .join(&hash_target[31..32])
+            .join(&hash_target[29..31])
+            .join(&hash_target);
+        fs::create_dir_all(file_target.parent().unwrap()).unwrap();
+        fs::write(&file_target, format!("KEY: {key_target}\n")).unwrap();
+
+        // Untouched page from another site
+        let key_other = "httpsGETother.com/post-1/";
+        let hash_other = hex::encode(Md5::digest(key_other.as_bytes()));
+        let file_other = cache_dir
+            .join(&hash_other[31..32])
+            .join(&hash_other[29..31])
+            .join(&hash_other);
+        fs::create_dir_all(file_other.parent().unwrap()).unwrap();
+        fs::write(&file_other, format!("KEY: {key_other}\n")).unwrap();
+
+        fs::write(
+            site_tmp.join("purge.queue"),
+            "https://example.com/post-1/?utm_source=test\n",
+        )
+        .unwrap();
+        let purged = process_fastcgi_purge_queue_in(domain, &site_tmp, &cache_dir, None).unwrap();
+        assert_eq!(purged, 1);
+        assert!(!file_target.exists());
+        assert!(file_other.exists());
+
+        // Symlink as purge.queue must be rejected via O_NOFOLLOW
+        let secret = tmp.path().join("secret.txt");
+        fs::write(&secret, "ALL\n").unwrap();
+        std::os::unix::fs::symlink(&secret, site_tmp.join("purge.queue")).unwrap();
+        assert!(process_fastcgi_purge_queue_in(domain, &site_tmp, &cache_dir, None).is_err());
+        assert!(file_other.exists());
+    }
+}

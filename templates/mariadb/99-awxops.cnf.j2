@@ -1,0 +1,38 @@
+[mysqld]
+# Identity, Charset & Security
+bind-address = 127.0.0.1
+skip-name-resolve = 1
+local-infile = 0
+character-set-server = utf8mb4
+collation-server = utf8mb4_unicode_ci
+
+# RAM & InnoDB Scaling
+performance_schema = {{ performance_schema }}
+innodb_buffer_pool_size = {{ innodb_buffer_pool_size }}
+innodb_log_file_size = {{ innodb_log_file_size }}
+innodb_log_buffer_size = {{ innodb_log_buffer_size }}
+innodb_flush_log_at_trx_commit = {{ innodb_flush_log_at_trx_commit }}
+innodb_io_capacity = {{ innodb_io_capacity }}
+innodb_io_capacity_max = {{ innodb_io_capacity_max }}
+aria_pagecache_buffer_size = {{ aria_pagecache_buffer_size }}
+
+# Connection & Per-Thread Buffers
+max_connections = {{ max_connections }}
+thread_cache_size = {{ thread_cache_size }}
+table_open_cache = {{ table_open_cache }}
+table_definition_cache = {{ table_definition_cache }}
+tmp_table_size = {{ tmp_table_size }}
+max_heap_table_size = {{ max_heap_table_size }}
+sort_buffer_size = {{ sort_buffer_size }}
+read_buffer_size = {{ read_buffer_size }}
+read_rnd_buffer_size = {{ read_rnd_buffer_size }}
+join_buffer_size = {{ join_buffer_size }}
+
+# Disable legacy query cache
+query_cache_type = 0
+query_cache_size = 0
+
+# Slow query log for diagnostics
+slow_query_log = 1
+long_query_time = 2.0
+slow_query_log_file = /var/log/mysql/mariadb-slow.log

@@ -1,0 +1,31 @@
+[DEFAULT]
+banaction = nftables-multiport
+banaction_allports = nftables-allports
+bantime = 1h
+findtime = 10m
+maxretry = 5
+dbpurgeage = 1d
+
+[sshd]
+enabled = true
+port = {{ ssh_port }}
+backend = systemd
+
+[nginx-http-auth]
+enabled = true
+logpath = /var/log/nginx/error.log
+          /var/www/*/logs/error.log
+
+[awxops-wplogin]
+enabled = true
+filter = awxops-wplogin
+port = http,https
+logpath = /var/www/*/logs/access.log
+findtime = 2m
+maxretry = 8
+
+[nginx-botsearch]
+enabled = true
+port = http,https
+logpath = /var/log/nginx/error.log
+          /var/www/*/logs/error.log

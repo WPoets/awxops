@@ -1,0 +1,8 @@
+[Unit]
+Description=awxops FastCGI Purge Queue Watcher for %i
+
+[Path]
+PathChanged=/var/www/%i/tmp/purge.queue
+
+[Install]
+WantedBy=multi-user.target

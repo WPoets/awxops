@@ -1,0 +1,8 @@
+[Unit]
+Description=awxops Automated SSL Certificate Renewal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/awxops ssl renew --yes

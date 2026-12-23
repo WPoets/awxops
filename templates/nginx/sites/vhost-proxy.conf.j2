@@ -1,0 +1,90 @@
+{%- if ssl_enabled %}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ domain }} www.{{ domain }};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/{{ domain }}/htdocs;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+{%- if http2_modern %}
+    listen 443 ssl;
+    listen [::]:443 ssl;
+{%- if has_quic %}
+    listen 443 quic;
+    listen [::]:443 quic;
+{%- endif %}
+    http2 on;
+{%- if has_quic %}
+    http3 on;
+{%- endif %}
+{%- else %}
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+{%- endif %}
+    server_name {{ domain }} www.{{ domain }};
+
+    access_log /var/www/{{ domain }}/logs/access.log combined buffer=32k flush=5s;
+    error_log  /var/www/{{ domain }}/logs/error.log warn;
+
+    ssl_certificate     {{ ssl_cert_path }};
+    ssl_certificate_key {{ ssl_key_path }};
+
+    set $awx_hsts    "{{ hsts_value }}";
+    set $awx_alt_svc '{{ alt_svc_value }}';
+
+    include /etc/nginx/snippets/security-headers.conf;
+
+    location / {
+        proxy_pass http://{{ proxy_target }};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 90s;
+    }
+
+    include /var/www/{{ domain }}/conf/nginx/*.conf;
+}
+{%- else %}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ domain }} www.{{ domain }};
+
+    access_log /var/www/{{ domain }}/logs/access.log combined buffer=32k flush=5s;
+    error_log  /var/www/{{ domain }}/logs/error.log warn;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/{{ domain }}/htdocs;
+    }
+
+    set $awx_hsts    "";
+    set $awx_alt_svc "";
+
+    include /etc/nginx/snippets/security-headers.conf;
+
+    location / {
+        proxy_pass http://{{ proxy_target }};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 90s;
+    }
+
+    include /var/www/{{ domain }}/conf/nginx/*.conf;
+}
+{%- endif %}

@@ -1,0 +1,173 @@
+# `awxops` Quick Documentation
+
+`awxops` is a single-binary Rust CLI for provisioning, tuning, securing, and monitoring WordPress LEMP stacks (`Nginx` + `PHP-FPM` + `MariaDB` + `Redis`) with WordOps-compatible commands.
+
+---
+
+## 1. Build & Install
+
+### Supported Targets
+- **OS:** Ubuntu `22.04`, `24.04`, `26.04` LTS and Debian `12`, `13`
+- **Architectures:** `x86_64` (`amd64`) and `aarch64` (`arm64`)
+
+### Install Prebuilt Binary (Ubuntu / Debian)
+```bash
+ARCH=$(dpkg --print-architecture) # amd64 or arm64
+curl -fsSL "https://github.com/WPoets/awxops/releases/latest/download/awxops-linux-${ARCH}" -o /tmp/awxops
+sudo install -m 0755 /tmp/awxops /usr/local/bin/awxops
+rm -f /tmp/awxops
+```
+
+### Build from Source
+```bash
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config curl git
+cargo build --release
+sudo install -m 0755 target/release/awxops /usr/local/bin/awxops
+```
+
+Optional WordOps compatibility symlink (`wo` runs identically to `awxops`):
+```bash
+sudo ln -s /usr/local/bin/awxops /usr/local/bin/wo
+```
+
+Optional shell integration (enables `awxops site cd <domain>`):
+```bash
+eval "$(awxops shell-init)"
+```
+
+---
+
+## 2. Global Flags & Exit Codes
+
+Available on every subcommand:
+
+| Flag | Description |
+| :--- | :--- |
+| `--json` | Emit structured JSON (`{"status":"ok","data":...,"warnings":[]}`) to stdout; logs go to stderr |
+| `--dry-run` | Print planned file writes/diffs and commands without modifying the system |
+| `-y`, `--yes`, `--non-interactive` | Skip confirmation prompts |
+| `--profile <PROFILE>` | Override detected RAM profile (`auto`, `1gb`, `2gb`, `4gb`, `8gb`, `16gb`) |
+| `-v`, `--verbose` | Enable debug logging |
+| `-q`, `--quiet` | Suppress informational output |
+
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Success |
+| `1` | General runtime error |
+| `2` | Invalid CLI arguments or conflicting flags (e.g. EOL PHP `--php74`..`--php82`, `stack remove --redis`, `--le=wildcard` without `--dns`) |
+| `3` | Permission error (must run as `root` / `sudo`) |
+| `4` | Pre-flight or config validation failed (`nginx -t`, `php-fpm -t`, unsupported OS, PHP worker budget exceeded) |
+| `5` | Target resource or site not found |
+| `6` | External command failure (`apt-get`, `wp`, `systemctl`, `acme.sh`, APT lock timeout, checksum mismatch) |
+
+---
+
+## 3. Common Workflows
+
+### 3.1 Install & Tune the Stack
+```bash
+# Inspect the install plan first without making changes
+awxops stack install --dry-run --json
+
+# Install default stack: Nginx, PHP 8.4, MariaDB, Redis, WP-CLI, UFW, Fail2Ban, Monitor, ZRAM + swap
+sudo awxops stack install --yes
+
+# Check service health and memory usage
+awxops stack status
+
+# Preview or apply tuning after a VPS RAM resize
+sudo awxops stack tune --profile=auto --apply
+sudo awxops tune --cache-valid=1h,20m,10m --cache-storage=disk --apply
+```
+
+> **Note:** Redis is a mandatory core component. `stack remove --redis` and `stack purge --redis` exit with code `2`; Redis is only removed when removing `--all`.
+
+### 3.2 Create & Manage Sites
+```bash
+# WordPress + Nginx FastCGI cache + Redis object cache + Let's Encrypt HTTP-01 + HSTS
+sudo awxops site create example.com --wpfc -le --hsts
+
+# Wildcard SSL via native Cloudflare DNS-01 (reads AWXOPS_CF_TOKEN or /etc/awxops/secrets/dns-dns_cf.env)
+sudo awxops site create example.com --wpfc -le=wildcard --dns=dns_cf
+
+# Other site types
+sudo awxops site create static.example.com --html
+sudo awxops site create app.example.com --php --pool=shared
+sudo awxops site create api.example.com --proxy=127.0.0.1:3000
+sudo awxops site create www-old.example.com --alias=example.com
+
+# Lifecycle operations
+awxops site list
+awxops site info example.com
+awxops site show example.com
+sudo awxops site update example.com --wp --php84 --woo
+sudo awxops site disable example.com
+sudo awxops site enable example.com
+sudo awxops site clone example.com staging.example.com --staging
+sudo awxops site delete example.com --no-prompt
+```
+
+### 3.3 Purge Caches
+```bash
+# Purge FastCGI page cache (all sites or one domain)
+sudo awxops clean --fastcgi
+sudo awxops clean --fastcgi example.com
+
+# Flush Redis object cache (all DBs or just the site's assigned DB 1..63)
+sudo awxops clean --redis example.com
+
+# Reset OPcache (graceful PHP-FPM reload) and purge everything
+sudo awxops clean --all
+```
+
+### 3.4 MariaDB Diagnostics & Optimization
+```bash
+sudo awxops db tune                  # Analyze buffer pool hit ratio & tmp disk tables
+sudo awxops db tune --apply          # Apply hardware-scaled 99-awxops.cnf
+sudo awxops db optimize example.com --convert-innodb --clean-transients
+sudo awxops db slowlog --lines=50
+```
+
+### 3.5 Security Hardening & Monitoring
+```bash
+# Harden SSH (writes /etc/ssh/sshd_config.d/00-awxops.conf after checking authorized_keys)
+sudo awxops secure --ssh
+
+# Add HTTP Basic Auth to wp-login.php & /wp-admin/ (excluding admin-ajax.php)
+sudo awxops secure --wp-admin example.com --user=ops --pass='StrongPass!'
+
+# Run WordPress permissions, wp-config.php (0600), and core checksum audit
+sudo awxops secure --wp-audit example.com
+
+# Telemetry & alerting
+awxops monitor status --json
+awxops monitor top
+sudo awxops monitor audit
+sudo awxops monitor test-alert
+```
+
+### 3.6 Maintenance, Backups, SSL, Cron & Import
+```bash
+sudo awxops maintenance --sync-repos          # Refresh upstream deb822 APT sources & keyrings
+sudo awxops maintenance --security-only       # Non-interactive security updates
+sudo awxops ssl renew                         # Renew native & acme.sh certs (also run by timer)
+sudo awxops cron run                          # Run due WP-Cron events as each site's Linux user
+sudo awxops backup create example.com         # Low-I/O MariaDB dump + tar.zst archive
+sudo awxops sync                              # Re-render vhosts/pools from SQLite state
+sudo awxops import --from-wordops             # Import existing sites from /var/lib/wo/dbase.db
+```
+
+---
+
+## 4. Key Files on Disk
+
+| Path | Purpose |
+| :--- | :--- |
+| `/etc/awxops/config.toml` | Global profile, Nginx, PHP, MariaDB, Redis, SSL, monitor & alert settings |
+| `/etc/awxops/ssl/<domain>/` | Issued `fullchain.pem` and `key.pem` (`0600`) |
+| `/etc/awxops/secrets/<slug>.toml` | Per-site MariaDB credentials (`0600`) |
+| `/etc/awxops/secrets/dns-<provider>.env` | DNS-01 provider API credentials (`0600`) |
+| `/var/lib/awxops/awxops.db` | SQLite inventory (`meta`, `sites`, `backups`, `alerts_log`) |
+| `/var/www/<domain>/htdocs/` | Site webroot (`2750` dirs, `0640` files, `0600` `wp-config.php`) |
+| `/var/www/<domain>/conf/nginx/*.conf` | User-preserved custom Nginx includes |
+| `/var/log/awxops/` | `awxops.log` and `monitor.log` |

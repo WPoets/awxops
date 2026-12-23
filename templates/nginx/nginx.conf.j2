@@ -1,0 +1,80 @@
+user www-data;
+worker_processes {{ nginx_workers }};
+worker_rlimit_nofile 65535;
+pid /run/nginx.pid;
+include /etc/nginx/modules-enabled/*.conf;
+
+events {
+    worker_connections {{ nginx_worker_connections }};
+    multi_accept on;
+    use epoll;
+}
+
+http {
+    sendfile on;
+    tcp_nopush on;
+    tcp_nodelay on;
+    keepalive_timeout 30s;
+    keepalive_requests 500;
+    types_hash_max_size 2048;
+    server_tokens off;
+
+    # Buffer & body tuning (prevents excessive per-connection RAM allocation)
+    client_max_body_size 64m;
+    client_body_buffer_size 16k;
+    client_header_buffer_size 2k;
+    large_client_header_buffers 4 8k;
+
+    # File descriptor cache
+    open_file_cache max={{ open_file_cache_max }} inactive=30s;
+    open_file_cache_valid 60s;
+    open_file_cache_min_uses 2;
+    open_file_cache_errors on;
+
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+
+    # Modern TLS 1.2 / 1.3
+    # No OCSP stapling: Let's Encrypt shut down OCSP in Aug 2025 and its certs carry no OCSP URL.
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # Compression: Gzip
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_min_length 256;
+    gzip_types text/plain text/css text/xml application/json application/javascript application/rss+xml application/atom+xml image/svg+xml font/woff2;
+
+    # Global Rate Limiting Zones
+    limit_req_zone $binary_remote_addr zone=wp_login:10m rate=1r/s;
+    limit_req_zone $binary_remote_addr zone=wp_xmlrpc:5m rate=1r/m;
+
+    # FastCGI Cache Zone
+    fastcgi_cache_path {{ fastcgi_cache_dir }} levels=1:2 keys_zone=WORDPRESS:{{ keys_zone_size }} max_size={{ fastcgi_max_size }} inactive={{ fastcgi_inactive }} use_temp_path=off;
+
+    # Cache key ignores tracking-only query strings (utm_*, fbclid, gclid, msclkid).
+    map $request_uri $request_path {
+        "~^(?<p>[^?]*)" $p;
+    }
+    map $args $clean_args {
+        default $args;
+        "~^(?:(?:utm_[a-z_]+|fbclid|gclid|msclkid)=[^&]*(?:&|$))+$" "";
+    }
+    fastcgi_cache_key "$scheme$request_method$host$request_path$clean_args";
+    fastcgi_cache_use_stale error timeout invalid_header updating http_500 http_503;
+    fastcgi_cache_lock on;
+    fastcgi_cache_lock_timeout 5s;
+    fastcgi_ignore_headers Cache-Control Expires Set-Cookie;
+
+    # Logging
+    access_log /var/log/nginx/access.log combined buffer=32k flush=5s;
+    error_log /var/log/nginx/error.log warn;
+
+    include /etc/nginx/conf.d/*.conf;
+    include /etc/nginx/sites-enabled/*;
+}

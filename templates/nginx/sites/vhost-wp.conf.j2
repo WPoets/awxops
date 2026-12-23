@@ -1,0 +1,174 @@
+{%- if ssl_enabled %}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ domain }} www.{{ domain }};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/{{ domain }}/htdocs;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+{%- if http2_modern %}
+    listen 443 ssl;
+    listen [::]:443 ssl;
+{%- if has_quic %}
+    listen 443 quic;
+    listen [::]:443 quic;
+{%- endif %}
+    http2 on;
+{%- if has_quic %}
+    http3 on;
+{%- endif %}
+{%- else %}
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+{%- endif %}
+    server_name {{ domain }} www.{{ domain }};
+
+    root /var/www/{{ domain }}/htdocs;
+    index index.php index.html;
+
+    access_log /var/www/{{ domain }}/logs/access.log combined buffer=32k flush=5s;
+    error_log  /var/www/{{ domain }}/logs/error.log warn;
+
+    ssl_certificate     {{ ssl_cert_path }};
+    ssl_certificate_key {{ ssl_key_path }};
+
+    # Per-site values read by the shared snippet and common/ files
+    set $awx_php_sock "unix:/run/php/php{{ php_version }}-fpm-{{ pool_slug }}.sock";
+    set $awx_hsts     "{{ hsts_value }}";
+    set $awx_alt_svc  '{{ alt_svc_value }}';
+    set $awx_xmlrpc   "{{ xmlrpc_flag }}";
+    set $awx_php_admin_value "{{ php_admin_value }}";
+{%- if wp_admin_auth %}
+    set $awx_wp_admin_htpasswd "/etc/awxops/htpasswd/{{ site_slug }}";
+{%- endif %}
+
+    include /etc/nginx/snippets/security-headers.conf;
+
+    # Order matters: Nginx uses the first regex location that matches, in file order.
+{%- if wp_admin_auth %}
+    include /etc/nginx/common/wp-security-auth.conf;
+{%- else %}
+    include /etc/nginx/common/wp-security.conf;
+{%- endif %}
+{%- if use_wpfc %}
+{%- if custom_cache_valid %}
+    set $skip_cache 0;
+    if ($request_method = POST) { set $skip_cache 1; }
+    if ($clean_args != "") { set $skip_cache 1; }
+    if ($request_uri ~* "/wp-admin/|/wp-json/|/xmlrpc.php|wp-.*\.php|^/feed/|/index\.php|sitemap(_index)?\.xml|/cart/|/checkout/|/my-account/|/addons/") {
+        set $skip_cache 1;
+    }
+    if ($http_cookie ~* "comment_author|wordpress_[a-f0-9]+|wp-postpass|wordpress_no_cache|wordpress_logged_in|woocommerce_items_in_cart|woocommerce_cart_hash|wp_woocommerce_session_") {
+        set $skip_cache 1;
+    }
+    location / {
+        try_files $uri $uri/ /index.php?$args;
+    }
+    location ~ \.php$ {
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_pass $awx_php_sock;
+        fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
+        fastcgi_cache WORDPRESS;
+        fastcgi_cache_valid 200 301 302 {{ custom_cache_200 }};
+        fastcgi_cache_valid 404 {{ custom_cache_other }};
+        fastcgi_cache_bypass $skip_cache;
+        fastcgi_no_cache $skip_cache;
+        fastcgi_buffers 16 16k;
+        fastcgi_buffer_size 32k;
+        fastcgi_read_timeout 120s;
+        include /etc/nginx/snippets/security-headers.conf;
+        add_header X-Cache-Status $upstream_cache_status always;
+    }
+{%- else %}
+    include /etc/nginx/common/wpfc.conf;
+{%- endif %}
+{%- else %}
+    include /etc/nginx/common/wpcommon-php.conf;
+{%- endif %}
+    include /var/www/{{ domain }}/conf/nginx/*.conf;
+}
+{%- else %}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ domain }} www.{{ domain }};
+
+    root /var/www/{{ domain }}/htdocs;
+    index index.php index.html;
+
+    access_log /var/www/{{ domain }}/logs/access.log combined buffer=32k flush=5s;
+    error_log  /var/www/{{ domain }}/logs/error.log warn;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/{{ domain }}/htdocs;
+    }
+
+    # Per-site values read by the shared snippet and common/ files
+    set $awx_php_sock "unix:/run/php/php{{ php_version }}-fpm-{{ pool_slug }}.sock";
+    set $awx_hsts     "";
+    set $awx_alt_svc  "";
+    set $awx_xmlrpc   "{{ xmlrpc_flag }}";
+    set $awx_php_admin_value "{{ php_admin_value }}";
+{%- if wp_admin_auth %}
+    set $awx_wp_admin_htpasswd "/etc/awxops/htpasswd/{{ site_slug }}";
+{%- endif %}
+
+    include /etc/nginx/snippets/security-headers.conf;
+
+    # Order matters: Nginx uses the first regex location that matches, in file order.
+{%- if wp_admin_auth %}
+    include /etc/nginx/common/wp-security-auth.conf;
+{%- else %}
+    include /etc/nginx/common/wp-security.conf;
+{%- endif %}
+{%- if use_wpfc %}
+{%- if custom_cache_valid %}
+    set $skip_cache 0;
+    if ($request_method = POST) { set $skip_cache 1; }
+    if ($clean_args != "") { set $skip_cache 1; }
+    if ($request_uri ~* "/wp-admin/|/wp-json/|/xmlrpc.php|wp-.*\.php|^/feed/|/index\.php|sitemap(_index)?\.xml|/cart/|/checkout/|/my-account/|/addons/") {
+        set $skip_cache 1;
+    }
+    if ($http_cookie ~* "comment_author|wordpress_[a-f0-9]+|wp-postpass|wordpress_no_cache|wordpress_logged_in|woocommerce_items_in_cart|woocommerce_cart_hash|wp_woocommerce_session_") {
+        set $skip_cache 1;
+    }
+    location / {
+        try_files $uri $uri/ /index.php?$args;
+    }
+    location ~ \.php$ {
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_pass $awx_php_sock;
+        fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
+        fastcgi_cache WORDPRESS;
+        fastcgi_cache_valid 200 301 302 {{ custom_cache_200 }};
+        fastcgi_cache_valid 404 {{ custom_cache_other }};
+        fastcgi_cache_bypass $skip_cache;
+        fastcgi_no_cache $skip_cache;
+        fastcgi_buffers 16 16k;
+        fastcgi_buffer_size 32k;
+        fastcgi_read_timeout 120s;
+        include /etc/nginx/snippets/security-headers.conf;
+        add_header X-Cache-Status $upstream_cache_status always;
+    }
+{%- else %}
+    include /etc/nginx/common/wpfc.conf;
+{%- endif %}
+{%- else %}
+    include /etc/nginx/common/wpcommon-php.conf;
+{%- endif %}
+    include /var/www/{{ domain }}/conf/nginx/*.conf;
+}
+{%- endif %}

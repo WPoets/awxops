@@ -1,0 +1,44 @@
+{%- if ssl_enabled %}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ domain }} www.{{ domain }};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/{{ domain }}/htdocs;
+    }
+    location / {
+        return 301 https://{{ alias_target }}$request_uri;
+    }
+}
+
+server {
+{%- if http2_modern %}
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+{%- else %}
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+{%- endif %}
+    server_name {{ domain }} www.{{ domain }};
+
+    ssl_certificate     {{ ssl_cert_path }};
+    ssl_certificate_key {{ ssl_key_path }};
+
+    return 301 https://{{ alias_target }}$request_uri;
+}
+{%- else %}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ domain }} www.{{ domain }};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/{{ domain }}/htdocs;
+    }
+    location / {
+        return 301 $scheme://{{ alias_target }}$request_uri;
+    }
+}
+{%- endif %}

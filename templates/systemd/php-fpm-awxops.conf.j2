@@ -1,0 +1,5 @@
+[Service]
+# Cap glibc malloc arenas: cuts RSS fragmentation on multi-core servers
+Environment=MALLOC_ARENA_MAX=2
+# If the kernel OOM killer runs anyway, it takes a PHP worker before MariaDB
+OOMScoreAdjust=300

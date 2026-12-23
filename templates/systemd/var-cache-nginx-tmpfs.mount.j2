@@ -1,0 +1,12 @@
+[Unit]
+Description=awxops FastCGI Cache tmpfs Mount
+Before=nginx.service
+
+[Mount]
+What=tmpfs
+Where=/var/cache/nginx-tmpfs
+Type=tmpfs
+Options=size={{ tmpfs_size }},mode=0700,uid=www-data,gid=www-data,nosuid,nodev,noexec
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=awxops System WP-Cron Runner
+After=network.target mariadb.service redis-server.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/awxops cron run --yes
+Nice=15

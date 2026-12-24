@@ -2061,8 +2061,20 @@ pub fn apply_collection_to_site(
             user,
             &env,
             "wp",
-            &["plugin", "delete", "hello", "akismet", &path_flag],
+            &[
+                "plugin",
+                "delete",
+                "hello",
+                "akismet",
+                &path_flag,
+                "--skip-plugins",
+                "--skip-themes",
+            ],
         );
+    }
+
+    if collection_uses_awesome_xp(col) {
+        ensure_awesome_xp_wp_config(site, user, &env, &path_flag)?;
     }
 
     let mut errors: Vec<String> = Vec::new();
@@ -2106,7 +2118,12 @@ pub fn apply_collection_to_site(
     if let Some(ref theme) = col.activate_theme {
         let t = theme.trim();
         if !t.is_empty() {
-            if let Err(e) = install_wp_item(site, user, &env, "theme", t, true) {
+            let res = if is_local_installed_theme(&site.webroot, t) {
+                run_as_user(user, &env, "wp", &["theme", "activate", t, &path_flag]).map(|_| ())
+            } else {
+                install_wp_item(site, user, &env, "theme", t, true)
+            };
+            if let Err(e) = res {
                 out.warn(format!(
                     "Failed activate_theme '{t}' on {}: {e}",
                     site.domain
@@ -2127,6 +2144,145 @@ pub fn apply_collection_to_site(
     Ok(())
 }
 
+fn collection_uses_awesome_xp(col: &WpCollection) -> bool {
+    col.plugins
+        .iter()
+        .chain(col.inactive_plugins.iter())
+        .any(|spec| {
+            let s = spec.trim().to_ascii_lowercase();
+            s == "awesome-xp"
+                || s.contains("/awesome-xp")
+                || s.starts_with("github:") && s.contains("/awesome-xp")
+        })
+}
+
+fn is_local_installed_theme(webroot: &str, theme_spec: &str) -> bool {
+    let t = theme_spec.trim();
+    if t.is_empty()
+        || parse_github_release_spec(t).is_some()
+        || t.starts_with("http://")
+        || t.starts_with("https://")
+        || t.ends_with(".zip")
+        || t.contains('/')
+    {
+        return false;
+    }
+    Path::new(webroot)
+        .join("wp-content")
+        .join("themes")
+        .join(t)
+        .exists()
+}
+
+fn ensure_wp_config_constant(
+    user: &str,
+    env: &[(&str, &str)],
+    path_flag: &str,
+    name: &str,
+    value: &str,
+    raw: bool,
+) -> Result<()> {
+    if run_as_user(
+        user,
+        env,
+        "wp",
+        &[
+            "config",
+            "has",
+            name,
+            path_flag,
+            "--skip-plugins",
+            "--skip-themes",
+        ],
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+
+    let mut args = vec![
+        "config",
+        "set",
+        name,
+        value,
+        "--type=constant",
+        path_flag,
+        "--skip-plugins",
+        "--skip-themes",
+    ];
+    if raw {
+        args.push("--raw");
+    }
+    run_as_user(user, env, "wp", &args)?;
+    Ok(())
+}
+
+fn ensure_awesome_xp_wp_config(
+    site: &SiteRecord,
+    user: &str,
+    env: &[(&str, &str)],
+    path_flag: &str,
+) -> Result<()> {
+    let https = if site.ssl_enabled {
+        true
+    } else {
+        run_as_user(
+            user,
+            env,
+            "wp",
+            &[
+                "option",
+                "get",
+                "siteurl",
+                path_flag,
+                "--skip-plugins",
+                "--skip-themes",
+            ],
+        )
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .starts_with("https://")
+        })
+        .unwrap_or(false)
+    };
+    let site_url = format!(
+        "{}://{}",
+        if https { "https" } else { "http" },
+        site.domain
+    );
+    let rdb = site.redis_db.unwrap_or(1).to_string();
+
+    ensure_wp_config_constant(user, env, path_flag, "SITE_URL", &site_url, false)?;
+    ensure_wp_config_constant(user, env, path_flag, "HOME_URL", &site_url, false)?;
+    ensure_wp_config_constant(
+        user,
+        env,
+        path_flag,
+        "REDIS_HOST",
+        "/run/redis/redis-server.sock",
+        false,
+    )?;
+    ensure_wp_config_constant(user, env, path_flag, "REDIS_PORT", "0", true)?;
+    ensure_wp_config_constant(
+        user,
+        env,
+        path_flag,
+        "REDIS_DATABASE_GLOBAL_CACHE",
+        &rdb,
+        true,
+    )?;
+    ensure_wp_config_constant(
+        user,
+        env,
+        path_flag,
+        "REDIS_DATABASE_SESSION_CACHE",
+        &rdb,
+        true,
+    )?;
+    Ok(())
+}
+
 fn update_wp_site_urls(domain: &str, webroot: &str, user: &str, https: bool) {
     let scheme = if https { "https" } else { "http" };
     let url = format!("{scheme}://{domain}");
@@ -2141,14 +2297,63 @@ fn update_wp_site_urls(domain: &str, webroot: &str, user: &str, https: bool) {
         user,
         &env,
         "wp",
-        &["option", "update", "home", &url, &path_flag],
+        &[
+            "option",
+            "update",
+            "home",
+            &url,
+            &path_flag,
+            "--skip-plugins",
+            "--skip-themes",
+        ],
     );
     let _ = run_as_user(
         user,
         &env,
         "wp",
-        &["option", "update", "siteurl", &url, &path_flag],
+        &[
+            "option",
+            "update",
+            "siteurl",
+            &url,
+            &path_flag,
+            "--skip-plugins",
+            "--skip-themes",
+        ],
     );
+    for const_name in ["SITE_URL", "HOME_URL"] {
+        if run_as_user(
+            user,
+            &env,
+            "wp",
+            &[
+                "config",
+                "has",
+                const_name,
+                &path_flag,
+                "--skip-plugins",
+                "--skip-themes",
+            ],
+        )
+        .is_ok()
+        {
+            let _ = run_as_user(
+                user,
+                &env,
+                "wp",
+                &[
+                    "config",
+                    "set",
+                    const_name,
+                    &url,
+                    "--type=constant",
+                    &path_flag,
+                    "--skip-plugins",
+                    "--skip-themes",
+                ],
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2600,5 +2805,17 @@ mod tests {
             normalize_wp_org_spec("plugin", "https://example.com/my-plugin.zip"),
             "https://example.com/my-plugin.zip"
         );
+        assert!(collection_uses_awesome_xp(&col));
+
+        let tmp = TempDir::new().unwrap();
+        let theme_dir = tmp.path().join("wp-content").join("themes").join("monomyth-fse");
+        fs::create_dir_all(&theme_dir).unwrap();
+        let root_str = tmp.path().to_string_lossy().to_string();
+        assert!(is_local_installed_theme(&root_str, "monomyth-fse"));
+        assert!(!is_local_installed_theme(&root_str, "kadence"));
+        assert!(!is_local_installed_theme(
+            &root_str,
+            "https://github.com/WPoets/monomyth-fse/releases/latest"
+        ));
     }
 }

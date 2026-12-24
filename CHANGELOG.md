@@ -2,6 +2,12 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.7] - 2026-12-24
+
+### What Changed
+- **Fixed `awesome-xp` activation constants (`wp-config.php`)**: Before installing/activating collections containing `awesome-xp`, `awxops` now ensures `SITE_URL`, `HOME_URL`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_DATABASE_GLOBAL_CACHE`, and `REDIS_DATABASE_SESSION_CACHE` are defined in `wp-config.php`, and keeps `SITE_URL` / `HOME_URL` synced on `-le` / `--le=purge` updates.
+- **Fixed `activate_theme` for GitHub/local themes**: When `activate_theme` matches an already-installed theme directory under `wp-content/themes/<slug>` (such as `monomyth-fse` installed from `themes`), `awxops` now runs `wp theme activate <slug>` instead of calling `wp theme install` against WordPress.org.
+
 ## [v0.1.6] - 2026-12-24
 
 ### What Changed

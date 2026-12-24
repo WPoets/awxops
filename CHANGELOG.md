@@ -2,6 +2,13 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.12] - 2026-12-24
+
+### What Changed
+- **Fixed Fail2Ban `allowipv6` warning placement**: Moved `allowipv6 = auto` out of `/etc/fail2ban/jail.d/awxops.conf` (`[DEFAULT]`) into `/etc/fail2ban/fail2ban.d/awxops.conf` (`[Definition]`), written by `stack install` and `secure --ssh`.
+- **Immediate WordPress login output on `site create`**: Prints `WordPress Admin: <user> / <pass>` right after `wp core install` completes so subsequent `-le` or `--collection` failures never hide the generated admin credentials.
+- **Transient DNS/network retry for WP/GitHub installs**: Automatically retries transient network errors (`Resolving timed out`, `HTTP 429/502/503/504`, connection resets/timeouts) up to 3 times inside `install_wp_item`.
+
 ## [v0.1.11] - 2026-12-24
 
 ### What Changed

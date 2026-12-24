@@ -378,6 +378,10 @@ pub struct WpPurgeMuPluginTemplate {
 }
 
 #[derive(Template)]
+#[template(path = "fail2ban/fail2ban-awxops.conf.j2", escape = "none")]
+pub struct Fail2BanDaemonConfTemplate;
+
+#[derive(Template)]
 #[template(path = "fail2ban/awxops.conf.j2", escape = "none")]
 pub struct Fail2BanJailTemplate {
     pub ssh_port: u16,
@@ -658,5 +662,16 @@ mod tests {
         assert!(!legacy.contains("http2 on;"));
         assert!(!legacy.contains("quic"));
         assert!(legacy.contains("set $awx_alt_svc  '';"));
+    }
+
+    #[test]
+    fn golden_fail2ban_definition_and_jail_templates() {
+        let daemon_conf = Fail2BanDaemonConfTemplate.render().unwrap();
+        assert!(daemon_conf.contains("[Definition]"));
+        assert!(daemon_conf.contains("allowipv6 = auto"));
+
+        let jail_conf = Fail2BanJailTemplate { ssh_port: 2222 }.render().unwrap();
+        assert!(!jail_conf.contains("allowipv6"));
+        assert!(jail_conf.contains("port = 2222"));
     }
 }

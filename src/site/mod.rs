@@ -718,6 +718,9 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         }
 
         enforce_webroot_permissions(Path::new(&webroot), user_for_wp)?;
+        if !global.json {
+            out.info(format!("WordPress Admin: {admin_user} / {admin_pass}"));
+        }
         wp_admin_user = Some(admin_user);
         wp_admin_pass = Some(admin_pass);
     } else if site_type == "html" {
@@ -794,9 +797,6 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             "Created site {} ({}/{})",
             final_record.domain, final_record.site_type, final_record.cache_type
         ));
-        if let (Some(u), Some(p)) = (wp_admin_user, wp_admin_pass) {
-            out.info(format!("WordPress Admin: {u} / {p}"));
-        }
     }
     Ok(())
 }
@@ -2645,6 +2645,47 @@ fn normalize_wp_org_spec(kind: &str, spec: &str) -> String {
     spec.to_string()
 }
 
+fn is_transient_network_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "resolving timed out",
+        "operation timed out",
+        "connection timed out",
+        "timed out",
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "connection reset",
+        "connection refused",
+        "unexpected eof",
+        "http 429",
+        "http 502",
+        "http 503",
+        "http 504",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn retry_on_transient<T, F>(mut op: F) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+{
+    const MAX_ATTEMPTS: usize = 3;
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS || !is_transient_network_error(&err.to_string()) {
+                    return Err(err);
+                }
+                std::thread::sleep(std::time::Duration::from_secs((attempt as u64) * 2));
+            }
+        }
+    }
+}
+
 fn install_wp_item(
     site: &SiteRecord,
     user: &str,
@@ -2677,7 +2718,7 @@ fn install_wp_item(
             .build()
             .map_err(|e| AwxError::Runtime(format!("HTTP client error: {e}")))?;
 
-        let release: serde_json::Value =
+        let release: serde_json::Value = retry_on_transient(|| {
             rt.block_on(async {
                 let resp = client.get(&api_url).send().await.map_err(|e| {
                     AwxError::ExternalCommandFailed {
@@ -2697,14 +2738,15 @@ fn install_wp_item(
                         cmd: format!("parse release JSON from {api_url}"),
                         detail: e.to_string(),
                     })
-            })?;
+            })
+        })?;
 
         if let Some(zip_url) = select_release_zip_asset(&release, &gh.repo) {
             let mut args = vec![kind, "install", &zip_url, "--force", &path_flag];
             if activate {
                 args.push("--activate");
             }
-            run_as_user(user, env, "wp", &args)?;
+            retry_on_transient(|| run_as_user(user, env, "wp", &args).map(|_| ()))?;
             return Ok(());
         }
 
@@ -2716,25 +2758,27 @@ fn install_wp_item(
                     detail: "Release has neither .zip assets nor tarball_url".to_string(),
                 })?;
 
-        let bytes = rt.block_on(async {
-            let resp = client.get(tarball_url).send().await.map_err(|e| {
-                AwxError::ExternalCommandFailed {
-                    cmd: format!("GET {tarball_url}"),
-                    detail: e.to_string(),
+        let bytes = retry_on_transient(|| {
+            rt.block_on(async {
+                let resp = client.get(tarball_url).send().await.map_err(|e| {
+                    AwxError::ExternalCommandFailed {
+                        cmd: format!("GET {tarball_url}"),
+                        detail: e.to_string(),
+                    }
+                })?;
+                if !resp.status().is_success() {
+                    return Err(AwxError::ExternalCommandFailed {
+                        cmd: format!("GET {tarball_url}"),
+                        detail: format!("HTTP {}", resp.status()),
+                    });
                 }
-            })?;
-            if !resp.status().is_success() {
-                return Err(AwxError::ExternalCommandFailed {
-                    cmd: format!("GET {tarball_url}"),
-                    detail: format!("HTTP {}", resp.status()),
-                });
-            }
-            resp.bytes()
-                .await
-                .map_err(|e| AwxError::ExternalCommandFailed {
-                    cmd: format!("read {tarball_url}"),
-                    detail: e.to_string(),
-                })
+                resp.bytes()
+                    .await
+                    .map_err(|e| AwxError::ExternalCommandFailed {
+                        cmd: format!("read {tarball_url}"),
+                        detail: e.to_string(),
+                    })
+            })
         })?;
 
         let tmp_base = PathBuf::from(format!("/var/www/{}/tmp", site.domain));
@@ -2808,7 +2852,7 @@ fn install_wp_item(
     if activate {
         args.push("--activate");
     }
-    run_as_user(user, env, "wp", &args)?;
+    retry_on_transient(|| run_as_user(user, env, "wp", &args).map(|_| ()))?;
     Ok(())
 }
 
@@ -3045,5 +3089,39 @@ mod tests {
             &root_str,
             "https://github.com/WPoets/monomyth-fse/releases/latest"
         ));
+
+        assert!(is_transient_network_error(
+            "cURL error 28: Resolving timed out after 10000 milliseconds"
+        ));
+        assert!(is_transient_network_error("GET ...: HTTP 503"));
+        assert!(!is_transient_network_error("Theme not found"));
+
+        let mut attempts = 0;
+        let val = retry_on_transient(|| {
+            attempts += 1;
+            if attempts < 2 {
+                Err(AwxError::ExternalCommandFailed {
+                    cmd: "wp plugin install".to_string(),
+                    detail: "cURL error 28: Resolving timed out".to_string(),
+                })
+            } else {
+                Ok("ok")
+            }
+        })
+        .unwrap();
+        assert_eq!(val, "ok");
+        assert_eq!(attempts, 2);
+
+        let mut perm_attempts = 0;
+        let err = retry_on_transient::<(), _>(|| {
+            perm_attempts += 1;
+            Err(AwxError::ExternalCommandFailed {
+                cmd: "wp plugin install".to_string(),
+                detail: "Fatal error: plugin not found".to_string(),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(perm_attempts, 1);
+        assert!(err.to_string().contains("plugin not found"));
     }
 }

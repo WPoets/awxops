@@ -15,7 +15,8 @@ use crate::os::firewall::{allow_backend_port_for_cidrs, run_ufw};
 use crate::os::release::detect_nginx_capabilities;
 use crate::os::users::{require_root, run_as_user};
 use crate::templates::{
-    render_site_vhost, Fail2BanJailTemplate, SshdConfTemplate, VhostBackendTemplate,
+    render_site_vhost, Fail2BanDaemonConfTemplate, Fail2BanJailTemplate, SshdConfTemplate,
+    VhostBackendTemplate,
 };
 use crate::util::output::OutputContext;
 use crate::util::password::{format_htpasswd_apr1, validate_wp_username};
@@ -127,6 +128,11 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
             tx.commit()?;
 
             if Path::new("/etc/fail2ban").exists() {
+                atomic_write_file(
+                    Path::new("/etc/fail2ban/fail2ban.d/awxops.conf"),
+                    Fail2BanDaemonConfTemplate.render()?.as_bytes(),
+                    0o644,
+                )?;
                 atomic_write_file(
                     Path::new("/etc/fail2ban/jail.d/awxops.conf"),
                     f2b_jail.as_bytes(),

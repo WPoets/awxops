@@ -535,6 +535,11 @@ fn install_stack(
             }
         }
         atomic_write_file(
+            Path::new("/etc/fail2ban/fail2ban.d/awxops.conf"),
+            Fail2BanDaemonConfTemplate.render()?.as_bytes(),
+            0o644,
+        )?;
+        atomic_write_file(
             Path::new("/etc/fail2ban/filter.d/awxops-wplogin.conf"),
             Fail2BanWpLoginFilterTemplate.render()?.as_bytes(),
             0o644,

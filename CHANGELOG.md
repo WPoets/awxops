@@ -2,6 +2,12 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.13] - 2026-12-24
+
+### What Changed
+- **Fixed Nginx 403 on plugin/theme static assets (`tmp/wp` setgid + `WP_TEMP_DIR`)**: Isolated sites now separate private PHP sessions (`/var/www/<domain>/tmp`, `0750 user:user`) from WordPress/WP-CLI unpacks (`/var/www/<domain>/tmp/wp`, setgid `2750 user:www-data`), configured `WP_TEMP_DIR` in `wp-config.php`, updated PHP-FPM `upload_tmp_dir` / `sys_temp_dir` / `TMPDIR`, and passed `TMPDIR` to WP-CLI so plugins/themes installed or updated in WP Admin inherit group `www-data`.
+- **Added `awxops secure --fix-perms [domain]`**: Re-enforces webroot (`user:www-data` `2750`/`0640`), `wp-config.php` (`0600`), setgid `/var/www/<domain>/tmp/wp` (`2750`), and `WP_TEMP_DIR` across one or all managed sites.
+
 ## [v0.1.12] - 2026-12-24
 
 ### What Changed

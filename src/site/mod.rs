@@ -21,7 +21,8 @@ use crate::error::{AwxError, Result};
 use crate::os::release::detect_nginx_capabilities;
 use crate::os::systemd::{daemon_reload, disable_now, enable_now};
 use crate::os::users::{
-    enforce_webroot_permissions, ensure_site_user, remove_site_user, require_root, run_as_user,
+    enforce_webroot_permissions, ensure_site_tmp_permissions, ensure_site_user, remove_site_user,
+    require_root, run_as_user,
 };
 use crate::stack::acme::{issue_certificate, purge_certificate};
 use crate::stack::db_tools::run_mariadb_admin_sql;
@@ -518,6 +519,7 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     // 1. Create Linux user and site directories
     let site_base = format!("/var/www/{}", flags.domain);
     fs::create_dir_all(format!("{site_base}/htdocs"))?;
+    fs::create_dir_all(format!("{site_base}/tmp/wp"))?;
     fs::create_dir_all(format!("{site_base}/tmp/wp-cli"))?;
     fs::create_dir_all(format!("{site_base}/conf/nginx"))?;
     fs::create_dir_all(format!("{site_base}/logs"))?;
@@ -528,12 +530,7 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             ensure_site_user(user)?;
         }
         enforce_webroot_permissions(Path::new(&webroot), user)?;
-        let _ = Command::new("chown")
-            .args(["-R", &format!("{user}:{user}"), &format!("{site_base}/tmp")])
-            .status();
-        let _ = Command::new("chmod")
-            .args(["0750", &format!("{site_base}/tmp")])
-            .status();
+        ensure_site_tmp_permissions(Path::new(&site_base), user)?;
     }
 
     // 2. Create MariaDB database & user if needed
@@ -598,10 +595,12 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     if is_wp && !flags.vhostonly {
         let user_for_wp = linux_user.as_deref().unwrap_or("www-data");
         let tmp_dir = format!("{site_base}/tmp");
+        let wp_tmp_dir = format!("{tmp_dir}/wp");
         let cache_dir = format!("{tmp_dir}/wp-cli");
         let env = [
             ("HOME", tmp_dir.as_str()),
             ("WP_CLI_CACHE_DIR", cache_dir.as_str()),
+            ("TMPDIR", wp_tmp_dir.as_str()),
         ];
 
         run_as_user(
@@ -624,6 +623,7 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
              define('DISABLE_WP_CRON', true);\n\
              define('FS_CHMOD_DIR', 02750);\n\
              define('FS_CHMOD_FILE', 0640);\n\
+             define('WP_TEMP_DIR', '{wp_tmp_dir}');\n\
              define('WP_REDIS_SCHEME', 'unix');\n\
              define('WP_REDIS_PATH', '/run/redis/redis-server.sock');\n\
              define('WP_REDIS_DATABASE', {rdb});\n"
@@ -2188,13 +2188,30 @@ pub fn apply_collection_to_site(
     out: &mut OutputContext,
 ) -> Result<()> {
     let user = site.linux_user.as_deref().unwrap_or("www-data");
-    let tmp_dir = format!("/var/www/{}/tmp", site.domain);
+    let site_base = format!("/var/www/{}", site.domain);
+    let tmp_dir = format!("{site_base}/tmp");
+    let wp_tmp_dir = format!("{tmp_dir}/wp");
     let cache_dir = format!("{tmp_dir}/wp-cli");
+    if site.pool_mode == "isolated" && Path::new(&site_base).exists() {
+        ensure_site_tmp_permissions(Path::new(&site_base), user)?;
+    }
     let env = [
         ("HOME", tmp_dir.as_str()),
         ("WP_CLI_CACHE_DIR", cache_dir.as_str()),
+        ("TMPDIR", wp_tmp_dir.as_str()),
     ];
     let path_flag = format!("--path={}", site.webroot);
+
+    if site.pool_mode == "isolated" && Path::new(&site.webroot).join("wp-config.php").exists() {
+        let _ = ensure_wp_config_constant(
+            user,
+            &env,
+            &path_flag,
+            "WP_TEMP_DIR",
+            &wp_tmp_dir,
+            false,
+        );
+    }
 
     if col.remove_default_plugins {
         let _ = run_as_user(
@@ -2403,7 +2420,7 @@ fn is_local_installed_theme(webroot: &str, theme_spec: &str) -> bool {
         .exists()
 }
 
-fn ensure_wp_config_constant(
+pub(crate) fn ensure_wp_config_constant(
     user: &str,
     env: &[(&str, &str)],
     path_flag: &str,
@@ -2781,7 +2798,7 @@ fn install_wp_item(
             })
         })?;
 
-        let tmp_base = PathBuf::from(format!("/var/www/{}/tmp", site.domain));
+        let tmp_base = PathBuf::from(format!("/var/www/{}/tmp/wp", site.domain));
         let stage_dir = tmp_base.join(format!("gh-{}-{}", gh.repo, std::process::id()));
         let tar_file = tmp_base.join(format!("gh-{}-{}.tar.gz", gh.repo, std::process::id()));
         let _ = fs::remove_dir_all(&stage_dir);

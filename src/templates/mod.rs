@@ -673,5 +673,27 @@ mod tests {
         let jail_conf = Fail2BanJailTemplate { ssh_port: 2222 }.render().unwrap();
         assert!(!jail_conf.contains("allowipv6"));
         assert!(jail_conf.contains("port = 2222"));
+
+        let pool_conf = PhpPoolTemplate {
+            pool_slug: "example_com".to_string(),
+            site_user: "awx_example_com".to_string(),
+            php_version: "8.4".to_string(),
+            pm_mode: "ondemand".to_string(),
+            pm_max_children: 7,
+            pm_start_servers: 1,
+            pm_min_spare_servers: 1,
+            pm_max_spare_servers: 2,
+            slowlog_path: "/var/www/example.com/logs/php-slow.log".to_string(),
+            is_isolated: true,
+            domain: "example.com".to_string(),
+            woo_memory_limit: false,
+            woo_memory_limit_val: "256M".to_string(),
+        }
+        .render()
+        .unwrap();
+        assert!(pool_conf.contains("session.save_path] = /var/www/example.com/tmp\n"));
+        assert!(pool_conf.contains("upload_tmp_dir] = /var/www/example.com/tmp/wp\n"));
+        assert!(pool_conf.contains("sys_temp_dir] = /var/www/example.com/tmp/wp\n"));
+        assert!(pool_conf.contains("env[TMPDIR] = /var/www/example.com/tmp/wp\n"));
     }
 }

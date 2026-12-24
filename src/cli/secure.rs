@@ -42,4 +42,8 @@ pub struct SecureArgs {
     /// Run WordPress security audit (file permissions, wp-config.php 0600, checksums)
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub wp_audit: Option<String>,
+
+    /// Fix webroot permissions (user:www-data 2750/0640, wp-config.php 0600, and setgid tmp/wp + WP_TEMP_DIR)
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    pub fix_perms: Option<String>,
 }

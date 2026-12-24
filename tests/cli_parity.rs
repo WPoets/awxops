@@ -399,3 +399,28 @@ fn wp_site_create_requires_user_email_and_rejects_admin_affix() {
             .code(2);
     }
 }
+
+#[test]
+fn dry_run_secure_fix_perms_outputs_valid_json_plan() {
+    let out = awxops()
+        .args([
+            "secure",
+            "--fix-perms",
+            "example.com",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["data"]["dry_run"], true);
+    assert!(v["data"]["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("WP_TEMP_DIR"))));
+}

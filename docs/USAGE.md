@@ -222,6 +222,9 @@ sudo awxops secure --wp-admin example.com --user=wpoetsops --pass='StrongPass!'
 # Run WordPress permissions, wp-config.php (0600), and core checksum audit
 sudo awxops secure --wp-audit example.com
 
+# Re-apply webroot (user:www-data 2750/0640), wp-config.php (0600), and tmp/wp + WP_TEMP_DIR permissions
+sudo awxops secure --fix-perms example.com   # or omit domain for all sites
+
 # Telemetry & alerting
 awxops monitor status --json
 awxops monitor top

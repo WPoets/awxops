@@ -27,9 +27,9 @@ slowlog = {{ slowlog_path }}
 {%- if is_isolated %}
 php_admin_value[open_basedir] = /var/www/{{ domain }}/htdocs:/var/www/{{ domain }}/tmp:/usr/share/php
 php_admin_value[session.save_path] = /var/www/{{ domain }}/tmp
-php_admin_value[upload_tmp_dir] = /var/www/{{ domain }}/tmp
-php_admin_value[sys_temp_dir] = /var/www/{{ domain }}/tmp
-env[TMPDIR] = /var/www/{{ domain }}/tmp
+php_admin_value[upload_tmp_dir] = /var/www/{{ domain }}/tmp/wp
+php_admin_value[sys_temp_dir] = /var/www/{{ domain }}/tmp/wp
+env[TMPDIR] = /var/www/{{ domain }}/tmp/wp
 {%- else %}
 php_admin_value[session.save_path] = /var/lib/awxops/shared-tmp
 php_admin_value[upload_tmp_dir] = /var/lib/awxops/shared-tmp

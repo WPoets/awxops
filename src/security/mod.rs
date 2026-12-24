@@ -13,12 +13,14 @@ use crate::db::StateDb;
 use crate::error::{AwxError, Result};
 use crate::os::firewall::{allow_backend_port_for_cidrs, run_ufw};
 use crate::os::release::detect_nginx_capabilities;
-use crate::os::users::{require_root, run_as_user};
+use crate::os::users::{
+    enforce_webroot_permissions, ensure_site_tmp_permissions, require_root, run_as_user,
+};
 use crate::templates::{
     render_site_vhost, Fail2BanDaemonConfTemplate, Fail2BanJailTemplate, SshdConfTemplate,
     VhostBackendTemplate,
 };
-use crate::util::output::OutputContext;
+use crate::util::output::{OutputContext, PlanStep};
 use crate::util::password::{format_htpasswd_apr1, validate_wp_username};
 use crate::util::tx::{atomic_write_file, ConfigTransaction, ValidationTarget};
 
@@ -150,6 +152,66 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
             "Hardened sshd (port={ssh_port}, allow_password={})",
             args.allowpassword
         ));
+    }
+
+    if let Some(ref target) = args.fix_perms {
+        if global.dry_run {
+            let scope = if target.is_empty() {
+                "all managed sites".to_string()
+            } else {
+                target.clone()
+            };
+            out.print_dry_run(&[PlanStep::Run {
+                command: format!(
+                    "enforce webroot (user:www-data 2750/0640), wp-config.php (0600), and tmp/wp (2750) permissions + WP_TEMP_DIR for {scope}"
+                ),
+            }]);
+            return Ok(());
+        }
+
+        let db = StateDb::open_default()?;
+        let sites = if target.is_empty() {
+            db.list_sites()?
+        } else {
+            vec![db.get_site_required(target)?]
+        };
+
+        for site in &sites {
+            let user = site.linux_user.as_deref().unwrap_or("www-data");
+            let webroot = Path::new(&site.webroot);
+            let site_base = PathBuf::from(format!("/var/www/{}", site.domain));
+            if webroot.exists() {
+                enforce_webroot_permissions(webroot, user)?;
+            }
+            if site.pool_mode == "isolated" && site_base.exists() {
+                ensure_site_tmp_permissions(&site_base, user)?;
+            }
+            if matches!(site.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain")
+                && webroot.join("wp-config.php").exists()
+            {
+                let wp_tmp = format!("/var/www/{}/tmp/wp", site.domain);
+                let cache_dir = format!("/var/www/{}/tmp/wp-cli", site.domain);
+                let home_dir = format!("/var/www/{}/tmp", site.domain);
+                let env = [
+                    ("HOME", home_dir.as_str()),
+                    ("WP_CLI_CACHE_DIR", cache_dir.as_str()),
+                    ("TMPDIR", wp_tmp.as_str()),
+                ];
+                let path_flag = format!("--path={}", site.webroot);
+                let _ = crate::site::ensure_wp_config_constant(
+                    user,
+                    &env,
+                    &path_flag,
+                    "WP_TEMP_DIR",
+                    &wp_tmp,
+                    false,
+                );
+            }
+            actions.push(format!(
+                "Fixed webroot and tmp/wp permissions for {} (owner={}:www-data)",
+                site.domain, user
+            ));
+        }
     }
 
     if let Some(ref wp_target) = args.wp_admin {

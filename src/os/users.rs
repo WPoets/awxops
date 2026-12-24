@@ -129,6 +129,31 @@ pub fn enforce_webroot_permissions(webroot: &Path, owner: &str) -> Result<()> {
     Ok(())
 }
 
+/// Ensure `/var/www/<domain>/tmp` (PHP sessions) stays private (`0750 user:user`),
+/// while `/var/www/<domain>/tmp/wp` (`WP_TEMP_DIR` / `TMPDIR`) uses setgid `2750`
+/// with group `www-data` so plugin, theme, and upload unpacks inherit group `www-data`.
+pub fn ensure_site_tmp_permissions(site_base: &Path, owner: &str) -> Result<()> {
+    let tmp_dir = site_base.join("tmp");
+    let wp_tmp = tmp_dir.join("wp");
+    let wp_cli_tmp = tmp_dir.join("wp-cli");
+    fs::create_dir_all(&wp_tmp)?;
+    fs::create_dir_all(&wp_cli_tmp)?;
+
+    if owner == "www-data" {
+        chown_recursive(&tmp_dir, "www-data", "www-data")?;
+        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o750))?;
+        fs::set_permissions(&wp_cli_tmp, fs::Permissions::from_mode(0o750))?;
+        fs::set_permissions(&wp_tmp, fs::Permissions::from_mode(0o2750))?;
+    } else {
+        chown_recursive(&tmp_dir, owner, owner)?;
+        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o750))?;
+        fs::set_permissions(&wp_cli_tmp, fs::Permissions::from_mode(0o750))?;
+        chown_recursive(&wp_tmp, owner, "www-data")?;
+        fs::set_permissions(&wp_tmp, fs::Permissions::from_mode(0o2750))?;
+    }
+    Ok(())
+}
+
 fn walk_set_modes(dir: &Path) -> Result<()> {
     if dir.is_dir() {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o2750))?;

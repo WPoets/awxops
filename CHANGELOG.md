@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.14] - 2026-12-24
+
+### What Changed
+- **Fixed SSH custom port (`--sshport`) on Ubuntu 22.10+ / 24.04 `ssh.socket` systems**: When `ssh.socket` is active or enabled, `awxops secure --ssh --sshport=<port>` now writes `/etc/systemd/system/ssh.socket.d/00-awxops-listen.conf`, reloads systemd, restarts `ssh.socket` and `ssh.service`, and verifies the new port is listening before removing `ufw allow 22/tcp`.
+
 ## [v0.1.13] - 2026-12-24
 
 ### What Changed

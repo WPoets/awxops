@@ -1,7 +1,9 @@
 use std::fs;
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use askama::Template;
 use serde::Serialize;
@@ -13,6 +15,7 @@ use crate::db::StateDb;
 use crate::error::{AwxError, Result};
 use crate::os::firewall::{allow_backend_port_for_cidrs, run_ufw};
 use crate::os::release::detect_nginx_capabilities;
+use crate::os::systemd::{daemon_reload, is_active, is_enabled, restart};
 use crate::os::users::{
     enforce_webroot_permissions, ensure_site_tmp_permissions, require_root, run_as_user,
 };
@@ -126,8 +129,27 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
             let mut tx = ConfigTransaction::default_new();
             tx.write_file("/etc/ssh/sshd_config.d/00-awxops.conf", ssh_conf, 0o644);
             tx.add_validator(ValidationTarget::Sshd);
-            tx.add_reload("ssh.service", false);
             tx.commit()?;
+
+            // Ubuntu 22.10+/24.04+ uses systemd ssh.socket activation bound to port 22;
+            // update its ListenStream override and restart ssh.socket + ssh.service so the new port actually binds.
+            let uses_ssh_socket = is_active("ssh.socket") || is_enabled("ssh.socket");
+            if uses_ssh_socket {
+                atomic_write_file(
+                    Path::new("/etc/systemd/system/ssh.socket.d/00-awxops-listen.conf"),
+                    render_ssh_socket_dropin(ssh_port).as_bytes(),
+                    0o644,
+                )?;
+                daemon_reload()?;
+                restart("ssh.socket")?;
+                let _ = restart("ssh.service");
+            } else if restart("ssh.service").is_err() {
+                let _ = restart("sshd.service");
+            }
+
+            if args.sshport.is_some() {
+                verify_ssh_port_listening(ssh_port)?;
+            }
 
             if Path::new("/etc/fail2ban").exists() {
                 atomic_write_file(
@@ -460,5 +482,60 @@ fn scan_webroot_security(
                 }
             }
         }
+    }
+}
+
+fn render_ssh_socket_dropin(ssh_port: u16) -> String {
+    format!("[Socket]\nListenStream=\nListenStream={ssh_port}\n")
+}
+
+fn is_port_listening_in_ss_output(ss_stdout: &str, port: u16) -> bool {
+    let suffix = format!(":{port}");
+    ss_stdout.lines().skip(1).any(|line| {
+        line.split_whitespace()
+            .nth(3)
+            .is_some_and(|local_addr| local_addr.ends_with(&suffix))
+    })
+}
+
+fn verify_ssh_port_listening(ssh_port: u16) -> Result<()> {
+    if let Ok(out) = Command::new("ss").args(["-tln"]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if is_port_listening_in_ss_output(&text, ssh_port) {
+                return Ok(());
+            }
+        }
+    }
+
+    let loopback_v4 = SocketAddr::from(([127, 0, 0, 1], ssh_port));
+    if TcpStream::connect_timeout(&loopback_v4, Duration::from_secs(2)).is_ok() {
+        return Ok(());
+    }
+
+    Err(AwxError::ExternalCommandFailed {
+        cmd: format!("verify SSH listening on port {ssh_port}"),
+        detail: format!(
+            "Nothing is listening on TCP port {ssh_port} after restarting ssh; keeping port 22 UFW rule unchanged"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ssh_socket_dropin_and_ss_port_parsing() {
+        let dropin = render_ssh_socket_dropin(2222);
+        assert_eq!(dropin, "[Socket]\nListenStream=\nListenStream=2222\n");
+
+        let sample = "\
+State    Recv-Q   Send-Q     Local Address:Port      Peer Address:Port   Process
+LISTEN   0        128              0.0.0.0:2222           0.0.0.0:*
+LISTEN   0        4096                [::]:2222              [::]:*
+";
+        assert!(is_port_listening_in_ss_output(sample, 2222));
+        assert!(!is_port_listening_in_ss_output(sample, 22));
     }
 }

@@ -33,6 +33,14 @@ pub fn is_active(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub fn is_enabled(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["is-enabled", "--quiet", unit])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 pub fn unit_memory_bytes(unit: &str) -> Option<u64> {
     let out = Command::new("systemctl")
         .args(["show", unit, "-p", "MemoryCurrent", "--value"])

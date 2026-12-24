@@ -2,10 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
-## [Unreleased]
+## [v0.1.6] - 2026-12-24
 
 ### What Changed
-- No unreleased changes yet.
+- **GitHub release URL resolution for collections**: `plugins`, `inactive_plugins`, `themes`, and `activate_theme` now resolve GitHub release/repo specs (`https://github.com/<owner>/<repo>/releases/latest`, `/releases/tag/<tag>`, repo URL, or `github:<owner>/<repo>[@tag]`), preferring uploaded `.zip` assets or normalizing GitHub tag tarballs to the `<repo>` directory slug.
+- **Built-in opt-in `default` collection & canonical config (`collections/default.toml`, `config.example.toml`)**: Ships an opt-in `default` collection (`awesome-xp`, `wordpress-seo`, `custom-post-type-ui`, `smtp`, `wordpress-importer`, `acrossai-abilities-manager`, `acrossai-mcp-manager`, `advanced-custom-fields`, `two-factor`, and `monomyth-fse`), normalizes `https://wordpress.org/plugins/<slug>/` and `/themes/<slug>/` URLs, initializes `/etc/awxops/config.toml` from the documented template on fresh `stack install`, and uploads `config.example.toml` + `default.toml` as GitHub Release assets.
 
 ## [v0.1.5] - 2026-12-24
 

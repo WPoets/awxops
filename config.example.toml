@@ -1,0 +1,92 @@
+# Canonical default configuration for awxops (/etc/awxops/config.toml)
+# Every section below mirrors AwxConfig::default() in src/config/mod.rs.
+
+[general]
+# Hardware profile: auto, 1gb, 2gb, 4gb, 8gb, 16gb
+profile = "auto"
+timezone = "UTC"
+tools_port = 22222
+
+[nginx]
+# Upstream package repository: nginx_org or distro
+repo = "nginx_org"
+branch = "mainline"
+# FastCGI cache backend: disk or tmpfs
+cache_storage = "disk"
+fastcgi_inactive = "24h"
+fastcgi_valid_200 = "24h"
+fastcgi_valid_other = "1m"
+
+[php]
+# Default PHP version for new sites: 8.3, 8.4, or 8.5
+default_version = "8.4"
+pool_mode = "isolated"
+jit_enabled = true
+
+[mariadb]
+strict_acid = false
+db_heavy = false
+
+[redis]
+persist = false
+
+[ssl]
+email = ""
+ca = "letsencrypt"
+renew_before_days = 30
+
+[ssl.cloudflare]
+api_token_env = "AWXOPS_CF_TOKEN"
+
+[monitor]
+enabled = true
+interval_secs = 15
+ram_warn_percent = 82.0
+ram_critical_percent = 92.0
+disk_warn_percent = 85.0
+ssl_warn_days = 14
+auto_relief_php_reload = false
+
+[alerts]
+cooldown_secs = 1800
+
+[alerts.telegram]
+enabled = false
+bot_token_env = "AWXOPS_TG_TOKEN"
+chat_id = ""
+
+[alerts.webhook]
+enabled = false
+url = ""
+
+[alerts.slack]
+enabled = false
+webhook_url_env = "AWXOPS_SLACK_WEBHOOK"
+
+[alerts.smtp]
+enabled = false
+host = ""
+port = 587
+username = ""
+password_env = "AWXOPS_SMTP_PASSWORD"
+from = ""
+to = ""
+
+[wordpress]
+# Opt-in only by default. Set to "default" (or any collection name/URL/path)
+# to auto-apply a plugin & theme bundle on every `awxops site create`.
+# Alternatively, pass `--collection=default` per site.
+default_collection = ""
+
+# Inline custom collection example (or place TOML files under /etc/awxops/collections/):
+# [wordpress.collections.agency]
+# description = "Custom agency bundle"
+# remove_default_plugins = true
+# plugins = [
+#     "https://github.com/WPoets/awesome-xp/releases/latest",
+#     "wordpress-seo",
+#     "wp-mail-smtp",
+# ]
+# inactive_plugins = ["query-monitor"]
+# themes = ["https://github.com/WPoets/monomyth-fse/releases/latest"]
+# activate_theme = "monomyth-fse"

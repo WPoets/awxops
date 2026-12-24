@@ -165,11 +165,7 @@ fn parse_two_ttls(spec: &str) -> Result<(String, String)> {
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
-fn site_create(
-    flags: SiteMutateFlags,
-    global: &GlobalOpts,
-    out: &mut OutputContext,
-) -> Result<()> {
+fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     check_eol_php_site(&flags)?;
     validate_domain(&flags.domain)?;
 
@@ -476,7 +472,10 @@ fn site_create(
         let user_for_wp = linux_user.as_deref().unwrap_or("www-data");
         let tmp_dir = format!("{site_base}/tmp");
         let cache_dir = format!("{tmp_dir}/wp-cli");
-        let env = [("HOME", tmp_dir.as_str()), ("WP_CLI_CACHE_DIR", cache_dir.as_str())];
+        let env = [
+            ("HOME", tmp_dir.as_str()),
+            ("WP_CLI_CACHE_DIR", cache_dir.as_str()),
+        ];
 
         run_as_user(
             user_for_wp,
@@ -664,11 +663,7 @@ fn site_create(
     Ok(())
 }
 
-fn site_update(
-    flags: SiteMutateFlags,
-    global: &GlobalOpts,
-    out: &mut OutputContext,
-) -> Result<()> {
+fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     check_eol_php_site(&flags)?;
     if !global.dry_run {
         require_root()?;
@@ -684,7 +679,10 @@ fn site_update(
         site.cache_type = "none".to_string();
     }
 
-    if flags.php83 || flags.php84 || flags.php85 || flags.php.as_deref().is_some_and(|v| !v.is_empty())
+    if flags.php83
+        || flags.php84
+        || flags.php85
+        || flags.php.as_deref().is_some_and(|v| !v.is_empty())
     {
         site.php_version = Some(resolve_php_version(&flags, &cfg));
     }
@@ -814,11 +812,7 @@ fn site_update(
     Ok(())
 }
 
-fn site_delete(
-    flags: SiteDeleteFlags,
-    global: &GlobalOpts,
-    out: &mut OutputContext,
-) -> Result<()> {
+fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     if !global.dry_run {
         require_root()?;
     }
@@ -933,7 +927,10 @@ fn site_info(domain: &str, global: &GlobalOpts, out: &mut OutputContext) -> Resu
         out.print_json_ok(&site);
     } else {
         out.info(format!("Domain:       {}", site.domain));
-        out.info(format!("Type/Cache:   {}/{}", site.site_type, site.cache_type));
+        out.info(format!(
+            "Type/Cache:   {}/{}",
+            site.site_type, site.cache_type
+        ));
         out.info(format!("Webroot:      {}", site.webroot));
         out.info(format!(
             "PHP/Pool:     {} ({}, pm={}, max_children={:?})",
@@ -1060,11 +1057,7 @@ fn site_cd(domain: &str, global: &GlobalOpts, out: &mut OutputContext) -> Result
     Ok(())
 }
 
-fn site_clone(
-    args: SiteCloneArgs,
-    global: &GlobalOpts,
-    out: &mut OutputContext,
-) -> Result<()> {
+fn site_clone(args: SiteCloneArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     validate_domain(&args.target_domain)?;
     if !global.dry_run {
         require_root()?;
@@ -1099,9 +1092,7 @@ fn site_clone(
 
     // Clone database if present
     if let (Some(src_db), Some(dst_db)) = (&src.db_name, &dst.db_name) {
-        let dump = Command::new("mariadb-dump")
-            .arg(src_db)
-            .output()?;
+        let dump = Command::new("mariadb-dump").arg(src_db).output()?;
         if dump.status.success() {
             let mut imp = Command::new("mariadb")
                 .arg(dst_db)
@@ -1148,7 +1139,10 @@ fn site_clone(
 
     if args.staging {
         atomic_write_file(
-            Path::new(&format!("/var/www/{}/conf/nginx/staging-noindex.conf", dst.domain)),
+            Path::new(&format!(
+                "/var/www/{}/conf/nginx/staging-noindex.conf",
+                dst.domain
+            )),
             b"add_header X-Robots-Tag \"noindex, nofollow\" always;\n",
             0o644,
         )?;
@@ -1180,9 +1174,13 @@ pub fn handle_clean(args: CleanArgs, global: &GlobalOpts, out: &mut OutputContex
     if let Some(ref queue_domain) = args.queue {
         let purged = process_fastcgi_purge_queue(queue_domain, &cache_dir)?;
         if global.json {
-            out.print_json_ok(&serde_json::json!({ "queue_domain": queue_domain, "purged_files": purged }));
+            out.print_json_ok(
+                &serde_json::json!({ "queue_domain": queue_domain, "purged_files": purged }),
+            );
         } else {
-            out.info(format!("Purged {purged} FastCGI cache entries for {queue_domain}."));
+            out.info(format!(
+                "Purged {purged} FastCGI cache entries for {queue_domain}."
+            ));
         }
         return Ok(());
     }
@@ -1525,10 +1523,8 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     let sites = db.list_sites()?;
     let caps = detect_nginx_capabilities();
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
-    let mut active_php_vers: Vec<String> = sites
-        .iter()
-        .filter_map(|s| s.php_version.clone())
-        .collect();
+    let mut active_php_vers: Vec<String> =
+        sites.iter().filter_map(|s| s.php_version.clone()).collect();
     active_php_vers.sort();
     active_php_vers.dedup();
     let computed = compute_profile(
@@ -1758,6 +1754,8 @@ fn validate_collection_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+const BUILTIN_DEFAULT_COLLECTION: &str = include_str!("../../collections/default.toml");
+
 pub fn resolve_collection(spec: &str, cfg: &AwxConfig) -> Result<WpCollection> {
     if spec.starts_with("http://") || spec.starts_with("https://") {
         let out = Command::new("curl")
@@ -1793,6 +1791,10 @@ pub fn resolve_collection(spec: &str, cfg: &AwxConfig) -> Result<WpCollection> {
         return Ok(col.clone());
     }
 
+    if spec == "default" {
+        return Ok(toml::from_str(BUILTIN_DEFAULT_COLLECTION)?);
+    }
+
     Err(AwxError::NotFound(format!(
         "Collection '{spec}' not found in {COLLECTIONS_DIR}/ or [wordpress.collections] in {CONFIG_PATH}"
     )))
@@ -1802,6 +1804,10 @@ fn collection_list(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     let cfg = AwxConfig::load_default_path()?;
     let mut all: std::collections::BTreeMap<String, (String, WpCollection)> =
         std::collections::BTreeMap::new();
+
+    if let Ok(col) = toml::from_str::<WpCollection>(BUILTIN_DEFAULT_COLLECTION) {
+        all.insert("default".to_string(), ("built-in".to_string(), col));
+    }
 
     for (k, v) in &cfg.wordpress.collections {
         all.insert(k.clone(), ("config.toml".to_string(), v.clone()));
@@ -1927,7 +1933,11 @@ fn collection_add(
             "Saved collection '{}' to {}{}.",
             args.name,
             dest.display(),
-            if args.set_default { " (set as default)" } else { "" }
+            if args.set_default {
+                " (set as default)"
+            } else {
+                ""
+            }
         ));
     }
     Ok(())
@@ -2040,7 +2050,10 @@ pub fn apply_collection_to_site(
     let user = site.linux_user.as_deref().unwrap_or("www-data");
     let tmp_dir = format!("/var/www/{}/tmp", site.domain);
     let cache_dir = format!("{tmp_dir}/wp-cli");
-    let env = [("HOME", tmp_dir.as_str()), ("WP_CLI_CACHE_DIR", cache_dir.as_str())];
+    let env = [
+        ("HOME", tmp_dir.as_str()),
+        ("WP_CLI_CACHE_DIR", cache_dir.as_str()),
+    ];
     let path_flag = format!("--path={}", site.webroot);
 
     if col.remove_default_plugins {
@@ -2059,12 +2072,7 @@ pub fn apply_collection_to_site(
         if p.is_empty() {
             continue;
         }
-        if let Err(e) = run_as_user(
-            user,
-            &env,
-            "wp",
-            &["plugin", "install", p, "--activate", &path_flag],
-        ) {
+        if let Err(e) = install_wp_item(site, user, &env, "plugin", p, true) {
             out.warn(format!("Failed plugin '{p}' on {}: {e}", site.domain));
             errors.push(format!("plugin:{p}"));
         }
@@ -2075,8 +2083,11 @@ pub fn apply_collection_to_site(
         if p.is_empty() {
             continue;
         }
-        if let Err(e) = run_as_user(user, &env, "wp", &["plugin", "install", p, &path_flag]) {
-            out.warn(format!("Failed inactive plugin '{p}' on {}: {e}", site.domain));
+        if let Err(e) = install_wp_item(site, user, &env, "plugin", p, false) {
+            out.warn(format!(
+                "Failed inactive plugin '{p}' on {}: {e}",
+                site.domain
+            ));
             errors.push(format!("inactive_plugin:{p}"));
         }
     }
@@ -2086,7 +2097,7 @@ pub fn apply_collection_to_site(
         if t.is_empty() {
             continue;
         }
-        if let Err(e) = run_as_user(user, &env, "wp", &["theme", "install", t, &path_flag]) {
+        if let Err(e) = install_wp_item(site, user, &env, "theme", t, false) {
             out.warn(format!("Failed theme '{t}' on {}: {e}", site.domain));
             errors.push(format!("theme:{t}"));
         }
@@ -2095,13 +2106,11 @@ pub fn apply_collection_to_site(
     if let Some(ref theme) = col.activate_theme {
         let t = theme.trim();
         if !t.is_empty() {
-            if let Err(e) = run_as_user(
-                user,
-                &env,
-                "wp",
-                &["theme", "install", t, "--activate", &path_flag],
-            ) {
-                out.warn(format!("Failed activate_theme '{t}' on {}: {e}", site.domain));
+            if let Err(e) = install_wp_item(site, user, &env, "theme", t, true) {
+                out.warn(format!(
+                    "Failed activate_theme '{t}' on {}: {e}",
+                    site.domain
+                ));
                 errors.push(format!("activate_theme:{t}"));
             }
         }
@@ -2123,10 +2132,311 @@ fn update_wp_site_urls(domain: &str, webroot: &str, user: &str, https: bool) {
     let url = format!("{scheme}://{domain}");
     let tmp_dir = format!("/var/www/{domain}/tmp");
     let cache_dir = format!("{tmp_dir}/wp-cli");
-    let env = [("HOME", tmp_dir.as_str()), ("WP_CLI_CACHE_DIR", cache_dir.as_str())];
+    let env = [
+        ("HOME", tmp_dir.as_str()),
+        ("WP_CLI_CACHE_DIR", cache_dir.as_str()),
+    ];
     let path_flag = format!("--path={webroot}");
-    let _ = run_as_user(user, &env, "wp", &["option", "update", "home", &url, &path_flag]);
-    let _ = run_as_user(user, &env, "wp", &["option", "update", "siteurl", &url, &path_flag]);
+    let _ = run_as_user(
+        user,
+        &env,
+        "wp",
+        &["option", "update", "home", &url, &path_flag],
+    );
+    let _ = run_as_user(
+        user,
+        &env,
+        "wp",
+        &["option", "update", "siteurl", &url, &path_flag],
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitHubReleaseSpec {
+    owner: String,
+    repo: String,
+    tag: Option<String>,
+}
+
+/// Parse GitHub release/repo specs such as:
+/// - `https://github.com/WPoets/awesome-xp/releases/latest`
+/// - `https://github.com/WPoets/awesome-xp/releases/tag/1.2.3`
+/// - `https://github.com/WPoets/awesome-xp`
+/// - `github:WPoets/awesome-xp` or `github:WPoets/awesome-xp@1.2.3`
+fn parse_github_release_spec(spec: &str) -> Option<GitHubReleaseSpec> {
+    let s = spec.trim().trim_end_matches('/');
+    if let Some(rest) = s.strip_prefix("github:") {
+        let (repo_part, tag) = match rest.split_once('@') {
+            Some((r, t)) => (r, Some(t.to_string())),
+            None => (rest, None),
+        };
+        let (owner, repo) = repo_part.split_once('/')?;
+        let repo = repo.trim_end_matches(".git");
+        if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+            return None;
+        }
+        return Some(GitHubReleaseSpec {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            tag: tag.filter(|t| !t.is_empty()),
+        });
+    }
+
+    let after_host = s
+        .strip_prefix("https://github.com/")
+        .or_else(|| s.strip_prefix("http://github.com/"))?;
+    let parts: Vec<&str> = after_host.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let owner = parts[0];
+    let repo = parts[1].trim_end_matches(".git");
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+
+    if parts.len() == 2 {
+        return Some(GitHubReleaseSpec {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            tag: None,
+        });
+    }
+    if parts.len() == 4 && parts[2] == "releases" && parts[3] == "latest" {
+        return Some(GitHubReleaseSpec {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            tag: None,
+        });
+    }
+    if parts.len() == 5 && parts[2] == "releases" && parts[3] == "tag" {
+        return Some(GitHubReleaseSpec {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            tag: Some(parts[4].to_string()),
+        });
+    }
+    None
+}
+
+fn select_release_zip_asset(release: &serde_json::Value, repo: &str) -> Option<String> {
+    let assets = release["assets"].as_array()?;
+    let exact = format!("{repo}.zip").to_ascii_lowercase();
+    let prefix = format!("{repo}-").to_ascii_lowercase();
+
+    for a in assets {
+        if let Some(name) = a["name"].as_str() {
+            if name.to_ascii_lowercase() == exact {
+                return a["browser_download_url"].as_str().map(|s| s.to_string());
+            }
+        }
+    }
+    for a in assets {
+        if let Some(name) = a["name"].as_str() {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with(&prefix) && lower.ends_with(".zip") {
+                return a["browser_download_url"].as_str().map(|s| s.to_string());
+            }
+        }
+    }
+    for a in assets {
+        if let Some(name) = a["name"].as_str() {
+            if name.to_ascii_lowercase().ends_with(".zip") {
+                return a["browser_download_url"].as_str().map(|s| s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_wp_org_spec(kind: &str, spec: &str) -> String {
+    let prefixes: &[&str] = match kind {
+        "plugin" => &[
+            "https://wordpress.org/plugins/",
+            "http://wordpress.org/plugins/",
+        ],
+        "theme" => &[
+            "https://wordpress.org/themes/",
+            "http://wordpress.org/themes/",
+        ],
+        _ => return spec.to_string(),
+    };
+    for prefix in prefixes {
+        if let Some(rest) = spec.strip_prefix(prefix) {
+            let slug = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+            if !slug.is_empty() {
+                return slug.to_string();
+            }
+        }
+    }
+    spec.to_string()
+}
+
+fn install_wp_item(
+    site: &SiteRecord,
+    user: &str,
+    env: &[(&str, &str)],
+    kind: &str,
+    spec: &str,
+    activate: bool,
+) -> Result<()> {
+    let normalized = normalize_wp_org_spec(kind, spec);
+    let spec = normalized.as_str();
+    let path_flag = format!("--path={}", site.webroot);
+
+    if let Some(gh) = parse_github_release_spec(spec) {
+        let api_url = match &gh.tag {
+            Some(tag) => format!(
+                "https://api.github.com/repos/{}/{}/releases/tags/{tag}",
+                gh.owner, gh.repo
+            ),
+            None => format!(
+                "https://api.github.com/repos/{}/{}/releases/latest",
+                gh.owner, gh.repo
+            ),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| AwxError::Runtime(format!("Async runtime error: {e}")))?;
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("awxops/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| AwxError::Runtime(format!("HTTP client error: {e}")))?;
+
+        let release: serde_json::Value =
+            rt.block_on(async {
+                let resp = client.get(&api_url).send().await.map_err(|e| {
+                    AwxError::ExternalCommandFailed {
+                        cmd: format!("GET {api_url}"),
+                        detail: e.to_string(),
+                    }
+                })?;
+                if !resp.status().is_success() {
+                    return Err(AwxError::ExternalCommandFailed {
+                        cmd: format!("GET {api_url}"),
+                        detail: format!("HTTP {}", resp.status()),
+                    });
+                }
+                resp.json()
+                    .await
+                    .map_err(|e| AwxError::ExternalCommandFailed {
+                        cmd: format!("parse release JSON from {api_url}"),
+                        detail: e.to_string(),
+                    })
+            })?;
+
+        if let Some(zip_url) = select_release_zip_asset(&release, &gh.repo) {
+            let mut args = vec![kind, "install", &zip_url, "--force", &path_flag];
+            if activate {
+                args.push("--activate");
+            }
+            run_as_user(user, env, "wp", &args)?;
+            return Ok(());
+        }
+
+        let tarball_url =
+            release["tarball_url"]
+                .as_str()
+                .ok_or_else(|| AwxError::ExternalCommandFailed {
+                    cmd: format!("GET {api_url}"),
+                    detail: "Release has neither .zip assets nor tarball_url".to_string(),
+                })?;
+
+        let bytes = rt.block_on(async {
+            let resp = client.get(tarball_url).send().await.map_err(|e| {
+                AwxError::ExternalCommandFailed {
+                    cmd: format!("GET {tarball_url}"),
+                    detail: e.to_string(),
+                }
+            })?;
+            if !resp.status().is_success() {
+                return Err(AwxError::ExternalCommandFailed {
+                    cmd: format!("GET {tarball_url}"),
+                    detail: format!("HTTP {}", resp.status()),
+                });
+            }
+            resp.bytes()
+                .await
+                .map_err(|e| AwxError::ExternalCommandFailed {
+                    cmd: format!("read {tarball_url}"),
+                    detail: e.to_string(),
+                })
+        })?;
+
+        let tmp_base = PathBuf::from(format!("/var/www/{}/tmp", site.domain));
+        let stage_dir = tmp_base.join(format!("gh-{}-{}", gh.repo, std::process::id()));
+        let tar_file = tmp_base.join(format!("gh-{}-{}.tar.gz", gh.repo, std::process::id()));
+        let _ = fs::remove_dir_all(&stage_dir);
+        fs::create_dir_all(&stage_dir)?;
+        fs::write(&tar_file, &bytes)?;
+
+        let tar_status = Command::new("tar")
+            .args(["-xzf"])
+            .arg(&tar_file)
+            .args(["-C"])
+            .arg(&stage_dir)
+            .status();
+        let _ = fs::remove_file(&tar_file);
+
+        if !tar_status.map(|s| s.success()).unwrap_or(false) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(AwxError::ExternalCommandFailed {
+                cmd: format!("tar -xzf {tarball_url}"),
+                detail: "Failed to unpack GitHub tarball".to_string(),
+            });
+        }
+
+        // GitHub tarballs contain a single top-level `<owner>-<repo>-<sha>` folder; normalize to `<repo>`
+        let extracted_root = fs::read_dir(&stage_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_dir())
+            .ok_or_else(|| AwxError::Runtime("Empty GitHub release tarball".to_string()))?;
+
+        let wp_subdir = if kind == "theme" { "themes" } else { "plugins" };
+        let target_dir = PathBuf::from(&site.webroot)
+            .join("wp-content")
+            .join(wp_subdir)
+            .join(&gh.repo);
+        if let Some(parent) = target_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if target_dir.exists() {
+            fs::remove_dir_all(&target_dir)?;
+        }
+        if fs::rename(&extracted_root, &target_dir).is_err() {
+            let cp_ok = Command::new("cp")
+                .args(["-a"])
+                .arg(&extracted_root)
+                .arg(&target_dir)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !cp_ok {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(AwxError::Runtime(format!(
+                    "Failed to place {} into {}",
+                    gh.repo,
+                    target_dir.display()
+                )));
+            }
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+        let _ = crate::os::users::chown_recursive(&target_dir, user, "www-data");
+
+        if activate {
+            run_as_user(user, env, "wp", &[kind, "activate", &gh.repo, &path_flag])?;
+        }
+        return Ok(());
+    }
+
+    let mut args = vec![kind, "install", spec, &path_flag];
+    if activate {
+        args.push("--activate");
+    }
+    run_as_user(user, env, "wp", &args)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2217,5 +2527,78 @@ mod tests {
         assert_eq!(loaded.plugins, vec!["wordfence", "wp-mail-smtp"]);
         assert_eq!(loaded.activate_theme.as_deref(), Some("kadence"));
         assert!(loaded.remove_default_plugins);
+    }
+
+    #[test]
+    fn test_github_release_spec_parsing_and_asset_selection() {
+        assert_eq!(
+            parse_github_release_spec("https://github.com/WPoets/awesome-xp/releases/latest"),
+            Some(GitHubReleaseSpec {
+                owner: "WPoets".to_string(),
+                repo: "awesome-xp".to_string(),
+                tag: None,
+            })
+        );
+        assert_eq!(
+            parse_github_release_spec("https://github.com/WPoets/awesome-xp/releases/tag/1.2.3"),
+            Some(GitHubReleaseSpec {
+                owner: "WPoets".to_string(),
+                repo: "awesome-xp".to_string(),
+                tag: Some("1.2.3".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_github_release_spec("github:WPoets/awesome-xp@1.2.3"),
+            Some(GitHubReleaseSpec {
+                owner: "WPoets".to_string(),
+                repo: "awesome-xp".to_string(),
+                tag: Some("1.2.3".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_github_release_spec(
+                "https://github.com/WPoets/awesome-xp/releases/latest/download/awesome-xp.zip"
+            ),
+            None
+        );
+
+        let release_json = serde_json::json!({
+            "assets": [
+                { "name": "source.zip", "browser_download_url": "https://example.com/source.zip" },
+                { "name": "awesome-xp.zip", "browser_download_url": "https://example.com/awesome-xp.zip" }
+            ]
+        });
+        assert_eq!(
+            select_release_zip_asset(&release_json, "awesome-xp").as_deref(),
+            Some("https://example.com/awesome-xp.zip")
+        );
+    }
+
+    #[test]
+    fn test_builtin_default_collection_and_wp_org_normalization() {
+        let cfg = AwxConfig::default();
+        let col = resolve_collection("default", &cfg).unwrap();
+        assert!(col.remove_default_plugins);
+        assert_eq!(col.plugins.len(), 9);
+        assert_eq!(
+            col.plugins[0],
+            "https://github.com/WPoets/awesome-xp/releases/latest"
+        );
+        assert!(col.plugins.contains(&"wordpress-seo".to_string()));
+        assert!(col.plugins.contains(&"two-factor".to_string()));
+        assert_eq!(col.activate_theme.as_deref(), Some("monomyth-fse"));
+
+        assert_eq!(
+            normalize_wp_org_spec("plugin", "https://wordpress.org/plugins/wordpress-seo/"),
+            "wordpress-seo"
+        );
+        assert_eq!(
+            normalize_wp_org_spec("theme", "https://wordpress.org/themes/twentytwentyfive/"),
+            "twentytwentyfive"
+        );
+        assert_eq!(
+            normalize_wp_org_spec("plugin", "https://example.com/my-plugin.zip"),
+            "https://example.com/my-plugin.zip"
+        );
     }
 }

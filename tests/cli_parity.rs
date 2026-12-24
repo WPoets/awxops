@@ -27,7 +27,14 @@ fn wordops_eol_php_exits_2_with_json_error() {
         .stdout(predicate::str::contains("\"kind\": \"invalid_arguments\""));
 
     awxops()
-        .args(["site", "create", "example.com", "--wpfc", "--php81", "--json"])
+        .args([
+            "site",
+            "create",
+            "example.com",
+            "--wpfc",
+            "--php81",
+            "--json",
+        ])
         .assert()
         .code(2);
 }
@@ -49,7 +56,14 @@ fn stack_remove_redis_exits_2() {
 #[test]
 fn wildcard_without_dns_exits_2() {
     awxops()
-        .args(["site", "create", "example.com", "--wpfc", "-le=wildcard", "--json"])
+        .args([
+            "site",
+            "create",
+            "example.com",
+            "--wpfc",
+            "-le=wildcard",
+            "--json",
+        ])
         .assert()
         .code(2)
         .stdout(predicate::str::contains("--dns"));
@@ -58,10 +72,21 @@ fn wildcard_without_dns_exits_2() {
 #[test]
 fn dry_run_stack_install_outputs_valid_json_plan() {
     let out = awxops()
-        .args(["stack", "install", "--dry-run", "--json", "--profile", "1gb"])
+        .args([
+            "stack",
+            "install",
+            "--dry-run",
+            "--json",
+            "--profile",
+            "1gb",
+        ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["status"], "ok");
     assert_eq!(v["data"]["dry_run"], true);
@@ -71,15 +96,77 @@ fn dry_run_stack_install_outputs_valid_json_plan() {
 #[test]
 fn dry_run_site_create_wordops_matrix() {
     let invocations: &[&[&str]] = &[
-        &["site", "create", "ex1.com", "--wpfc", "-le", "--dry-run", "--json"],
-        &["site", "create", "ex2.com", "--wp", "--php84", "--dry-run", "--json"],
-        &["site", "create", "ex3.com", "--wpredis", "--woo", "--dry-run", "--json"],
+        &[
+            "site",
+            "create",
+            "ex1.com",
+            "--wpfc",
+            "-le",
+            "--dry-run",
+            "--json",
+        ],
+        &[
+            "site",
+            "create",
+            "ex2.com",
+            "--wp",
+            "--php84",
+            "--dry-run",
+            "--json",
+        ],
+        &[
+            "site",
+            "create",
+            "ex3.com",
+            "--wpredis",
+            "--woo",
+            "--dry-run",
+            "--json",
+        ],
         &["site", "create", "ex4.com", "--html", "--dry-run", "--json"],
-        &["site", "create", "ex5.com", "--php", "--pool=shared", "--dry-run", "--json"],
-        &["site", "create", "ex6.com", "--proxy=127.0.0.1:3000", "--dry-run", "--json"],
-        &["site", "create", "ex7.com", "--alias=ex1.com", "--dry-run", "--json"],
-        &["site", "create", "ex8.com", "--wpsubdir", "--hsts", "--dry-run", "--json"],
-        &["site", "create", "ex9.com", "--wpsubdomain", "--redis", "--dry-run", "--json"],
+        &[
+            "site",
+            "create",
+            "ex5.com",
+            "--php",
+            "--pool=shared",
+            "--dry-run",
+            "--json",
+        ],
+        &[
+            "site",
+            "create",
+            "ex6.com",
+            "--proxy=127.0.0.1:3000",
+            "--dry-run",
+            "--json",
+        ],
+        &[
+            "site",
+            "create",
+            "ex7.com",
+            "--alias=ex1.com",
+            "--dry-run",
+            "--json",
+        ],
+        &[
+            "site",
+            "create",
+            "ex8.com",
+            "--wpsubdir",
+            "--hsts",
+            "--dry-run",
+            "--json",
+        ],
+        &[
+            "site",
+            "create",
+            "ex9.com",
+            "--wpsubdomain",
+            "--redis",
+            "--dry-run",
+            "--json",
+        ],
     ];
     for args in invocations {
         let out = awxops().args(*args).output().unwrap();
@@ -175,9 +262,9 @@ fn dry_run_scoped_stack_install_and_upgrade() {
     assert!(out_composer.status.success());
     let v_comp: serde_json::Value = serde_json::from_slice(&out_composer.stdout).unwrap();
     let plan_comp = v_comp["data"]["plan"].as_array().unwrap();
-    assert!(plan_comp
-        .iter()
-        .any(|p| p["command"].as_str().is_some_and(|c| c.contains("Composer"))));
+    assert!(plan_comp.iter().any(|p| p["command"]
+        .as_str()
+        .is_some_and(|c| c.contains("Composer"))));
     assert!(!plan_comp
         .iter()
         .any(|p| p["path"].as_str().is_some_and(|s| s.contains("nginx.conf"))));
@@ -230,4 +317,26 @@ fn dry_run_tune_profiles_and_cache_valid() {
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["status"], "ok");
     }
+}
+
+#[test]
+fn collection_list_and_show_builtin_default() {
+    let list_out = awxops()
+        .args(["collection", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_v: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_v["status"], "ok");
+    assert!(list_v["data"]["collections"]["default"].is_array());
+
+    let show_out = awxops()
+        .args(["collection", "show", "default", "--json"])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    let show_v: serde_json::Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(show_v["status"], "ok");
+    assert_eq!(show_v["data"]["plugins"].as_array().unwrap().len(), 9);
+    assert_eq!(show_v["data"]["activate_theme"], "monomyth-fse");
 }

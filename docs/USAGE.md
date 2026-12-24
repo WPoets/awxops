@@ -125,39 +125,57 @@ sudo awxops site delete example.com --no-prompt
 ```
 
 ### 3.3 Standardized Plugin & Theme Collections (Multi-Server)
-Define reusable plugin/theme bundles once (from local TOML, HTTPS URL, or `/etc/awxops/config.toml`) and apply them automatically on every `site create` or across existing sites:
+Collections let you bundle plugins and themes (from WordPress.org slugs, `https://wordpress.org/plugins/<slug>/` or `/themes/<slug>/` URLs, GitHub release specs like `https://github.com/<owner>/<repo>/releases/latest`, local `.zip` files, or direct `.zip` URLs) into a single opt-in flag (`--collection=<name|path|url>`).
+
+#### Built-in `default` Collection (Opt-In)
+`awxops` ships with a built-in [`default` collection](../collections/default.toml) (also attached to every GitHub Release as `default.toml`, alongside [`config.example.toml`](../config.example.toml)). It is **opt-in** and never forced onto plain `site create` unless you request it or set `[wordpress].default_collection`:
 
 ```bash
-# Save a collection and mark it as default for all new WordPress sites on this server
-sudo awxops collection add standard \
-  --plugins=seo-by-rank-math,wp-mail-smtp \
-  --themes=kadence \
-  --activate-theme=kadence \
-  --remove-default-plugins \
-  --set-default
+# Inspect the built-in default collection
+awxops collection show default
 
-# Or import a shared collection file from a central URL / repo across multiple servers
-sudo awxops collection add standard --from https://example.com/wp-standard.toml --set-default
+# Apply it when creating or updating a site
+sudo awxops site create example.com --wpfc -le --collection=default
+sudo awxops site update example.com --collection=default
 
-# Inspect or apply to sites
-awxops collection list
-awxops collection show standard
-sudo awxops site create newsite.com --wpfc -le           # installs `standard` automatically
-sudo awxops site create custom.com --wpfc --no-collection
-sudo awxops collection apply standard existing.com       # or `--all-sites`
+# Or apply to existing sites later
+sudo awxops collection apply default example.com        # or --all-sites
 ```
 
-Or pre-seed directly in `/etc/awxops/config.toml`:
-```toml
-[wordpress]
-default_collection = "standard"
+#### Publishing & Using Your Own Custom Collections
+1. **Write a collection TOML** (`agency.toml`):
+   ```toml
+   description = "Agency baseline plugins & FSE theme"
+   remove_default_plugins = true
+   plugins = [
+     "https://github.com/WPoets/awesome-xp/releases/latest",
+     "wordpress-seo",
+     "https://wordpress.org/plugins/wp-mail-smtp/",
+     "https://example.com/downloads/pro-plugin.zip",
+   ]
+   inactive_plugins = ["query-monitor"]
+   themes = ["https://github.com/WPoets/monomyth-fse/releases/latest"]
+   activate_theme = "monomyth-fse"
+   ```
+2. **Share it anywhere**: host `agency.toml` on an HTTPS URL (e.g., your own domain or GitHub Release asset), drop it at `/etc/awxops/collections/agency.toml`, or embed it under `[wordpress.collections.agency]` in `/etc/awxops/config.toml`.
+3. **Use it on any server**:
+   ```bash
+   # Apply directly from URL on a single site
+   sudo awxops site create client.com --wpfc -le --collection=https://example.com/agency.toml
 
-[wordpress.collections.standard]
-remove_default_plugins = true
-plugins = ["seo-by-rank-math", "wp-mail-smtp", "https://example.com/pro-plugin.zip"]
-inactive_plugins = ["query-monitor"]
-themes = ["kadence"]
-activate_theme = "kadence"
+   # Or save locally across the server (optionally as the automatic default for new sites)
+   sudo awxops collection add agency --from https://example.com/agency.toml --set-default
+   sudo awxops collection add local-pack --plugins=wordpress-seo,two-factor --themes=twentytwentyfive --activate-theme=twentytwentyfive
+
+   awxops collection list
+   sudo awxops site create autosite.com --wpfc -le          # uses default_collection when set
+   sudo awxops site create plain.com --wpfc --no-collection  # opt out when default_collection is set
+   ```
+
+To download the canonical documented config or default collection from GitHub Releases manually:
+```bash
+sudo curl -fsSL https://github.com/WPoets/awxops/releases/latest/download/config.example.toml -o /etc/awxops/config.toml
+sudo curl -fsSL https://github.com/WPoets/awxops/releases/latest/download/default.toml -o /etc/awxops/collections/default.toml
 ```
 
 ### 3.4 Purge Caches

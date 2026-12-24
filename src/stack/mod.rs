@@ -24,7 +24,9 @@ use crate::os::apt::{
 use crate::os::firewall::configure_default_ufw;
 use crate::os::release::{detect_nginx_capabilities, detect_os_release};
 use crate::os::swap::{probe_zram_available, setup_zram_and_swap};
-use crate::os::systemd::{apply_kernel_configs, daemon_reload, enable_now, is_active, unit_memory_bytes};
+use crate::os::systemd::{
+    apply_kernel_configs, daemon_reload, enable_now, is_active, unit_memory_bytes,
+};
 use crate::os::users::{add_user_to_group, require_root};
 use crate::templates::*;
 use crate::util::output::OutputContext;
@@ -68,7 +70,8 @@ pub fn handle_tune(tune: TuneArgs, global: &GlobalOpts, out: &mut OutputContext)
         let parts: Vec<&str> = cv.split(',').map(|s| s.trim()).collect();
         if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
             return Err(AwxError::InvalidArgs(
-                "--cache-valid requires <200_ttl,inactive,301_404_ttl>, e.g. 1h,20m,10m".to_string(),
+                "--cache-valid requires <200_ttl,inactive,301_404_ttl>, e.g. 1h,20m,10m"
+                    .to_string(),
             ));
         }
         cfg.nginx.fastcgi_valid_200 = parts[0].to_string();
@@ -101,10 +104,8 @@ pub fn handle_tune(tune: TuneArgs, global: &GlobalOpts, out: &mut OutputContext)
     let profile_name = ProfileName::parse(&global.profile)?;
     let hw = detect_hardware(profile_name);
     let woo_present = sites.iter().any(|s| s.woo_profile);
-    let mut php_versions: Vec<String> = sites
-        .iter()
-        .filter_map(|s| s.php_version.clone())
-        .collect();
+    let mut php_versions: Vec<String> =
+        sites.iter().filter_map(|s| s.php_version.clone()).collect();
     php_versions.sort();
     php_versions.dedup();
     let php_version_count = php_versions.len().max(1);
@@ -148,7 +149,11 @@ pub fn handle_tune(tune: TuneArgs, global: &GlobalOpts, out: &mut OutputContext)
                 computed.innodb_buffer_pool_size_mb,
                 computed.innodb_log_file_size_mb,
                 computed.mariadb_max_connections,
-                if computed.mariadb_performance_schema { "ON" } else { "OFF" }
+                if computed.mariadb_performance_schema {
+                    "ON"
+                } else {
+                    "OFF"
+                }
             ));
             out.info(format!(
                 "  PHP-FPM global max_children: {} (pm={}, OPcache={}M) | Redis maxmemory: {}mb",
@@ -216,11 +221,7 @@ fn install_stack(
     }
 
     let want_nginx = full_install || flags.nginx;
-    let want_php = full_install
-        || flags.php
-        || flags.php83
-        || flags.php84
-        || flags.php85;
+    let want_php = full_install || flags.php || flags.php83 || flags.php84 || flags.php85;
     let want_mariadb = full_install || flags.mysql;
     let want_redis = full_install || flags.redis;
     let want_wpcli = full_install || flags.wpcli;
@@ -290,8 +291,8 @@ fn install_stack(
     }
     if want_php {
         for ext in [
-            "fpm", "cli", "common", "curl", "gd", "imagick", "intl", "mbstring", "mysql",
-            "redis", "xml", "zip", "bcmath", "opcache",
+            "fpm", "cli", "common", "curl", "gd", "imagick", "intl", "mbstring", "mysql", "redis",
+            "xml", "zip", "bcmath", "opcache",
         ] {
             packages.push(format!("php{php_ver}-{ext}"));
         }
@@ -364,13 +365,24 @@ fn install_stack(
         return Ok(());
     }
 
-    // 1. Save /etc/awxops/config.toml & open SQLite DB
+    // 1. Save /etc/awxops/config.toml (if new or overridden) & open SQLite DB
     fs::create_dir_all("/etc/awxops/keys")?;
     fs::create_dir_all("/etc/awxops/secrets")?;
     fs::create_dir_all("/etc/awxops/ssl")?;
+    fs::create_dir_all("/etc/awxops/collections")?;
     fs::create_dir_all("/var/log/awxops")?;
     fs::create_dir_all("/var/lib/awxops/shared-tmp")?;
-    if full_install || flags.nginx_repo.is_some() || flags.redis_persist {
+    if !Path::new(CONFIG_PATH).exists() {
+        if flags.nginx_repo.is_none() && !flags.redis_persist && cfg.php.default_version == "8.4" {
+            crate::util::tx::atomic_write_file(
+                Path::new(CONFIG_PATH),
+                include_str!("../../config.example.toml").as_bytes(),
+                0o644,
+            )?;
+        } else {
+            cfg.save_to(Path::new(CONFIG_PATH))?;
+        }
+    } else if flags.nginx_repo.is_some() || flags.redis_persist {
         cfg.save_to(Path::new(CONFIG_PATH))?;
     }
     let db = StateDb::open_default()?;
@@ -484,7 +496,8 @@ fn install_stack(
         if !full_install {
             let sites = db.list_sites().unwrap_or_default();
             if !sites.is_empty() {
-                let _ = rebalance_php_pools_into_tx(&mut live_tx, &db, &sites, &computed, &cfg, true);
+                let _ =
+                    rebalance_php_pools_into_tx(&mut live_tx, &db, &sites, &computed, &cfg, true);
             }
         }
     }
@@ -704,7 +717,8 @@ fn upgrade_stack(
     }
 
     let do_wpcli = flags.wpcli || (full_upgrade && Path::new("/usr/local/bin/wp").exists());
-    let do_composer = flags.composer || (full_upgrade && Path::new("/usr/local/bin/composer").exists());
+    let do_composer =
+        flags.composer || (full_upgrade && Path::new("/usr/local/bin/composer").exists());
     let do_backend_tools = flags.adminer || flags.phpmyadmin || flags.phpredisadmin;
 
     if global.dry_run {
@@ -715,7 +729,10 @@ fn upgrade_stack(
             });
         } else if !apt_pkgs.is_empty() {
             steps.push(crate::util::output::PlanStep::Run {
-                command: format!("apt-get update && apt-get install --only-upgrade -y {}", apt_pkgs.join(" ")),
+                command: format!(
+                    "apt-get update && apt-get install --only-upgrade -y {}",
+                    apt_pkgs.join(" ")
+                ),
             });
         }
         if do_wpcli {
@@ -1075,10 +1092,7 @@ pub fn rebalance_php_pools_into_tx(
             .php_version
             .as_deref()
             .unwrap_or(&cfg.php.default_version);
-        let user = site
-            .linux_user
-            .as_deref()
-            .unwrap_or("www-data");
+        let user = site.linux_user.as_deref().unwrap_or("www-data");
         let pool_conf = PhpPoolTemplate {
             pool_slug: site.slug.clone(),
             site_user: user.to_string(),
@@ -1184,7 +1198,9 @@ fn install_systemd_units_scoped(
 ) -> Result<()> {
     if let Some(ver) = php_ver {
         atomic_write_file(
-            Path::new(&format!("/etc/systemd/system/php{ver}-fpm.service.d/awxops.conf")),
+            Path::new(&format!(
+                "/etc/systemd/system/php{ver}-fpm.service.d/awxops.conf"
+            )),
             SystemdPhpFpmDropInTemplate.render()?.as_bytes(),
             0o644,
         )?;
@@ -1270,7 +1286,9 @@ fn install_wpcli() -> Result<()> {
             detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         });
     }
-    let _ = Command::new("chmod").args(["0755", "/usr/local/bin/wp"]).status();
+    let _ = Command::new("chmod")
+        .args(["0755", "/usr/local/bin/wp"])
+        .status();
     Ok(())
 }
 
@@ -1351,7 +1369,11 @@ fn install_backend_tools(
         install_phpredisadmin()?;
     }
 
-    let _ = crate::os::users::chown_recursive(Path::new("/var/www/22222/htdocs"), "www-data", "www-data");
+    let _ = crate::os::users::chown_recursive(
+        Path::new("/var/www/22222/htdocs"),
+        "www-data",
+        "www-data",
+    );
 
     // Dedicated ondemand PHP-FPM pool for port 22222 backend tools (0 idle workers)
     let pool_22222 = format!(

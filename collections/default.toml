@@ -1,0 +1,18 @@
+description = "WPoets standard WordPress stack (Awesome XP, SEO, CPT UI, SMTP, Importer, AcrossAI, ACF, Two Factor, Monomyth FSE)"
+remove_default_plugins = true
+plugins = [
+    "https://github.com/WPoets/awesome-xp/releases/latest",
+    "wordpress-seo",
+    "custom-post-type-ui",
+    "smtp",
+    "wordpress-importer",
+    "acrossai-abilities-manager",
+    "acrossai-mcp-manager",
+    "advanced-custom-fields",
+    "two-factor",
+]
+inactive_plugins = []
+themes = [
+    "https://github.com/WPoets/monomyth-fse/releases/latest",
+]
+activate_theme = "monomyth-fse"

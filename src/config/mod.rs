@@ -324,4 +324,22 @@ activate_theme = "kadence"
         assert_eq!(col.themes, vec!["kadence"]);
         assert_eq!(col.activate_theme.as_deref(), Some("kadence"));
     }
+
+    #[test]
+    fn test_example_config_matches_defaults() {
+        let raw = include_str!("../../config.example.toml");
+        let parsed: AwxConfig = toml::from_str(raw).unwrap();
+        let def = AwxConfig::default();
+        assert_eq!(parsed.general.profile, def.general.profile);
+        assert_eq!(parsed.general.tools_port, def.general.tools_port);
+        assert_eq!(parsed.nginx.repo, def.nginx.repo);
+        assert_eq!(parsed.nginx.cache_storage, def.nginx.cache_storage);
+        assert_eq!(parsed.php.default_version, def.php.default_version);
+        assert_eq!(parsed.mariadb.strict_acid, def.mariadb.strict_acid);
+        assert_eq!(parsed.redis.persist, def.redis.persist);
+        assert_eq!(parsed.ssl.ca, def.ssl.ca);
+        assert_eq!(parsed.monitor.interval_secs, def.monitor.interval_secs);
+        assert_eq!(parsed.alerts.cooldown_secs, def.alerts.cooldown_secs);
+        assert!(parsed.wordpress.default_collection.is_empty());
+    }
 }

@@ -18,7 +18,7 @@ use crate::templates::{
     render_site_vhost, Fail2BanJailTemplate, SshdConfTemplate, VhostBackendTemplate,
 };
 use crate::util::output::OutputContext;
-use crate::util::password::format_htpasswd_apr1;
+use crate::util::password::{format_htpasswd_apr1, validate_wp_username};
 use crate::util::tx::{atomic_write_file, ConfigTransaction, ValidationTarget};
 
 #[derive(Debug, Serialize)]
@@ -163,12 +163,31 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
             site.wp_admin_auth = false;
             tx.remove_file(format!("/etc/awxops/htpasswd/{}", site.slug));
         } else {
-            let user = args.user.as_deref().unwrap_or("awxadmin");
+            let cfg = AwxConfig::load_default_path()?;
+            let raw_user = args
+                .user
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    let u = cfg.wordpress.default_user.trim();
+                    if u.is_empty() {
+                        None
+                    } else {
+                        Some(u)
+                    }
+                })
+                .ok_or_else(|| {
+                    AwxError::InvalidArgs(
+                        "--wp-admin requires --user=<username> (or [wordpress].default_user in /etc/awxops/config.toml)"
+                            .into(),
+                    )
+                })?;
+            let user = validate_wp_username(raw_user)?;
             let pass = args
                 .pass
                 .as_deref()
                 .ok_or_else(|| AwxError::InvalidArgs("--wp-admin requires --pass=<password>".into()))?;
-            let line = format_htpasswd_apr1(user, pass);
+            let line = format_htpasswd_apr1(&user, pass);
             site.wp_admin_auth = true;
             tx.write_file(
                 format!("/etc/awxops/htpasswd/{}", site.slug),

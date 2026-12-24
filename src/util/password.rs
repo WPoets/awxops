@@ -104,6 +104,60 @@ pub fn validate_domain(domain: &str) -> crate::error::Result<()> {
     Ok(())
 }
 
+/// Validate a WordPress/panel username: non-empty, no whitespace/control chars,
+/// and never equals, starts with, or ends with `admin` (case-insensitive).
+pub fn validate_wp_username(user: &str) -> crate::error::Result<String> {
+    let trimmed = user.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 60
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '"')
+    {
+        return Err(crate::error::AwxError::InvalidArgs(format!(
+            "Invalid username '{trimmed}'; must be 1..60 non-whitespace characters"
+        )));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "admin" || lower.starts_with("admin") || lower.ends_with("admin") {
+        return Err(crate::error::AwxError::InvalidArgs(format!(
+            "Username '{trimmed}' is not allowed: never use 'admin' as a username, prefix, or suffix"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a WordPress email address (non-empty `local@domain` with no whitespace).
+pub fn validate_wp_email(email: &str) -> crate::error::Result<String> {
+    let trimmed = email.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '"')
+    {
+        return Err(crate::error::AwxError::InvalidArgs(format!(
+            "Invalid email address '{trimmed}'"
+        )));
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return Err(crate::error::AwxError::InvalidArgs(format!(
+            "Invalid email address '{trimmed}'; expected local@domain"
+        )));
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return Err(crate::error::AwxError::InvalidArgs(format!(
+            "Invalid email address '{trimmed}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Format an Apache `$apr1$` htpasswd line (`user:$apr1$salt$hash`) compatible with Nginx `auth_basic`.
 pub fn format_htpasswd_apr1(user: &str, password: &str) -> String {
     let salt: String = (0..8)
@@ -228,5 +282,23 @@ mod tests {
         let h = apr1_md5(b"test", b"abcdefgh");
         assert!(h.starts_with("$apr1$abcdefgh$"));
         assert_eq!(h.len(), "$apr1$abcdefgh$".len() + 22);
+    }
+
+    #[test]
+    fn test_validate_wp_username_and_email() {
+        assert_eq!(validate_wp_username("wpoetsops").unwrap(), "wpoetsops");
+        assert!(validate_wp_username("").is_err());
+        assert!(validate_wp_username("admin").is_err());
+        assert!(validate_wp_username("AdminUser").is_err());
+        assert!(validate_wp_username("awxadmin").is_err());
+        assert!(validate_wp_username("site_ADMIN").is_err());
+
+        assert_eq!(
+            validate_wp_email("ops@example.com").unwrap(),
+            "ops@example.com"
+        );
+        assert!(validate_wp_email("").is_err());
+        assert!(validate_wp_email("invalid-email").is_err());
+        assert!(validate_wp_email("ops@localhost").is_err());
     }
 }

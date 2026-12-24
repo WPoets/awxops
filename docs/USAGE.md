@@ -102,10 +102,11 @@ sudo awxops tune --cache-valid=1h,20m,10m --cache-storage=disk --apply
 ### 3.2 Create & Manage Sites
 ```bash
 # WordPress + Nginx FastCGI cache + Redis object cache + Let's Encrypt HTTP-01 + HSTS
-sudo awxops site create example.com --wpfc -le --hsts
+# On an interactive TTY without --user/--email, awxops prompts for them (never using 'admin*' prefixes/suffixes) and offers to save defaults.
+sudo awxops site create example.com --wpfc -le --hsts --user=wpoetsops --email=ops@example.com
 
 # Wildcard SSL via native Cloudflare DNS-01 (reads AWXOPS_CF_TOKEN or /etc/awxops/secrets/dns-dns_cf.env)
-sudo awxops site create example.com --wpfc -le=wildcard --dns=dns_cf
+sudo awxops site create example.com --wpfc -le=wildcard --dns=dns_cf --user=wpoetsops --email=ops@example.com
 
 # Other site types
 sudo awxops site create static.example.com --html
@@ -214,7 +215,7 @@ sudo awxops db slowlog --lines=50
 sudo awxops secure --ssh
 
 # Add HTTP Basic Auth to wp-login.php & /wp-admin/ (excluding admin-ajax.php)
-sudo awxops secure --wp-admin example.com --user=ops --pass='StrongPass!'
+sudo awxops secure --wp-admin example.com --user=wpoetsops --pass='StrongPass!'
 
 # Run WordPress permissions, wp-config.php (0600), and core checksum audit
 sudo awxops secure --wp-audit example.com

@@ -28,6 +28,8 @@ pub struct AwxConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WordPressConfig {
+    pub default_user: String,
+    pub default_email: String,
     pub default_collection: String,
     pub wp_config: BTreeMap<String, toml::Value>,
     pub collections: BTreeMap<String, WpCollection>,
@@ -307,6 +309,8 @@ mod tests {
     fn test_wordpress_collection_config_parse() {
         let raw = r#"
 [wordpress]
+default_user = "wpoetsops"
+default_email = "ops@example.com"
 default_collection = "agency"
 
 [wordpress.wp_config]
@@ -326,6 +330,8 @@ SITE_URL = "{site_url}"
 REDIS_PORT = 0
 "#;
         let parsed: AwxConfig = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.wordpress.default_user, "wpoetsops");
+        assert_eq!(parsed.wordpress.default_email, "ops@example.com");
         assert_eq!(parsed.wordpress.default_collection, "agency");
         assert_eq!(
             parsed

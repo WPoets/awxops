@@ -101,6 +101,8 @@ fn dry_run_site_create_wordops_matrix() {
             "create",
             "ex1.com",
             "--wpfc",
+            "--user=wpoetsops",
+            "--email=ops@ex1.com",
             "-le",
             "--dry-run",
             "--json",
@@ -111,6 +113,8 @@ fn dry_run_site_create_wordops_matrix() {
             "ex2.com",
             "--wp",
             "--php84",
+            "--user=wpoetsops",
+            "--email=ops@ex2.com",
             "--dry-run",
             "--json",
         ],
@@ -120,6 +124,8 @@ fn dry_run_site_create_wordops_matrix() {
             "ex3.com",
             "--wpredis",
             "--woo",
+            "--user=wpoetsops",
+            "--email=ops@ex3.com",
             "--dry-run",
             "--json",
         ],
@@ -154,6 +160,8 @@ fn dry_run_site_create_wordops_matrix() {
             "create",
             "ex8.com",
             "--wpsubdir",
+            "--user=wpoetsops",
+            "--email=ops@ex8.com",
             "--hsts",
             "--dry-run",
             "--json",
@@ -163,6 +171,8 @@ fn dry_run_site_create_wordops_matrix() {
             "create",
             "ex9.com",
             "--wpsubdomain",
+            "--user=wpoetsops",
+            "--email=ops@ex9.com",
             "--redis",
             "--dry-run",
             "--json",
@@ -222,6 +232,8 @@ fn dry_run_collection_and_site_create_collection() {
             "create",
             "coltest.example.com",
             "--wpfc",
+            "--user=wpoetsops",
+            "--email=ops@example.com",
             "--collection=https://example.com/agency.toml",
             "--dry-run",
             "--json",
@@ -339,4 +351,51 @@ fn collection_list_and_show_builtin_default() {
     assert_eq!(show_v["status"], "ok");
     assert_eq!(show_v["data"]["plugins"].as_array().unwrap().len(), 9);
     assert_eq!(show_v["data"]["activate_theme"], "monomyth-fse");
+}
+
+#[test]
+fn wp_site_create_requires_user_email_and_rejects_admin_affix() {
+    // Missing --user / --email in non-interactive mode must exit 2
+    awxops()
+        .args([
+            "site",
+            "create",
+            "missing.example.com",
+            "--wpfc",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .code(2);
+
+    awxops()
+        .args([
+            "site",
+            "create",
+            "missing-email.example.com",
+            "--wpfc",
+            "--user=wpoetsops",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .code(2);
+
+    // Never allow `admin` as exact match, prefix, or suffix
+    for bad_user in ["admin", "awxadmin", "admin_ops", "siteAdmin"] {
+        awxops()
+            .args([
+                "site",
+                "create",
+                "baduser.example.com",
+                "--wpfc",
+                "--user",
+                bad_user,
+                "--email=ops@example.com",
+                "--dry-run",
+                "--json",
+            ])
+            .assert()
+            .code(2);
+    }
 }

@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.9] - 2026-12-24
+
+### What Changed
+- **Required WordPress username/email & no-`admin` policy**: Removed `awxadmin` / `admin@<domain>` fallbacks from `site create` and `secure --wp-admin`. WordPress site creation now requires an explicit username and email (`--user` / `--email`, `[wordpress].default_user` / `default_email` in `/etc/awxops/config.toml`, or interactive TTY prompt with confirmation to save defaults), auto-populates empty saved defaults when passed via CLI, and rejects any username equal to, starting with, or ending with `admin`.
+
 ## [v0.1.8] - 2026-12-24
 
 ### What Changed

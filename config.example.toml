@@ -73,6 +73,10 @@ from = ""
 to = ""
 
 [wordpress]
+# Default WordPress username and email (never use 'admin' as username, prefix, or suffix).
+# If left empty, `awxops site create` requires --user and --email (or prompts interactively on a TTY).
+default_user = ""
+default_email = ""
 # Opt-in only by default. Set to "default" (or any collection name/URL/path)
 # to auto-apply a plugin & theme bundle on every `awxops site create`.
 # Alternatively, pass `--collection=default` per site.

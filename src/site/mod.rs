@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,6 +30,7 @@ use crate::templates::{render_site_vhost, WpPurgeMuPluginTemplate};
 use crate::util::output::OutputContext;
 use crate::util::password::{
     domain_to_slug, random_password, random_wp_prefix, site_linux_user, validate_domain,
+    validate_wp_email, validate_wp_username,
 };
 use crate::util::tx::{atomic_write_file, ConfigTransaction, ValidationTarget};
 
@@ -165,6 +166,127 @@ fn parse_two_ttls(spec: &str) -> Result<(String, String)> {
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
+fn prompt_line(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    io::stderr().flush().ok();
+    let mut line = String::new();
+    let read = io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| AwxError::Runtime(format!("Failed reading stdin: {e}")))?;
+    if read == 0 {
+        return Err(AwxError::InvalidArgs(
+            "Input aborted before required value was provided".to_string(),
+        ));
+    }
+    Ok(line.trim().to_string())
+}
+
+fn resolve_wp_credentials(
+    flags: &SiteMutateFlags,
+    cfg: &mut AwxConfig,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<(String, String)> {
+    let saved_user = cfg.wordpress.default_user.trim().to_string();
+    let saved_email = cfg.wordpress.default_email.trim().to_string();
+    let interactive =
+        !global.json && !global.yes && !global.dry_run && io::stdin().is_terminal();
+
+    let mut prompted_user = false;
+    let user = if let Some(ref u) = flags.user {
+        validate_wp_username(u)?
+    } else if interactive {
+        prompted_user = true;
+        let has_valid_saved = !saved_user.is_empty() && validate_wp_username(&saved_user).is_ok();
+        loop {
+            let prompt = if has_valid_saved {
+                format!("WordPress username (must not start/end with 'admin') [{saved_user}]: ")
+            } else {
+                "WordPress username (must not start/end with 'admin'): ".to_string()
+            };
+            let entered = prompt_line(&prompt)?;
+            let candidate = if entered.is_empty() && has_valid_saved {
+                saved_user.clone()
+            } else {
+                entered
+            };
+            match validate_wp_username(&candidate) {
+                Ok(valid) => break valid,
+                Err(e) => out.warn(e.to_string()),
+            }
+        }
+    } else if !saved_user.is_empty() {
+        validate_wp_username(&saved_user)?
+    } else {
+        return Err(AwxError::InvalidArgs(
+            "WordPress site creation requires --user=<username> and --email=<email> (or [wordpress].default_user and default_email in /etc/awxops/config.toml)"
+                .to_string(),
+        ));
+    };
+
+    let mut prompted_email = false;
+    let email = if let Some(ref e) = flags.email {
+        validate_wp_email(e)?
+    } else if interactive {
+        prompted_email = true;
+        let has_valid_saved = !saved_email.is_empty() && validate_wp_email(&saved_email).is_ok();
+        loop {
+            let prompt = if has_valid_saved {
+                format!("WordPress admin email [{saved_email}]: ")
+            } else {
+                "WordPress admin email: ".to_string()
+            };
+            let entered = prompt_line(&prompt)?;
+            let candidate = if entered.is_empty() && has_valid_saved {
+                saved_email.clone()
+            } else {
+                entered
+            };
+            match validate_wp_email(&candidate) {
+                Ok(valid) => break valid,
+                Err(e) => out.warn(e.to_string()),
+            }
+        }
+    } else if !saved_email.is_empty() {
+        validate_wp_email(&saved_email)?
+    } else {
+        return Err(AwxError::InvalidArgs(
+            "WordPress site creation requires --user=<username> and --email=<email> (or [wordpress].default_user and default_email in /etc/awxops/config.toml)"
+                .to_string(),
+        ));
+    };
+
+    if !global.dry_run {
+        let missing_saved_user = saved_user.is_empty();
+        let missing_saved_email = saved_email.is_empty();
+        let changed_from_saved = user != saved_user || email != saved_email;
+
+        if prompted_user || prompted_email {
+            if changed_from_saved {
+                let ans = prompt_line(
+                    "Save this username and email as defaults in /etc/awxops/config.toml? [y/N]: ",
+                )?;
+                if matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes") {
+                    cfg.wordpress.default_user = user.clone();
+                    cfg.wordpress.default_email = email.clone();
+                    cfg.save_to(Path::new(CONFIG_PATH))?;
+                }
+            }
+        } else if missing_saved_user || missing_saved_email {
+            // CLI flags provided while defaults in config.toml were still empty: keep them as defaults
+            if missing_saved_user {
+                cfg.wordpress.default_user = user.clone();
+            }
+            if missing_saved_email {
+                cfg.wordpress.default_email = email.clone();
+            }
+            cfg.save_to(Path::new(CONFIG_PATH))?;
+        }
+    }
+
+    Ok((user, email))
+}
+
 fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     check_eol_php_site(&flags)?;
     validate_domain(&flags.domain)?;
@@ -181,7 +303,7 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         require_root()?;
     }
 
-    let cfg = AwxConfig::load_default_path()?;
+    let mut cfg = AwxConfig::load_default_path()?;
     let (site_type, cache_type) = resolve_site_type_and_cache(&flags, out)?;
     let is_wp = matches!(site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain");
     if flags.collection.is_some() && !is_wp {
@@ -189,6 +311,11 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             "--collection can only be used with WordPress site types".to_string(),
         ));
     }
+    let wp_credentials = if is_wp && !flags.vhostonly {
+        Some(resolve_wp_credentials(&flags, &mut cfg, global, out)?)
+    } else {
+        None
+    };
     let collection_spec: Option<String> = if is_wp && !flags.no_collection {
         flags.collection.clone().or_else(|| {
             let def = cfg.wordpress.default_collection.trim();
@@ -519,12 +646,12 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             ],
         )?;
 
-        let admin_user = flags.user.clone().unwrap_or_else(|| "awxadmin".to_string());
+        let (admin_user, admin_email) = wp_credentials.clone().ok_or_else(|| {
+            AwxError::InvalidArgs(
+                "WordPress username and email must be provided before installation".to_string(),
+            )
+        })?;
         let admin_pass = flags.pass.clone().unwrap_or_else(|| random_password(20));
-        let admin_email = flags
-            .email
-            .clone()
-            .unwrap_or_else(|| format!("admin@{}", flags.domain));
         let title = flags.title.clone().unwrap_or_else(|| flags.domain.clone());
         let install_cmd = match site_type.as_str() {
             "wpsubdir" => "multisite-install",

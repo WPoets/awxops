@@ -2302,6 +2302,9 @@ fn render_wp_config_entries(
 
     let scheme = if https { "https" } else { "http" };
     let site_url = format!("{scheme}://{domain}");
+    let dynamic_site_url = format!(
+        "((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https://' : 'http://') . ($_SERVER['HTTP_HOST'] ?? '{domain}')"
+    );
     let rdb = redis_db.unwrap_or(1).to_string();
 
     let mut out = Vec::new();
@@ -2315,8 +2318,10 @@ fn render_wp_config_entries(
             toml::Value::Integer(n) => out.push((name, n.to_string(), true)),
             toml::Value::Float(f) => out.push((name, f.to_string(), true)),
             toml::Value::String(s) => {
-                let is_raw = s.trim() == "{redis_db}";
+                let trimmed = s.trim();
+                let is_raw = trimmed == "{redis_db}" || trimmed.contains("{dynamic_site_url}");
                 let expanded = s
+                    .replace("{dynamic_site_url}", &dynamic_site_url)
                     .replace("{site_url}", &site_url)
                     .replace("{domain}", domain)
                     .replace("{scheme}", scheme)
@@ -2472,21 +2477,26 @@ fn update_wp_site_urls(domain: &str, webroot: &str, user: &str, https: bool) {
             "--skip-themes",
         ],
     );
+    let wp_cfg_raw = fs::read_to_string(Path::new(webroot).join("wp-config.php")).unwrap_or_default();
     for const_name in ["SITE_URL", "HOME_URL"] {
-        if run_as_user(
-            user,
-            &env,
-            "wp",
-            &[
-                "config",
-                "has",
-                const_name,
-                &path_flag,
-                "--skip-plugins",
-                "--skip-themes",
-            ],
-        )
-        .is_ok()
+        let is_dynamic = wp_cfg_raw
+            .lines()
+            .any(|line| line.contains(const_name) && line.contains("$_SERVER"));
+        if !is_dynamic
+            && run_as_user(
+                user,
+                &env,
+                "wp",
+                &[
+                    "config",
+                    "has",
+                    const_name,
+                    &path_flag,
+                    "--skip-plugins",
+                    "--skip-themes",
+                ],
+            )
+            .is_ok()
         {
             let _ = run_as_user(
                 user,
@@ -2959,11 +2969,15 @@ mod tests {
         );
         assert_eq!(
             col.wp_config.get("SITE_URL").and_then(|v| v.as_str()),
-            Some("{site_url}")
+            Some("{dynamic_site_url}")
         );
         assert_eq!(
             col.wp_config.get("REDIS_PORT").and_then(|v| v.as_integer()),
             Some(0)
+        );
+        assert_eq!(
+            col.wp_config.get("LOG_EXCEPTIONS").and_then(|v| v.as_bool()),
+            Some(false)
         );
 
         let mut custom_cfg = cfg.clone();
@@ -2977,16 +2991,19 @@ mod tests {
         );
         let rendered =
             render_wp_config_entries("awxd.wordpoets.com", Some(3), &custom_cfg, Some(&col), true);
+        let expected_dynamic =
+            "((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https://' : 'http://') . ($_SERVER['HTTP_HOST'] ?? 'awxd.wordpoets.com')";
         assert!(rendered.contains(&(
             "SITE_URL".to_string(),
-            "https://awxd.wordpoets.com".to_string(),
-            false
+            expected_dynamic.to_string(),
+            true
         )));
         assert!(rendered.contains(&(
             "HOME_URL".to_string(),
-            "https://awxd.wordpoets.com".to_string(),
-            false
+            expected_dynamic.to_string(),
+            true
         )));
+        assert!(rendered.contains(&("LOG_EXCEPTIONS".to_string(), "false".to_string(), true)));
         assert!(rendered.contains(&(
             "REDIS_HOST".to_string(),
             "/run/redis/redis-server.sock".to_string(),

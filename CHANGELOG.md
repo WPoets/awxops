@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.10] - 2026-12-24
+
+### What Changed
+- **Dynamic `{dynamic_site_url}` & `LOG_EXCEPTIONS = false` in `default` collection**: Switched `SITE_URL` and `HOME_URL` in [`collections/default.toml`](collections/default.toml) to the PHP-8-safe dynamic expression `((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https://' : 'http://') . ($_SERVER['HTTP_HOST'] ?? '<domain>')` (written unquoted with `--raw`), added `LOG_EXCEPTIONS = false`, and preserved dynamic `$_SERVER` constants during `-le` / `--le=purge` URL updates.
+
 ## [v0.1.9] - 2026-12-24
 
 ### What Changed

@@ -9,12 +9,13 @@ use md5::{Digest, Md5};
 use serde::Serialize;
 
 use crate::cli::clean::CleanArgs;
+use crate::cli::collection::{CollectionAddArgs, CollectionArgs, CollectionSubcommand};
 use crate::cli::cron::{CronArgs, CronSubcommand};
 use crate::cli::import::ImportArgs;
 use crate::cli::site::{SiteArgs, SiteCloneArgs, SiteDeleteFlags, SiteMutateFlags, SiteSubcommand};
 use crate::cli::GlobalOpts;
 use crate::config::profile::{compute_profile, detect_hardware, ProfileName, ScalingOptions};
-use crate::config::AwxConfig;
+use crate::config::{AwxConfig, WpCollection, CONFIG_PATH};
 use crate::db::{NewSite, SiteRecord, StateDb};
 use crate::error::{AwxError, Result};
 use crate::os::release::detect_nginx_capabilities;
@@ -187,6 +188,32 @@ fn site_create(
     let cfg = AwxConfig::load_default_path()?;
     let (site_type, cache_type) = resolve_site_type_and_cache(&flags, out)?;
     let is_wp = matches!(site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain");
+    if flags.collection.is_some() && !is_wp {
+        return Err(AwxError::InvalidArgs(
+            "--collection can only be used with WordPress site types".to_string(),
+        ));
+    }
+    let collection_spec: Option<String> = if is_wp && !flags.no_collection {
+        flags.collection.clone().or_else(|| {
+            let def = cfg.wordpress.default_collection.trim();
+            if def.is_empty() {
+                None
+            } else {
+                Some(def.to_string())
+            }
+        })
+    } else {
+        None
+    };
+    let resolved_collection = if let Some(ref spec) = collection_spec {
+        if global.dry_run && (spec.starts_with("http://") || spec.starts_with("https://")) {
+            None
+        } else {
+            Some(resolve_collection(spec, &cfg)?)
+        }
+    } else {
+        None
+    };
     let needs_php = matches!(
         site_type.as_str(),
         "php" | "mysql" | "wp" | "wpsubdir" | "wpsubdomain"
@@ -355,7 +382,13 @@ fn site_create(
     )?;
 
     if global.dry_run {
-        out.print_dry_run(&tx.dry_run_steps());
+        let mut steps = tx.dry_run_steps();
+        if let Some(ref spec) = collection_spec {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: format!("apply WordPress collection '{spec}' to {}", flags.domain),
+            });
+        }
+        out.print_dry_run(&steps);
         return Ok(());
     }
 
@@ -593,6 +626,18 @@ fn site_create(
         ssl_tx.add_validator(ValidationTarget::Nginx);
         ssl_tx.add_reload("nginx.service", false);
         ssl_tx.commit()?;
+
+        if is_wp && !flags.vhostonly {
+            let user_for_wp = inserted.linux_user.as_deref().unwrap_or("www-data");
+            update_wp_site_urls(&inserted.domain, &inserted.webroot, user_for_wp, true);
+        }
+    }
+
+    // 6. Apply WordPress plugin/theme collection if requested or configured as default
+    if is_wp && !flags.vhostonly {
+        if let Some(ref col) = resolved_collection {
+            apply_collection_to_site(&inserted, col, out)?;
+        }
     }
 
     // Reload fail2ban so log globs pick up the new site's logs (03 §7.3)
@@ -733,12 +778,33 @@ fn site_update(
     rebalance_php_pools_into_tx(&mut tx, &db, &all_sites, &computed, &cfg, flags.force)?;
 
     if global.dry_run {
-        out.print_dry_run(&tx.dry_run_steps());
+        let mut steps = tx.dry_run_steps();
+        if let Some(ref spec) = flags.collection {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: format!("apply WordPress collection '{spec}' to {}", flags.domain),
+            });
+        }
+        out.print_dry_run(&steps);
         return Ok(());
     }
 
     tx.commit()?;
     db.update_site(&site)?;
+
+    let is_wp = matches!(site.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain");
+    if is_wp && flags.letsencrypt.is_some() {
+        let user_for_wp = site.linux_user.as_deref().unwrap_or("www-data");
+        update_wp_site_urls(&site.domain, &site.webroot, user_for_wp, site.ssl_enabled);
+    }
+    if let Some(ref spec) = flags.collection {
+        if !is_wp {
+            return Err(AwxError::InvalidArgs(
+                "--collection can only be applied to WordPress sites".to_string(),
+            ));
+        }
+        let col = resolve_collection(spec, &cfg)?;
+        apply_collection_to_site(&site, &col, out)?;
+    }
 
     if global.json {
         out.print_json_ok(&site);
@@ -1659,6 +1725,410 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts, out: &mut OutputCont
     Ok(())
 }
 
+pub const COLLECTIONS_DIR: &str = "/etc/awxops/collections";
+
+pub fn handle_collection(
+    args: CollectionArgs,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    match args.command {
+        CollectionSubcommand::List => collection_list(global, out),
+        CollectionSubcommand::Show { name } => collection_show(&name, global, out),
+        CollectionSubcommand::Add(add) => collection_add(add, global, out),
+        CollectionSubcommand::Remove { name } => collection_remove(&name, global, out),
+        CollectionSubcommand::Apply {
+            name,
+            domain,
+            all_sites,
+        } => collection_apply(&name, domain, all_sites, global, out),
+    }
+}
+
+fn validate_collection_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(AwxError::InvalidArgs(format!(
+            "Invalid collection name '{name}'; use [a-zA-Z0-9_-]"
+        )));
+    }
+    Ok(())
+}
+
+pub fn resolve_collection(spec: &str, cfg: &AwxConfig) -> Result<WpCollection> {
+    if spec.starts_with("http://") || spec.starts_with("https://") {
+        let out = Command::new("curl")
+            .args(["-fsSL", spec])
+            .output()
+            .map_err(|e| AwxError::ExternalCommandFailed {
+                cmd: format!("curl {spec}"),
+                detail: e.to_string(),
+            })?;
+        if !out.status.success() {
+            return Err(AwxError::ExternalCommandFailed {
+                cmd: format!("curl {spec}"),
+                detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        return Ok(toml::from_str(&raw)?);
+    }
+
+    let as_path = Path::new(spec);
+    if (spec.contains('/') || spec.ends_with(".toml")) && as_path.exists() {
+        let raw = fs::read_to_string(as_path)?;
+        return Ok(toml::from_str(&raw)?);
+    }
+
+    let file_path = PathBuf::from(format!("{COLLECTIONS_DIR}/{spec}.toml"));
+    if file_path.exists() {
+        let raw = fs::read_to_string(&file_path)?;
+        return Ok(toml::from_str(&raw)?);
+    }
+
+    if let Some(col) = cfg.wordpress.collections.get(spec) {
+        return Ok(col.clone());
+    }
+
+    Err(AwxError::NotFound(format!(
+        "Collection '{spec}' not found in {COLLECTIONS_DIR}/ or [wordpress.collections] in {CONFIG_PATH}"
+    )))
+}
+
+fn collection_list(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    let cfg = AwxConfig::load_default_path()?;
+    let mut all: std::collections::BTreeMap<String, (String, WpCollection)> =
+        std::collections::BTreeMap::new();
+
+    for (k, v) in &cfg.wordpress.collections {
+        all.insert(k.clone(), ("config.toml".to_string(), v.clone()));
+    }
+
+    let dir = Path::new(COLLECTIONS_DIR);
+    if dir.exists() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Ok(raw) = fs::read_to_string(&path) {
+                        if let Ok(col) = toml::from_str::<WpCollection>(&raw) {
+                            all.insert(stem.to_string(), (path.display().to_string(), col));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if global.json {
+        out.print_json_ok(&serde_json::json!({
+            "default_collection": cfg.wordpress.default_collection,
+            "collections": all
+        }));
+    } else if all.is_empty() {
+        out.info("No WordPress collections configured.");
+    } else {
+        for (name, (source, col)) in &all {
+            let def = if cfg.wordpress.default_collection == *name {
+                " [default]"
+            } else {
+                ""
+            };
+            out.info(format!(
+                "{}{} ({}): plugins={}, inactive={}, themes={}, activate_theme={}",
+                name,
+                def,
+                source,
+                col.plugins.len(),
+                col.inactive_plugins.len(),
+                col.themes.len(),
+                col.activate_theme.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collection_show(name: &str, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    let cfg = AwxConfig::load_default_path()?;
+    let col = resolve_collection(name, &cfg)?;
+    if global.json {
+        out.print_json_ok(&col);
+    } else {
+        let toml_str = toml::to_string_pretty(&col)
+            .map_err(|e| AwxError::Runtime(format!("Serialize collection: {e}")))?;
+        print!("{toml_str}");
+    }
+    Ok(())
+}
+
+fn collection_add(
+    args: CollectionAddArgs,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    validate_collection_name(&args.name)?;
+    if !global.dry_run {
+        require_root()?;
+    }
+    let mut cfg = AwxConfig::load_default_path()?;
+
+    let col = if let Some(ref from_spec) = args.from {
+        resolve_collection(from_spec, &cfg)?
+    } else {
+        WpCollection {
+            description: args.description.unwrap_or_default(),
+            remove_default_plugins: args.remove_default_plugins,
+            plugins: args.plugins,
+            inactive_plugins: args.inactive_plugins,
+            themes: args.themes,
+            activate_theme: args.activate_theme,
+        }
+    };
+
+    let dest = PathBuf::from(format!("{COLLECTIONS_DIR}/{}.toml", args.name));
+    let content = toml::to_string_pretty(&col)
+        .map_err(|e| AwxError::Runtime(format!("Serialize collection: {e}")))?;
+
+    if global.dry_run {
+        let mut steps = vec![crate::util::output::PlanStep::Write {
+            path: dest.display().to_string(),
+            diff: Some(content),
+        }];
+        if args.set_default {
+            steps.push(crate::util::output::PlanStep::Write {
+                path: CONFIG_PATH.to_string(),
+                diff: Some(format!("default_collection = \"{}\"", args.name)),
+            });
+        }
+        out.print_dry_run(&steps);
+        return Ok(());
+    }
+
+    atomic_write_file(&dest, content.as_bytes(), 0o644)?;
+    if args.set_default {
+        cfg.wordpress.default_collection = args.name.clone();
+        cfg.save_to(Path::new(CONFIG_PATH))?;
+    }
+
+    if global.json {
+        out.print_json_ok(&serde_json::json!({
+            "saved": dest.display().to_string(),
+            "name": args.name,
+            "default": args.set_default,
+            "collection": col
+        }));
+    } else {
+        out.info(format!(
+            "Saved collection '{}' to {}{}.",
+            args.name,
+            dest.display(),
+            if args.set_default { " (set as default)" } else { "" }
+        ));
+    }
+    Ok(())
+}
+
+fn collection_remove(name: &str, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    validate_collection_name(name)?;
+    if !global.dry_run {
+        require_root()?;
+    }
+    let path = PathBuf::from(format!("{COLLECTIONS_DIR}/{name}.toml"));
+    if !path.exists() {
+        return Err(AwxError::NotFound(format!(
+            "Collection file {} not found",
+            path.display()
+        )));
+    }
+    if global.dry_run {
+        out.print_dry_run(&[crate::util::output::PlanStep::Remove {
+            path: path.display().to_string(),
+        }]);
+        return Ok(());
+    }
+    fs::remove_file(&path)?;
+    let mut cfg = AwxConfig::load_default_path()?;
+    if cfg.wordpress.default_collection == name {
+        cfg.wordpress.default_collection.clear();
+        cfg.save_to(Path::new(CONFIG_PATH))?;
+    }
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "removed": name }));
+    } else {
+        out.info(format!("Removed collection '{name}'."));
+    }
+    Ok(())
+}
+
+fn collection_apply(
+    name: &str,
+    domain: Option<String>,
+    all_sites: bool,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    if !all_sites && domain.is_none() {
+        return Err(AwxError::InvalidArgs(
+            "Specify a <domain> or pass --all-sites".to_string(),
+        ));
+    }
+    if !global.dry_run {
+        require_root()?;
+    }
+    let cfg = AwxConfig::load_default_path()?;
+    let col = resolve_collection(name, &cfg)?;
+    let db = StateDb::open_default()?;
+
+    let targets: Vec<SiteRecord> = if all_sites {
+        db.list_sites()?
+            .into_iter()
+            .filter(|s| matches!(s.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain"))
+            .collect()
+    } else {
+        let d = domain.as_deref().unwrap_or("");
+        let site = db.get_site_required(d)?;
+        if !matches!(site.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain") {
+            return Err(AwxError::InvalidArgs(format!(
+                "Site '{d}' is type '{}', not WordPress",
+                site.site_type
+            )));
+        }
+        vec![site]
+    };
+
+    if global.dry_run {
+        let steps: Vec<_> = targets
+            .iter()
+            .map(|s| crate::util::output::PlanStep::Run {
+                command: format!("apply collection '{name}' to {}", s.domain),
+            })
+            .collect();
+        out.print_dry_run(&steps);
+        return Ok(());
+    }
+
+    let mut applied = Vec::new();
+    for site in &targets {
+        apply_collection_to_site(site, &col, out)?;
+        applied.push(site.domain.clone());
+    }
+
+    if global.json {
+        out.print_json_ok(&serde_json::json!({
+            "collection": name,
+            "applied_sites": applied
+        }));
+    } else {
+        out.info(format!(
+            "Applied collection '{name}' to {} site(s).",
+            applied.len()
+        ));
+    }
+    Ok(())
+}
+
+pub fn apply_collection_to_site(
+    site: &SiteRecord,
+    col: &WpCollection,
+    out: &mut OutputContext,
+) -> Result<()> {
+    let user = site.linux_user.as_deref().unwrap_or("www-data");
+    let tmp_dir = format!("/var/www/{}/tmp", site.domain);
+    let cache_dir = format!("{tmp_dir}/wp-cli");
+    let env = [("HOME", tmp_dir.as_str()), ("WP_CLI_CACHE_DIR", cache_dir.as_str())];
+    let path_flag = format!("--path={}", site.webroot);
+
+    if col.remove_default_plugins {
+        let _ = run_as_user(
+            user,
+            &env,
+            "wp",
+            &["plugin", "delete", "hello", "akismet", &path_flag],
+        );
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+
+    for plugin in &col.plugins {
+        let p = plugin.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Err(e) = run_as_user(
+            user,
+            &env,
+            "wp",
+            &["plugin", "install", p, "--activate", &path_flag],
+        ) {
+            out.warn(format!("Failed plugin '{p}' on {}: {e}", site.domain));
+            errors.push(format!("plugin:{p}"));
+        }
+    }
+
+    for plugin in &col.inactive_plugins {
+        let p = plugin.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Err(e) = run_as_user(user, &env, "wp", &["plugin", "install", p, &path_flag]) {
+            out.warn(format!("Failed inactive plugin '{p}' on {}: {e}", site.domain));
+            errors.push(format!("inactive_plugin:{p}"));
+        }
+    }
+
+    for theme in &col.themes {
+        let t = theme.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Err(e) = run_as_user(user, &env, "wp", &["theme", "install", t, &path_flag]) {
+            out.warn(format!("Failed theme '{t}' on {}: {e}", site.domain));
+            errors.push(format!("theme:{t}"));
+        }
+    }
+
+    if let Some(ref theme) = col.activate_theme {
+        let t = theme.trim();
+        if !t.is_empty() {
+            if let Err(e) = run_as_user(
+                user,
+                &env,
+                "wp",
+                &["theme", "install", t, "--activate", &path_flag],
+            ) {
+                out.warn(format!("Failed activate_theme '{t}' on {}: {e}", site.domain));
+                errors.push(format!("activate_theme:{t}"));
+            }
+        }
+    }
+
+    enforce_webroot_permissions(Path::new(&site.webroot), user)?;
+
+    if !errors.is_empty() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: format!("apply collection on {}", site.domain),
+            detail: format!("Failed items: {}", errors.join(", ")),
+        });
+    }
+    Ok(())
+}
+
+fn update_wp_site_urls(domain: &str, webroot: &str, user: &str, https: bool) {
+    let scheme = if https { "https" } else { "http" };
+    let url = format!("{scheme}://{domain}");
+    let tmp_dir = format!("/var/www/{domain}/tmp");
+    let cache_dir = format!("{tmp_dir}/wp-cli");
+    let env = [("HOME", tmp_dir.as_str()), ("WP_CLI_CACHE_DIR", cache_dir.as_str())];
+    let path_flag = format!("--path={webroot}");
+    let _ = run_as_user(user, &env, "wp", &["option", "update", "home", &url, &path_flag]);
+    let _ = run_as_user(user, &env, "wp", &["option", "update", "siteurl", &url, &path_flag]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1679,7 +2149,6 @@ mod tests {
         fs::write(&file_path, format!("KEY: {key}\nHTTP/1.1 200 OK\n")).unwrap();
         assert!(file_path.exists());
 
-        // Test URL path extraction + md5 matching directly via purge_fastcgi_dir
         let purged = purge_fastcgi_dir(&cache_dir, Some(domain)).unwrap();
         assert_eq!(purged, 1);
         assert!(!file_path.exists());
@@ -1702,7 +2171,6 @@ mod tests {
         fs::create_dir_all(file_target.parent().unwrap()).unwrap();
         fs::write(&file_target, format!("KEY: {key_target}\n")).unwrap();
 
-        // Untouched page from another site
         let key_other = "httpsGETother.com/post-1/";
         let hash_other = hex::encode(Md5::digest(key_other.as_bytes()));
         let file_other = cache_dir
@@ -1722,11 +2190,32 @@ mod tests {
         assert!(!file_target.exists());
         assert!(file_other.exists());
 
-        // Symlink as purge.queue must be rejected via O_NOFOLLOW
         let secret = tmp.path().join("secret.txt");
         fs::write(&secret, "ALL\n").unwrap();
         std::os::unix::fs::symlink(&secret, site_tmp.join("purge.queue")).unwrap();
         assert!(process_fastcgi_purge_queue_in(domain, &site_tmp, &cache_dir, None).is_err());
         assert!(file_other.exists());
+    }
+
+    #[test]
+    fn test_collection_file_save_and_resolve() {
+        let tmp = TempDir::new().unwrap();
+        let col_path = tmp.path().join("agency.toml");
+        let col = WpCollection {
+            description: "Agency default".to_string(),
+            remove_default_plugins: true,
+            plugins: vec!["wordfence".to_string(), "wp-mail-smtp".to_string()],
+            inactive_plugins: vec!["query-monitor".to_string()],
+            themes: vec!["kadence".to_string()],
+            activate_theme: Some("kadence".to_string()),
+        };
+        let encoded = toml::to_string_pretty(&col).unwrap();
+        fs::write(&col_path, encoded).unwrap();
+
+        let cfg = AwxConfig::default();
+        let loaded = resolve_collection(&col_path.display().to_string(), &cfg).unwrap();
+        assert_eq!(loaded.plugins, vec!["wordfence", "wp-mail-smtp"]);
+        assert_eq!(loaded.activate_theme.as_deref(), Some("kadence"));
+        assert!(loaded.remove_default_plugins);
     }
 }

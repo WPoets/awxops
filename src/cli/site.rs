@@ -148,4 +148,12 @@ pub struct SiteMutateFlags {
     pub vhostonly: bool,
     #[arg(long)]
     pub wo_compat: bool,
+
+    /// WordPress plugin/theme collection name, TOML path, or URL (overrides config.toml default)
+    #[arg(long, value_name = "NAME|PATH|URL")]
+    pub collection: Option<String>,
+
+    /// Skip applying [wordpress].default_collection on site create
+    #[arg(long)]
+    pub no_collection: bool,
 }

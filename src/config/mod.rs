@@ -1,5 +1,6 @@
 pub mod profile;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -21,6 +22,25 @@ pub struct AwxConfig {
     pub ssl: SslConfig,
     pub monitor: MonitorConfig,
     pub alerts: AlertsConfig,
+    pub wordpress: WordPressConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WordPressConfig {
+    pub default_collection: String,
+    pub collections: BTreeMap<String, WpCollection>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WpCollection {
+    pub description: String,
+    pub remove_default_plugins: bool,
+    pub plugins: Vec<String>,
+    pub inactive_plugins: Vec<String>,
+    pub themes: Vec<String>,
+    pub activate_theme: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,5 +299,29 @@ mod tests {
         assert_eq!(parsed.php.default_version, "8.4");
         assert_eq!(parsed.monitor.ram_warn_percent, 82.0);
         assert_eq!(parsed.monitor.ram_critical_percent, 92.0);
+    }
+
+    #[test]
+    fn test_wordpress_collection_config_parse() {
+        let raw = r#"
+[wordpress]
+default_collection = "agency"
+
+[wordpress.collections.agency]
+description = "Standard agency plugins and theme"
+remove_default_plugins = true
+plugins = ["redis-cache", "seo-by-rank-math"]
+inactive_plugins = ["query-monitor"]
+themes = ["kadence"]
+activate_theme = "kadence"
+"#;
+        let parsed: AwxConfig = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.wordpress.default_collection, "agency");
+        let col = parsed.wordpress.collections.get("agency").unwrap();
+        assert!(col.remove_default_plugins);
+        assert_eq!(col.plugins, vec!["redis-cache", "seo-by-rank-math"]);
+        assert_eq!(col.inactive_plugins, vec!["query-monitor"]);
+        assert_eq!(col.themes, vec!["kadence"]);
+        assert_eq!(col.activate_theme.as_deref(), Some("kadence"));
     }
 }

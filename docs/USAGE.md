@@ -124,7 +124,43 @@ sudo awxops site clone example.com staging.example.com --staging
 sudo awxops site delete example.com --no-prompt
 ```
 
-### 3.3 Purge Caches
+### 3.3 Standardized Plugin & Theme Collections (Multi-Server)
+Define reusable plugin/theme bundles once (from local TOML, HTTPS URL, or `/etc/awxops/config.toml`) and apply them automatically on every `site create` or across existing sites:
+
+```bash
+# Save a collection and mark it as default for all new WordPress sites on this server
+sudo awxops collection add standard \
+  --plugins=seo-by-rank-math,wp-mail-smtp \
+  --themes=kadence \
+  --activate-theme=kadence \
+  --remove-default-plugins \
+  --set-default
+
+# Or import a shared collection file from a central URL / repo across multiple servers
+sudo awxops collection add standard --from https://example.com/wp-standard.toml --set-default
+
+# Inspect or apply to sites
+awxops collection list
+awxops collection show standard
+sudo awxops site create newsite.com --wpfc -le           # installs `standard` automatically
+sudo awxops site create custom.com --wpfc --no-collection
+sudo awxops collection apply standard existing.com       # or `--all-sites`
+```
+
+Or pre-seed directly in `/etc/awxops/config.toml`:
+```toml
+[wordpress]
+default_collection = "standard"
+
+[wordpress.collections.standard]
+remove_default_plugins = true
+plugins = ["seo-by-rank-math", "wp-mail-smtp", "https://example.com/pro-plugin.zip"]
+inactive_plugins = ["query-monitor"]
+themes = ["kadence"]
+activate_theme = "kadence"
+```
+
+### 3.4 Purge Caches
 ```bash
 # Purge FastCGI page cache (all sites or one domain)
 sudo awxops clean --fastcgi
@@ -137,7 +173,7 @@ sudo awxops clean --redis example.com
 sudo awxops clean --all
 ```
 
-### 3.4 MariaDB Diagnostics & Optimization
+### 3.5 MariaDB Diagnostics & Optimization
 ```bash
 sudo awxops db tune                  # Analyze buffer pool hit ratio & tmp disk tables
 sudo awxops db tune --apply          # Apply hardware-scaled 99-awxops.cnf
@@ -145,7 +181,7 @@ sudo awxops db optimize example.com --convert-innodb --clean-transients
 sudo awxops db slowlog --lines=50
 ```
 
-### 3.5 Security Hardening & Monitoring
+### 3.6 Security Hardening & Monitoring
 ```bash
 # Harden SSH (writes /etc/ssh/sshd_config.d/00-awxops.conf after checking authorized_keys)
 sudo awxops secure --ssh
@@ -163,7 +199,7 @@ sudo awxops monitor audit
 sudo awxops monitor test-alert
 ```
 
-### 3.6 Maintenance, Backups, SSL, Cron & Import
+### 3.7 Maintenance, Backups, SSL, Cron & Import
 ```bash
 sudo awxops maintenance --sync-repos          # Refresh upstream deb822 APT sources & keyrings
 sudo awxops maintenance --security-only       # Non-interactive security updates

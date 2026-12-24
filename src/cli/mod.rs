@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod clean;
+pub mod collection;
 pub mod cron;
 pub mod db;
 pub mod import;
@@ -108,6 +109,9 @@ pub enum Commands {
 
     /// Update the awxops binary to the latest GitHub Release
     SelfUpdate(SelfUpdateArgs),
+
+    /// Manage standardized WordPress plugin & theme collections
+    Collection(collection::CollectionArgs),
 }
 
 #[derive(Debug, Clone, Args)]

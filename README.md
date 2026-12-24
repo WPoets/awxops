@@ -86,6 +86,10 @@ sudo awxops stack install --adminer --phpredisadmin --yes
 # 3. Create a WordPress site with FastCGI page cache, Redis object cache, and Let's Encrypt SSL
 sudo awxops site create example.com --wpfc -le --hsts
 
+# Optional: define/import a standardized plugin & theme collection for all new sites
+sudo awxops collection add standard --plugins=seo-by-rank-math,wp-mail-smtp --themes=kadence --activate-theme=kadence --set-default
+sudo awxops collection apply standard example.com
+
 # 4. Inspect stack services, RAM, and site details
 awxops stack status
 awxops info --ram

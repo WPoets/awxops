@@ -108,6 +108,65 @@ fn dry_run_self_update_outputs_valid_json_plan() {
 }
 
 #[test]
+fn dry_run_collection_and_site_create_collection() {
+    let out_add = awxops()
+        .args([
+            "collection",
+            "add",
+            "agency",
+            "--plugins=wordfence,wp-mail-smtp",
+            "--themes=kadence",
+            "--activate-theme=kadence",
+            "--remove-default-plugins",
+            "--set-default",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_add.status.success());
+    let v_add: serde_json::Value = serde_json::from_slice(&out_add.stdout).unwrap();
+    assert_eq!(v_add["status"], "ok");
+    assert_eq!(v_add["data"]["dry_run"], true);
+
+    let out_site = awxops()
+        .args([
+            "site",
+            "create",
+            "coltest.example.com",
+            "--wpfc",
+            "--collection=https://example.com/agency.toml",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_site.status.success());
+    let v_site: serde_json::Value = serde_json::from_slice(&out_site.stdout).unwrap();
+    assert!(v_site["data"]["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("apply WordPress collection"))));
+
+    // --collection on --html must fail with exit 2
+    awxops()
+        .args([
+            "site",
+            "create",
+            "html.example.com",
+            "--html",
+            "--collection=agency",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .code(2);
+}
+
+#[test]
 fn dry_run_scoped_stack_install_and_upgrade() {
     let out_composer = awxops()
         .args(["stack", "install", "--composer", "--dry-run", "--json"])

@@ -7,6 +7,13 @@ All notable changes to `awxops` are documented in this file.
 ### What Changed
 - No unreleased changes yet.
 
+## [v0.1.5] - 2026-12-24
+
+### What Changed
+- **Added standardized WordPress plugin & theme collections (`awxops collection`)**: Define reusable bundles under `[wordpress.collections.<name>]` in `/etc/awxops/config.toml` or `/etc/awxops/collections/<name>.toml` (supporting wp.org slugs, local `.zip` files, and HTTPS `.zip` URLs, `inactive_plugins`, `activate_theme`, and `remove_default_plugins`).
+- **Multi-server collection CLI & `site create` integration**: Added `awxops collection <list|show|add|remove|apply>` (including `--from <path_or_url>` and `--set-default` / `--all-sites`) plus `--collection` and `--no-collection` on `site create` / `site update`. When `[wordpress].default_collection` is set, every new WordPress site receives the collection automatically as the site's unprivileged Linux user.
+- **Automatic WordPress `home`/`siteurl` HTTPS sync**: `site create -le` and `site update -le` / `--le=purge` now update WordPress's `home` and `siteurl` options to `https://` or `http://` automatically to prevent redirect loops.
+
 ## [v0.1.4] - 2026-12-23
 
 ### What Changed

@@ -29,6 +29,7 @@ pub struct AwxConfig {
 #[serde(default)]
 pub struct WordPressConfig {
     pub default_collection: String,
+    pub wp_config: BTreeMap<String, toml::Value>,
     pub collections: BTreeMap<String, WpCollection>,
 }
 
@@ -37,6 +38,7 @@ pub struct WordPressConfig {
 pub struct WpCollection {
     pub description: String,
     pub remove_default_plugins: bool,
+    pub wp_config: BTreeMap<String, toml::Value>,
     pub plugins: Vec<String>,
     pub inactive_plugins: Vec<String>,
     pub themes: Vec<String>,
@@ -307,6 +309,10 @@ mod tests {
 [wordpress]
 default_collection = "agency"
 
+[wordpress.wp_config]
+WP_MEMORY_LIMIT = "256M"
+WP_DEBUG = false
+
 [wordpress.collections.agency]
 description = "Standard agency plugins and theme"
 remove_default_plugins = true
@@ -314,15 +320,43 @@ plugins = ["redis-cache", "seo-by-rank-math"]
 inactive_plugins = ["query-monitor"]
 themes = ["kadence"]
 activate_theme = "kadence"
+
+[wordpress.collections.agency.wp_config]
+SITE_URL = "{site_url}"
+REDIS_PORT = 0
 "#;
         let parsed: AwxConfig = toml::from_str(raw).unwrap();
         assert_eq!(parsed.wordpress.default_collection, "agency");
+        assert_eq!(
+            parsed
+                .wordpress
+                .wp_config
+                .get("WP_MEMORY_LIMIT")
+                .and_then(|v| v.as_str()),
+            Some("256M")
+        );
+        assert_eq!(
+            parsed
+                .wordpress
+                .wp_config
+                .get("WP_DEBUG")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
         let col = parsed.wordpress.collections.get("agency").unwrap();
         assert!(col.remove_default_plugins);
         assert_eq!(col.plugins, vec!["redis-cache", "seo-by-rank-math"]);
         assert_eq!(col.inactive_plugins, vec!["query-monitor"]);
         assert_eq!(col.themes, vec!["kadence"]);
         assert_eq!(col.activate_theme.as_deref(), Some("kadence"));
+        assert_eq!(
+            col.wp_config.get("SITE_URL").and_then(|v| v.as_str()),
+            Some("{site_url}")
+        );
+        assert_eq!(
+            col.wp_config.get("REDIS_PORT").and_then(|v| v.as_integer()),
+            Some(0)
+        );
     }
 
     #[test]

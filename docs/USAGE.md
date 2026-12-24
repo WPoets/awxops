@@ -156,7 +156,16 @@ sudo awxops collection apply default example.com        # or --all-sites
    inactive_plugins = ["query-monitor"]
    themes = ["https://github.com/WPoets/monomyth-fse/releases/latest"]
    activate_theme = "monomyth-fse"
+
+   [wp_config]
+   SITE_URL = "{site_url}"
+   HOME_URL = "{site_url}"
+   REDIS_HOST = "/run/redis/redis-server.sock"
+   REDIS_PORT = 0
+   REDIS_DATABASE_GLOBAL_CACHE = "{redis_db}"
+   REDIS_DATABASE_SESSION_CACHE = "{redis_db}"
    ```
+   Supported `[wp_config]` / `[wordpress.wp_config]` placeholders: `{site_url}`, `{domain}`, `{scheme}`, and `{redis_db}` (integers/booleans and `{redis_db}` are written unquoted with `--raw`; existing constants in `wp-config.php` are preserved unless synced by `-le`/`--le=purge`).
 2. **Share it anywhere**: host `agency.toml` on an HTTPS URL (e.g., your own domain or GitHub Release asset), drop it at `/etc/awxops/collections/agency.toml`, or embed it under `[wordpress.collections.agency]` in `/etc/awxops/config.toml`.
 3. **Use it on any server**:
    ```bash

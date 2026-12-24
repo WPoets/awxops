@@ -16,3 +16,11 @@ themes = [
     "https://github.com/WPoets/monomyth-fse/releases/latest",
 ]
 activate_theme = "monomyth-fse"
+
+[wp_config]
+SITE_URL = "{site_url}"
+HOME_URL = "{site_url}"
+REDIS_HOST = "/run/redis/redis-server.sock"
+REDIS_PORT = 0
+REDIS_DATABASE_GLOBAL_CACHE = "{redis_db}"
+REDIS_DATABASE_SESSION_CACHE = "{redis_db}"

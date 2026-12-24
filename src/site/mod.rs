@@ -632,10 +632,21 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         }
     }
 
-    // 6. Apply WordPress plugin/theme collection if requested or configured as default
+    // 6. Apply WordPress plugin/theme collection or global [wordpress.wp_config] constants
     if is_wp && !flags.vhostonly {
         if let Some(ref col) = resolved_collection {
-            apply_collection_to_site(&inserted, col, out)?;
+            apply_collection_to_site(&inserted, &cfg, col, out)?;
+        } else if !cfg.wordpress.wp_config.is_empty() {
+            let user_for_wp = inserted.linux_user.as_deref().unwrap_or("www-data");
+            let tmp_dir = format!("/var/www/{}/tmp", inserted.domain);
+            let cache_dir = format!("{tmp_dir}/wp-cli");
+            let env = [
+                ("HOME", tmp_dir.as_str()),
+                ("WP_CLI_CACHE_DIR", cache_dir.as_str()),
+            ];
+            let path_flag = format!("--path={}", inserted.webroot);
+            apply_wp_config_constants(&inserted, &cfg, None, user_for_wp, &env, &path_flag)?;
+            enforce_webroot_permissions(Path::new(&inserted.webroot), user_for_wp)?;
         }
     }
 
@@ -801,7 +812,7 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             ));
         }
         let col = resolve_collection(spec, &cfg)?;
-        apply_collection_to_site(&site, &col, out)?;
+        apply_collection_to_site(&site, &cfg, &col, out)?;
     }
 
     if global.json {
@@ -1889,6 +1900,7 @@ fn collection_add(
         WpCollection {
             description: args.description.unwrap_or_default(),
             remove_default_plugins: args.remove_default_plugins,
+            wp_config: Default::default(),
             plugins: args.plugins,
             inactive_plugins: args.inactive_plugins,
             themes: args.themes,
@@ -2024,7 +2036,7 @@ fn collection_apply(
 
     let mut applied = Vec::new();
     for site in &targets {
-        apply_collection_to_site(site, &col, out)?;
+        apply_collection_to_site(site, &cfg, &col, out)?;
         applied.push(site.domain.clone());
     }
 
@@ -2044,6 +2056,7 @@ fn collection_apply(
 
 pub fn apply_collection_to_site(
     site: &SiteRecord,
+    cfg: &AwxConfig,
     col: &WpCollection,
     out: &mut OutputContext,
 ) -> Result<()> {
@@ -2073,9 +2086,7 @@ pub fn apply_collection_to_site(
         );
     }
 
-    if collection_uses_awesome_xp(col) {
-        ensure_awesome_xp_wp_config(site, user, &env, &path_flag)?;
-    }
+    apply_wp_config_constants(site, cfg, Some(col), user, &env, &path_flag)?;
 
     let mut errors: Vec<String> = Vec::new();
 
@@ -2144,16 +2155,95 @@ pub fn apply_collection_to_site(
     Ok(())
 }
 
-fn collection_uses_awesome_xp(col: &WpCollection) -> bool {
-    col.plugins
-        .iter()
-        .chain(col.inactive_plugins.iter())
-        .any(|spec| {
-            let s = spec.trim().to_ascii_lowercase();
-            s == "awesome-xp"
-                || s.contains("/awesome-xp")
-                || s.starts_with("github:") && s.contains("/awesome-xp")
+fn render_wp_config_entries(
+    domain: &str,
+    redis_db: Option<i64>,
+    cfg: &AwxConfig,
+    col: Option<&WpCollection>,
+    https: bool,
+) -> Vec<(String, String, bool)> {
+    let mut merged: std::collections::BTreeMap<String, &toml::Value> =
+        std::collections::BTreeMap::new();
+    for (k, v) in &cfg.wordpress.wp_config {
+        merged.insert(k.clone(), v);
+    }
+    if let Some(c) = col {
+        for (k, v) in &c.wp_config {
+            merged.insert(k.clone(), v);
+        }
+    }
+
+    let scheme = if https { "https" } else { "http" };
+    let site_url = format!("{scheme}://{domain}");
+    let rdb = redis_db.unwrap_or(1).to_string();
+
+    let mut out = Vec::new();
+    for (raw_name, val) in merged {
+        let name = raw_name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        match val {
+            toml::Value::Boolean(b) => out.push((name, b.to_string(), true)),
+            toml::Value::Integer(n) => out.push((name, n.to_string(), true)),
+            toml::Value::Float(f) => out.push((name, f.to_string(), true)),
+            toml::Value::String(s) => {
+                let is_raw = s.trim() == "{redis_db}";
+                let expanded = s
+                    .replace("{site_url}", &site_url)
+                    .replace("{domain}", domain)
+                    .replace("{scheme}", scheme)
+                    .replace("{redis_db}", &rdb);
+                out.push((name, expanded, is_raw));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn apply_wp_config_constants(
+    site: &SiteRecord,
+    cfg: &AwxConfig,
+    col: Option<&WpCollection>,
+    user: &str,
+    env: &[(&str, &str)],
+    path_flag: &str,
+) -> Result<()> {
+    let has_configured = !cfg.wordpress.wp_config.is_empty()
+        || col.is_some_and(|c| !c.wp_config.is_empty());
+    if !has_configured {
+        return Ok(());
+    }
+
+    let https = if site.ssl_enabled {
+        true
+    } else {
+        run_as_user(
+            user,
+            env,
+            "wp",
+            &[
+                "option",
+                "get",
+                "siteurl",
+                path_flag,
+                "--skip-plugins",
+                "--skip-themes",
+            ],
+        )
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .starts_with("https://")
         })
+        .unwrap_or(false)
+    };
+
+    for (name, value, raw) in render_wp_config_entries(&site.domain, site.redis_db, cfg, col, https) {
+        ensure_wp_config_constant(user, env, path_flag, &name, &value, raw)?;
+    }
+    Ok(())
 }
 
 fn is_local_installed_theme(webroot: &str, theme_spec: &str) -> bool {
@@ -2214,72 +2304,6 @@ fn ensure_wp_config_constant(
         args.push("--raw");
     }
     run_as_user(user, env, "wp", &args)?;
-    Ok(())
-}
-
-fn ensure_awesome_xp_wp_config(
-    site: &SiteRecord,
-    user: &str,
-    env: &[(&str, &str)],
-    path_flag: &str,
-) -> Result<()> {
-    let https = if site.ssl_enabled {
-        true
-    } else {
-        run_as_user(
-            user,
-            env,
-            "wp",
-            &[
-                "option",
-                "get",
-                "siteurl",
-                path_flag,
-                "--skip-plugins",
-                "--skip-themes",
-            ],
-        )
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .starts_with("https://")
-        })
-        .unwrap_or(false)
-    };
-    let site_url = format!(
-        "{}://{}",
-        if https { "https" } else { "http" },
-        site.domain
-    );
-    let rdb = site.redis_db.unwrap_or(1).to_string();
-
-    ensure_wp_config_constant(user, env, path_flag, "SITE_URL", &site_url, false)?;
-    ensure_wp_config_constant(user, env, path_flag, "HOME_URL", &site_url, false)?;
-    ensure_wp_config_constant(
-        user,
-        env,
-        path_flag,
-        "REDIS_HOST",
-        "/run/redis/redis-server.sock",
-        false,
-    )?;
-    ensure_wp_config_constant(user, env, path_flag, "REDIS_PORT", "0", true)?;
-    ensure_wp_config_constant(
-        user,
-        env,
-        path_flag,
-        "REDIS_DATABASE_GLOBAL_CACHE",
-        &rdb,
-        true,
-    )?;
-    ensure_wp_config_constant(
-        user,
-        env,
-        path_flag,
-        "REDIS_DATABASE_SESSION_CACHE",
-        &rdb,
-        true,
-    )?;
     Ok(())
 }
 
@@ -2719,6 +2743,7 @@ mod tests {
         let col = WpCollection {
             description: "Agency default".to_string(),
             remove_default_plugins: true,
+            wp_config: Default::default(),
             plugins: vec!["wordfence".to_string(), "wp-mail-smtp".to_string()],
             inactive_plugins: vec!["query-monitor".to_string()],
             themes: vec!["kadence".to_string()],
@@ -2805,7 +2830,54 @@ mod tests {
             normalize_wp_org_spec("plugin", "https://example.com/my-plugin.zip"),
             "https://example.com/my-plugin.zip"
         );
-        assert!(collection_uses_awesome_xp(&col));
+        assert_eq!(
+            col.wp_config.get("SITE_URL").and_then(|v| v.as_str()),
+            Some("{site_url}")
+        );
+        assert_eq!(
+            col.wp_config.get("REDIS_PORT").and_then(|v| v.as_integer()),
+            Some(0)
+        );
+
+        let mut custom_cfg = cfg.clone();
+        custom_cfg.wordpress.wp_config.insert(
+            "WP_MEMORY_LIMIT".to_string(),
+            toml::Value::String("256M".to_string()),
+        );
+        custom_cfg.wordpress.wp_config.insert(
+            "REDIS_PORT".to_string(),
+            toml::Value::Integer(6379),
+        );
+        let rendered =
+            render_wp_config_entries("awxd.wordpoets.com", Some(3), &custom_cfg, Some(&col), true);
+        assert!(rendered.contains(&(
+            "SITE_URL".to_string(),
+            "https://awxd.wordpoets.com".to_string(),
+            false
+        )));
+        assert!(rendered.contains(&(
+            "HOME_URL".to_string(),
+            "https://awxd.wordpoets.com".to_string(),
+            false
+        )));
+        assert!(rendered.contains(&(
+            "REDIS_HOST".to_string(),
+            "/run/redis/redis-server.sock".to_string(),
+            false
+        )));
+        // Collection overrides global REDIS_PORT
+        assert!(rendered.contains(&("REDIS_PORT".to_string(), "0".to_string(), true)));
+        assert!(rendered.contains(&(
+            "REDIS_DATABASE_GLOBAL_CACHE".to_string(),
+            "3".to_string(),
+            true
+        )));
+        assert!(rendered.contains(&(
+            "REDIS_DATABASE_SESSION_CACHE".to_string(),
+            "3".to_string(),
+            true
+        )));
+        assert!(rendered.contains(&("WP_MEMORY_LIMIT".to_string(), "256M".to_string(), false)));
 
         let tmp = TempDir::new().unwrap();
         let theme_dir = tmp.path().join("wp-content").join("themes").join("monomyth-fse");

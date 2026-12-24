@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.8] - 2026-12-24
+
+### What Changed
+- **Configurable `wp-config.php` constants (`[wordpress.wp_config]` & `[wp_config]`)**: Added `wp_config` constant mapping to `/etc/awxops/config.toml` ([`config.example.toml`](config.example.toml)) and collection TOMLs ([`collections/default.toml`](collections/default.toml)) with placeholder expansion (`{site_url}`, `{domain}`, `{scheme}`, `{redis_db}`) and automatic `--raw` handling for booleans, numbers, and `{redis_db}` while preserving existing constants in `wp-config.php`.
+
 ## [v0.1.7] - 2026-12-24
 
 ### What Changed

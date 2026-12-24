@@ -78,6 +78,18 @@ to = ""
 # Alternatively, pass `--collection=default` per site.
 default_collection = ""
 
+# Global WordPress wp-config.php constants applied automatically when creating
+# new WordPress sites (merged under collection `[wp_config]`, only added if missing):
+# Placeholders for string values: {site_url}, {domain}, {scheme}, {redis_db}
+# [wordpress.wp_config]
+# WP_MEMORY_LIMIT = "256M"
+# SITE_URL = "{site_url}"
+# HOME_URL = "{site_url}"
+# REDIS_HOST = "/run/redis/redis-server.sock"
+# REDIS_PORT = 0
+# REDIS_DATABASE_GLOBAL_CACHE = "{redis_db}"
+# REDIS_DATABASE_SESSION_CACHE = "{redis_db}"
+
 # Inline custom collection example (or place TOML files under /etc/awxops/collections/):
 # [wordpress.collections.agency]
 # description = "Custom agency bundle"
@@ -90,3 +102,6 @@ default_collection = ""
 # inactive_plugins = ["query-monitor"]
 # themes = ["https://github.com/WPoets/monomyth-fse/releases/latest"]
 # activate_theme = "monomyth-fse"
+# [wordpress.collections.agency.wp_config]
+# SITE_URL = "{site_url}"
+# HOME_URL = "{site_url}"

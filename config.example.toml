@@ -94,6 +94,7 @@ default_collection = ""
 # REDIS_DATABASE_GLOBAL_CACHE = "{redis_db}"
 # REDIS_DATABASE_SESSION_CACHE = "{redis_db}"
 # LOG_EXCEPTIONS = false
+# CONNECTIONS = { raw = "array('cdn_code'=> array('connection_service'=>'url_conn', 'url'=>'https://cdn.getawesomestudio.com/code', 'redis_db'=>{redis_db}, 'cache_expiry'=>30000))" }
 
 # Inline custom collection example (or place TOML files under /etc/awxops/collections/):
 # [wordpress.collections.agency]
@@ -111,3 +112,4 @@ default_collection = ""
 # SITE_URL = "{dynamic_site_url}"
 # HOME_URL = "{dynamic_site_url}"
 # LOG_EXCEPTIONS = false
+# CONNECTIONS = { raw = "array('cdn_code'=> array('connection_service'=>'url_conn', 'url'=>'https://cdn.getawesomestudio.com/code', 'redis_db'=>{redis_db}, 'cache_expiry'=>30000))" }

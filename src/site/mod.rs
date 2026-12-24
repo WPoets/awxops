@@ -2313,6 +2313,14 @@ fn render_wp_config_entries(
         if name.is_empty() {
             continue;
         }
+        let expand_placeholders = |input: &str| -> String {
+            input
+                .replace("{dynamic_site_url}", &dynamic_site_url)
+                .replace("{site_url}", &site_url)
+                .replace("{domain}", domain)
+                .replace("{scheme}", scheme)
+                .replace("{redis_db}", &rdb)
+        };
         match val {
             toml::Value::Boolean(b) => out.push((name, b.to_string(), true)),
             toml::Value::Integer(n) => out.push((name, n.to_string(), true)),
@@ -2320,13 +2328,12 @@ fn render_wp_config_entries(
             toml::Value::String(s) => {
                 let trimmed = s.trim();
                 let is_raw = trimmed == "{redis_db}" || trimmed.contains("{dynamic_site_url}");
-                let expanded = s
-                    .replace("{dynamic_site_url}", &dynamic_site_url)
-                    .replace("{site_url}", &site_url)
-                    .replace("{domain}", domain)
-                    .replace("{scheme}", scheme)
-                    .replace("{redis_db}", &rdb);
-                out.push((name, expanded, is_raw));
+                out.push((name, expand_placeholders(s), is_raw));
+            }
+            toml::Value::Table(tbl) => {
+                if let Some(toml::Value::String(raw_expr)) = tbl.get("raw") {
+                    out.push((name, expand_placeholders(raw_expr), true));
+                }
             }
             _ => {}
         }
@@ -3004,6 +3011,11 @@ mod tests {
             true
         )));
         assert!(rendered.contains(&("LOG_EXCEPTIONS".to_string(), "false".to_string(), true)));
+        assert!(rendered.contains(&(
+            "CONNECTIONS".to_string(),
+            "array('cdn_code'=> array('connection_service'=>'url_conn', 'url'=>'https://cdn.getawesomestudio.com/code', 'redis_db'=>3, 'cache_expiry'=>30000))".to_string(),
+            true
+        )));
         assert!(rendered.contains(&(
             "REDIS_HOST".to_string(),
             "/run/redis/redis-server.sock".to_string(),

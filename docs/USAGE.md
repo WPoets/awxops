@@ -166,8 +166,9 @@ sudo awxops collection apply default example.com        # or --all-sites
    REDIS_DATABASE_GLOBAL_CACHE = "{redis_db}"
    REDIS_DATABASE_SESSION_CACHE = "{redis_db}"
    LOG_EXCEPTIONS = false
+   CONNECTIONS = { raw = "array('cdn_code'=> array('connection_service'=>'url_conn', 'url'=>'https://cdn.getawesomestudio.com/code', 'redis_db'=>{redis_db}, 'cache_expiry'=>30000))" }
    ```
-   Supported `[wp_config]` / `[wordpress.wp_config]` placeholders: `{dynamic_site_url}`, `{site_url}`, `{domain}`, `{scheme}`, and `{redis_db}` (integers, booleans, `{dynamic_site_url}`, and `{redis_db}` are written unquoted with `--raw`; existing constants in `wp-config.php` are preserved, and `-le`/`--le=purge` skips overwriting dynamic `$_SERVER`-based `SITE_URL`/`HOME_URL` constants).
+   Supported `[wp_config]` / `[wordpress.wp_config]` placeholders: `{dynamic_site_url}`, `{site_url}`, `{domain}`, `{scheme}`, and `{redis_db}` (integers, booleans, `{ raw = "<php_expr>" }`, `{dynamic_site_url}`, and `{redis_db}` are written unquoted with `--raw`; existing constants in `wp-config.php` are preserved, and `-le`/`--le=purge` skips overwriting dynamic `$_SERVER`-based `SITE_URL`/`HOME_URL` constants).
 2. **Share it anywhere**: host `agency.toml` on an HTTPS URL (e.g., your own domain or GitHub Release asset), drop it at `/etc/awxops/collections/agency.toml`, or embed it under `[wordpress.collections.agency]` in `/etc/awxops/config.toml`.
 3. **Use it on any server**:
    ```bash

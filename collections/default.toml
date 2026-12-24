@@ -25,3 +25,4 @@ REDIS_PORT = 0
 REDIS_DATABASE_GLOBAL_CACHE = "{redis_db}"
 REDIS_DATABASE_SESSION_CACHE = "{redis_db}"
 LOG_EXCEPTIONS = false
+CONNECTIONS = { raw = "array('cdn_code'=> array('connection_service'=>'url_conn', 'url'=>'https://cdn.getawesomestudio.com/code', 'redis_db'=>{redis_db}, 'cache_expiry'=>30000))" }

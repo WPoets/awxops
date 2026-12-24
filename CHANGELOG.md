@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.11] - 2026-12-24
+
+### What Changed
+- **Raw PHP expression `{ raw = "..." }` support & default `CONNECTIONS` constant**: Added `{ raw = "<php_expr>" }` TOML value support in `[wp_config]` / `[wordpress.wp_config]` (expanding placeholders such as `{redis_db}` and writing unquoted via `wp config set --raw`), and added `CONNECTIONS` (`cdn_code` pointing to `https://cdn.getawesomestudio.com/code` with `'redis_db'=>{redis_db}`) to [`collections/default.toml`](collections/default.toml) and [`config.example.toml`](config.example.toml).
+
 ## [v0.1.10] - 2026-12-24
 
 ### What Changed

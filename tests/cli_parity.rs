@@ -424,3 +424,17 @@ fn dry_run_secure_fix_perms_outputs_valid_json_plan() {
             .as_str()
             .is_some_and(|c| c.contains("WP_TEMP_DIR"))));
 }
+
+#[test]
+fn dry_run_stack_install_php85_omits_opcache_package() {
+    let out = awxops()
+        .args(["stack", "install", "--php85", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let plan = v["data"]["plan"].as_array().unwrap();
+    assert!(plan.iter().any(|p| p["command"]
+        .as_str()
+        .is_some_and(|c| c.contains("php8.5-fpm") && !c.contains("php8.5-opcache"))));
+}

@@ -24,6 +24,8 @@ pool_mode = "isolated"
 jit_enabled = true
 
 [mariadb]
+# MariaDB LTS branch for deb.mariadb.org (12.3 LTS default, or 11.8 LTS)
+version = "12.3"
 strict_acid = false
 db_heavy = false
 

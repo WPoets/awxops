@@ -2,6 +2,12 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.15] - 2026-12-25
+
+### What Changed
+- **Fixed PHP 8.5 package list (`php8.5-opcache` removed)**: PHP 8.5 bundles OPcache directly into core (`php8.5-common` / `php8.5-fpm`), so `stack install --php85` and `stack upgrade --php85` now omit the nonexistent `php8.5-opcache` package while keeping it for PHP 8.3/8.4.
+- **Upgraded default MariaDB LTS to 12.3 (`[mariadb].version`)**: Switched default upstream MariaDB repository in `sync_upstream_repos` from `11.8` to `12.3` LTS (supported until June 2029) and made `[mariadb].version` configurable in `/etc/awxops/config.toml` ([`config.example.toml`](config.example.toml)).
+
 ## [v0.1.14] - 2026-12-24
 
 ### What Changed

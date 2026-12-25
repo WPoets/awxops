@@ -107,11 +107,22 @@ impl Default for PhpConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MariaDbConfig {
+    pub version: String,
     pub strict_acid: bool,
     pub db_heavy: bool,
+}
+
+impl Default for MariaDbConfig {
+    fn default() -> Self {
+        Self {
+            version: "12.3".to_string(),
+            strict_acid: false,
+            db_heavy: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -375,6 +386,8 @@ REDIS_PORT = 0
         assert_eq!(parsed.nginx.repo, def.nginx.repo);
         assert_eq!(parsed.nginx.cache_storage, def.nginx.cache_storage);
         assert_eq!(parsed.php.default_version, def.php.default_version);
+        assert_eq!(parsed.mariadb.version, "12.3");
+        assert_eq!(parsed.mariadb.version, def.mariadb.version);
         assert_eq!(parsed.mariadb.strict_acid, def.mariadb.strict_acid);
         assert_eq!(parsed.redis.persist, def.redis.persist);
         assert_eq!(parsed.ssl.ca, def.ssl.ca);

@@ -150,6 +150,7 @@ pub fn sync_upstream_repos(
     os: &OsRelease,
     nginx_repo: &str,
     nginx_branch: &str,
+    mariadb_version: &str,
     dry_run: bool,
 ) -> Result<Vec<(String, String)>> {
     let mut generated = Vec::new();
@@ -212,12 +213,22 @@ pub fn sync_upstream_repos(
         generated.push((sources_path, content));
     }
 
-    // 3. MariaDB 11.8 LTS (deb.mariadb.org)
+    // 3. MariaDB LTS (deb.mariadb.org)
     {
+        let mdb_ver = mariadb_version.trim();
+        let mdb_ver = if mdb_ver.is_empty() { "12.3" } else { mdb_ver };
+        if !mdb_ver
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.')
+        {
+            return Err(AwxError::InvalidArgs(format!(
+                "Invalid MariaDB version '{mdb_ver}'; expected e.g. 12.3 or 11.8"
+            )));
+        }
         let keyring = format!("{KEYRINGS_DIR}/awxops-mariadb.gpg");
         let sources_path = format!("{SOURCES_DIR}/awxops-mariadb.sources");
         let content = format!(
-            "Types: deb\nURIs: https://deb.mariadb.org/11.8/{distro}\nSuites: {codename}\nComponents: main\nArchitectures: {arch}\nSigned-By: {keyring}\n"
+            "Types: deb\nURIs: https://deb.mariadb.org/{mdb_ver}/{distro}\nSuites: {codename}\nComponents: main\nArchitectures: {arch}\nSigned-By: {keyring}\n"
         );
         if !dry_run {
             fetch_dearmor_key(
@@ -316,4 +327,26 @@ fn download_raw_key(url: &str, dest: &Path) -> Result<()> {
         let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o644));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sync_upstream_repos_uses_configured_mariadb_lts() {
+        let os = OsRelease {
+            distro: Distro::Ubuntu,
+            version_id: "24.04".to_string(),
+            codename: "noble".to_string(),
+            apt_arch: "amd64".to_string(),
+        };
+        let sources = sync_upstream_repos(&os, "nginx_org", "mainline", "12.3", true).unwrap();
+        let mdb = sources
+            .iter()
+            .find(|(p, _)| p.ends_with("awxops-mariadb.sources"))
+            .unwrap();
+        assert!(mdb.1.contains("https://deb.mariadb.org/12.3/ubuntu"));
+        assert!(sync_upstream_repos(&os, "nginx_org", "mainline", "12.3/bad", true).is_err());
+    }
 }

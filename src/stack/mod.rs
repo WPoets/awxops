@@ -290,12 +290,7 @@ fn install_stack(
         packages.push("nginx".to_string());
     }
     if want_php {
-        for ext in [
-            "fpm", "cli", "common", "curl", "gd", "imagick", "intl", "mbstring", "mysql", "redis",
-            "xml", "zip", "bcmath", "opcache",
-        ] {
-            packages.push(format!("php{php_ver}-{ext}"));
-        }
+        packages.extend(php_packages_for_version(&php_ver));
     } else if want_composer && !Path::new("/usr/bin/php").exists() {
         packages.push(format!("php{php_ver}-cli"));
     }
@@ -393,7 +388,13 @@ fn install_stack(
 
     // 2. Sync upstream deb822 APT repos & install selected packages
     if !packages.is_empty() {
-        sync_upstream_repos(&os, &cfg.nginx.repo, &cfg.nginx.branch, false)?;
+        sync_upstream_repos(
+            &os,
+            &cfg.nginx.repo,
+            &cfg.nginx.branch,
+            &cfg.mariadb.version,
+            false,
+        )?;
         apt_update()?;
         let pkg_refs: Vec<&str> = packages.iter().map(|s| s.as_str()).collect();
         apt_install(&pkg_refs)?;
@@ -699,12 +700,7 @@ fn upgrade_stack(
             apt_pkgs.push("nginx".to_string());
         }
         if flags.php || flags.php83 || flags.php84 || flags.php85 {
-            for ext in [
-                "fpm", "cli", "common", "curl", "gd", "imagick", "intl", "mbstring", "mysql",
-                "redis", "xml", "zip", "bcmath", "opcache",
-            ] {
-                apt_pkgs.push(format!("php{php_ver}-{ext}"));
-            }
+            apt_pkgs.extend(php_packages_for_version(&php_ver));
         }
         if flags.mysql {
             apt_pkgs.push("mariadb-server".to_string());
@@ -1513,6 +1509,24 @@ $config = array(
     Ok(())
 }
 
+fn php_packages_for_version(php_ver: &str) -> Vec<String> {
+    let mut exts = vec![
+        "fpm", "cli", "common", "curl", "gd", "imagick", "intl", "mbstring", "mysql", "redis",
+        "xml", "zip", "bcmath",
+    ];
+    // PHP 8.5+ bundles OPcache directly in core (no standalone php8.5-opcache package).
+    let is_8_5_or_newer = php_ver
+        .split_once('.')
+        .and_then(|(maj, min)| Some((maj.parse::<u32>().ok()?, min.parse::<u32>().ok()?)))
+        .is_some_and(|(maj, min)| maj > 8 || (maj == 8 && min >= 5));
+    if !is_8_5_or_newer {
+        exts.push("opcache");
+    }
+    exts.into_iter()
+        .map(|ext| format!("php{php_ver}-{ext}"))
+        .collect()
+}
+
 fn selected_php_version(flags: &StackComponentFlags, cfg: &AwxConfig) -> String {
     if flags.php83 {
         "8.3".to_string()
@@ -1522,5 +1536,22 @@ fn selected_php_version(flags: &StackComponentFlags, cfg: &AwxConfig) -> String 
         "8.5".to_string()
     } else {
         cfg.php.default_version.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_php_packages_for_version_skips_opcache_on_8_5() {
+        let p84 = php_packages_for_version("8.4");
+        assert!(p84.contains(&"php8.4-fpm".to_string()));
+        assert!(p84.contains(&"php8.4-opcache".to_string()));
+
+        let p85 = php_packages_for_version("8.5");
+        assert!(p85.contains(&"php8.5-fpm".to_string()));
+        assert!(p85.contains(&"php8.5-redis".to_string()));
+        assert!(!p85.contains(&"php8.5-opcache".to_string()));
     }
 }

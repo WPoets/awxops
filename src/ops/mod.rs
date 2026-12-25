@@ -53,7 +53,13 @@ pub fn handle_maintenance(
 
     if args.sync_repos {
         let os = detect_os_release()?;
-        let sources = sync_upstream_repos(&os, &cfg.nginx.repo, &cfg.nginx.branch, global.dry_run)?;
+        let sources = sync_upstream_repos(
+            &os,
+            &cfg.nginx.repo,
+            &cfg.nginx.branch,
+            &cfg.mariadb.version,
+            global.dry_run,
+        )?;
         if global.dry_run {
             let steps: Vec<_> = sources
                 .iter()

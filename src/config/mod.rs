@@ -25,14 +25,28 @@ pub struct AwxConfig {
     pub wordpress: WordPressConfig,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WordPressConfig {
     pub default_user: String,
     pub default_email: String,
     pub default_collection: String,
+    pub permalink_structure: String,
     pub wp_config: BTreeMap<String, toml::Value>,
     pub collections: BTreeMap<String, WpCollection>,
+}
+
+impl Default for WordPressConfig {
+    fn default() -> Self {
+        Self {
+            default_user: String::new(),
+            default_email: String::new(),
+            default_collection: String::new(),
+            permalink_structure: "/%postname%/".to_string(),
+            wp_config: BTreeMap::new(),
+            collections: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -393,6 +407,11 @@ REDIS_PORT = 0
         assert_eq!(parsed.ssl.ca, def.ssl.ca);
         assert_eq!(parsed.monitor.interval_secs, def.monitor.interval_secs);
         assert_eq!(parsed.alerts.cooldown_secs, def.alerts.cooldown_secs);
+        assert_eq!(parsed.wordpress.permalink_structure, "/%postname%/");
+        assert_eq!(
+            parsed.wordpress.permalink_structure,
+            def.wordpress.permalink_structure
+        );
         assert!(parsed.wordpress.default_collection.is_empty());
     }
 }

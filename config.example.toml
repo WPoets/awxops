@@ -79,6 +79,8 @@ to = ""
 # If left empty, `awxops site create` requires --user and --email (or prompts interactively on a TTY).
 default_user = ""
 default_email = ""
+# Default WordPress permalink structure for new sites (set to "" to keep WordPress Plain default)
+permalink_structure = "/%postname%/"
 # Opt-in only by default. Set to "default" (or any collection name/URL/path)
 # to auto-apply a plugin & theme bundle on every `awxops site create`.
 # Alternatively, pass `--collection=default` per site.

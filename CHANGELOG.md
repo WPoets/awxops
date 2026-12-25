@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.16] - 2026-12-25
+
+### What Changed
+- **Default pretty permalinks (`/%postname%/`) on new WordPress sites**: Added `[wordpress].permalink_structure` (defaulting to `"/%postname%/"`, overridable in [`config.example.toml`](config.example.toml)) and updated `site create` to run `wp rewrite structure` + `wp rewrite flush` automatically (plus `wp rewrite flush` at the end of `apply_collection_to_site`) so `/wp-json/` REST & MCP OAuth routes work out of the box.
+
 ## [v0.1.15] - 2026-12-25
 
 ### What Changed

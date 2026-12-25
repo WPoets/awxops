@@ -675,6 +675,27 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         let arg_refs: Vec<&str> = install_args.iter().map(|s| s.as_str()).collect();
         run_as_user(user_for_wp, &env, "wp", &arg_refs)?;
 
+        let permalink = cfg.wordpress.permalink_structure.trim();
+        if !permalink.is_empty() {
+            let _ = run_as_user(
+                user_for_wp,
+                &env,
+                "wp",
+                &[
+                    "rewrite",
+                    "structure",
+                    permalink,
+                    &format!("--path={webroot}"),
+                ],
+            );
+            let _ = run_as_user(
+                user_for_wp,
+                &env,
+                "wp",
+                &["rewrite", "flush", &format!("--path={webroot}")],
+            );
+        }
+
         // Install & activate Redis Object Cache on every WP site
         let _ = run_as_user(
             user_for_wp,
@@ -2288,6 +2309,7 @@ pub fn apply_collection_to_site(
         }
     }
 
+    let _ = run_as_user(user, &env, "wp", &["rewrite", "flush", &path_flag]);
     enforce_webroot_permissions(Path::new(&site.webroot), user)?;
 
     if !errors.is_empty() {

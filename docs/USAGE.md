@@ -151,6 +151,7 @@ sudo awxops collection apply default example.com        # or --all-sites
    plugins = [
      "https://github.com/WPoets/awesome-xp/releases/latest",
      "wordpress-seo",
+     "wordpress-importer",
      "https://wordpress.org/plugins/wp-mail-smtp/",
      "https://example.com/downloads/pro-plugin.zip",
    ]

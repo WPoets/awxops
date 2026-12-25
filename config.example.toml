@@ -112,6 +112,11 @@ default_collection = ""
 # inactive_plugins = ["query-monitor"]
 # themes = ["https://github.com/WPoets/monomyth-fse/releases/latest"]
 # activate_theme = "monomyth-fse"
+# # WordPress export (WXR) files: https:// URLs or absolute paths, imported in this order.
+# # Run on `site create`; on existing sites only with --with-imports.
+# imports = ["https://example.com/starter/content.xml"]
+# # Extra capabilities granted to the site's admin user
+# admin_caps = ["develop_for_awesomeui"]
 # [wordpress.collections.agency.wp_config]
 # SITE_URL = "{dynamic_site_url}"
 # HOME_URL = "{dynamic_site_url}"

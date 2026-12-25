@@ -156,4 +156,8 @@ pub struct SiteMutateFlags {
     /// Skip applying [wordpress].default_collection on site create
     #[arg(long)]
     pub no_collection: bool,
+
+    /// On `site update --collection`, also run the collection's XML `imports` (always run on create)
+    #[arg(long)]
+    pub with_imports: bool,
 }

@@ -26,6 +26,12 @@ pub enum CollectionSubcommand {
         domain: Option<String>,
         #[arg(long)]
         all_sites: bool,
+        /// Also import the collection's `imports` XML files (skipped by default on existing sites)
+        #[arg(long)]
+        with_imports: bool,
+        /// Administrator login that receives `admin_caps` (needed only if it cannot be inferred)
+        #[arg(long, value_name = "LOGIN")]
+        user: Option<String>,
     },
 }
 
@@ -52,6 +58,14 @@ pub struct CollectionAddArgs {
     /// Theme slug to activate after installing
     #[arg(long)]
     pub activate_theme: Option<String>,
+
+    /// Comma-separated WXR .xml HTTPS URLs or absolute paths to import, in order
+    #[arg(long, value_delimiter = ',')]
+    pub imports: Vec<String>,
+
+    /// Comma-separated capabilities to grant to the site's admin user
+    #[arg(long, value_delimiter = ',')]
+    pub admin_caps: Vec<String>,
 
     /// Remove default hello/akismet plugins when applying
     #[arg(long)]

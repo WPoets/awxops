@@ -59,6 +59,10 @@ pub struct WpCollection {
     pub inactive_plugins: Vec<String>,
     pub themes: Vec<String>,
     pub activate_theme: Option<String>,
+    /// WXR XML files (HTTPS URL or absolute local path) imported in order
+    pub imports: Vec<String>,
+    /// Extra capabilities granted to the site's admin user
+    pub admin_caps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,6 +353,8 @@ plugins = ["redis-cache", "seo-by-rank-math"]
 inactive_plugins = ["query-monitor"]
 themes = ["kadence"]
 activate_theme = "kadence"
+imports = ["https://example.com/a.xml", "/srv/b.xml"]
+admin_caps = ["develop_for_awesomeui"]
 
 [wordpress.collections.agency.wp_config]
 SITE_URL = "{site_url}"
@@ -380,6 +386,8 @@ REDIS_PORT = 0
         assert_eq!(col.inactive_plugins, vec!["query-monitor"]);
         assert_eq!(col.themes, vec!["kadence"]);
         assert_eq!(col.activate_theme.as_deref(), Some("kadence"));
+        assert_eq!(col.imports, vec!["https://example.com/a.xml", "/srv/b.xml"]);
+        assert_eq!(col.admin_caps, vec!["develop_for_awesomeui"]);
         assert_eq!(
             col.wp_config.get("SITE_URL").and_then(|v| v.as_str()),
             Some("{site_url}")

@@ -158,6 +158,14 @@ sudo awxops collection apply default example.com        # or --all-sites
    themes = ["https://github.com/WPoets/monomyth-fse/releases/latest"]
    activate_theme = "monomyth-fse"
 
+   # Optional: WordPress export (WXR) files, imported in this order
+   imports = [
+     "https://example.com/starter/post-types.xml",
+     "https://example.com/starter/content.xml",
+   ]
+   # Optional: extra capabilities for the site's admin user
+   admin_caps = ["develop_for_awesomeui"]
+
    [wp_config]
    SITE_URL = "{dynamic_site_url}"
    HOME_URL = "{dynamic_site_url}"
@@ -183,6 +191,20 @@ sudo awxops collection apply default example.com        # or --all-sites
    sudo awxops site create autosite.com --wpfc -le          # uses default_collection when set
    sudo awxops site create plain.com --wpfc --no-collection  # opt out when default_collection is set
    ```
+
+#### XML Imports & Admin Capabilities
+`imports` takes `https://` URLs or absolute file paths. Local files must be readable by the site's Linux user. The `wordpress-importer` plugin must be in the collection's `plugins` (or already active).
+
+- **When imports run**: always on `site create`. On existing sites they are skipped unless you pass `--with-imports`:
+  ```bash
+  sudo awxops collection apply agency example.com --with-imports
+  sudo awxops site update example.com --collection=agency --with-imports
+  ```
+- **Order matters**: files are imported one at a time after plugins and themes are active, and the site's Redis database is flushed after each file. List files that register post types before files that contain items of those types. Items whose post type is not registered are skipped and reported as a warning.
+- **Running imports again**: the importer skips posts whose title, date, and type already exist. Posts whose title or date was edited, and navigation menu items, can be duplicated.
+- **Authors**: author data in the file is ignored, so imported posts have no author assigned.
+
+`admin_caps` is applied every time the collection is applied. On `site create` it goes to the new admin user. On existing sites it goes to `--user=<login>` if given, otherwise to the only administrator, otherwise to `[wordpress].default_user`. If none of these identifies one administrator, the step fails and asks for `--user`.
 
 To download the canonical documented config or default collection from GitHub Releases manually:
 ```bash

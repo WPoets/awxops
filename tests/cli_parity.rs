@@ -332,6 +332,64 @@ fn dry_run_tune_profiles_and_cache_valid() {
 }
 
 #[test]
+fn dry_run_collection_imports_and_admin_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("starter.toml");
+    std::fs::write(
+        &path,
+        "imports = [\"https://example.com/one.xml\", \"https://example.com/two.xml\"]\n\
+         admin_caps = [\"develop_for_awesomeui\"]\n",
+    )
+    .unwrap();
+    let create = |collection: &std::path::Path| {
+        awxops()
+            .args([
+                "site",
+                "create",
+                "imports.example.com",
+                "--wpfc",
+                "--user=wpoetsops",
+                "--email=ops@example.com",
+                &format!("--collection={}", collection.display()),
+                "--dry-run",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let out = create(&path);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let commands: Vec<&str> = v["data"]["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["command"].as_str())
+        .collect();
+    let pos = |needle: &str| commands.iter().position(|c| c.contains(needle)).unwrap();
+    assert!(pos("develop_for_awesomeui") < pos("one.xml"));
+    assert!(pos("one.xml") < pos("two.xml"));
+
+    // Plain-http imports are rejected before the site is created
+    std::fs::write(&path, "imports = [\"http://example.com/one.xml\"]\n").unwrap();
+    assert_eq!(create(&path).status.code(), Some(2));
+
+    // --with-imports is meaningless without a collection
+    awxops()
+        .args([
+            "site",
+            "update",
+            "imports.example.com",
+            "--with-imports",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .code(2);
+}
+
+#[test]
 fn collection_list_and_show_builtin_default() {
     let list_out = awxops()
         .args(["collection", "list", "--json"])

@@ -511,6 +511,9 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             steps.push(crate::util::output::PlanStep::Run {
                 command: format!("apply WordPress collection '{spec}' to {}", flags.domain),
             });
+            if let Some(ref col) = resolved_collection {
+                steps.extend(collection_extra_steps(col, &flags.domain, true));
+            }
         }
         out.print_dry_run(&steps);
         return Ok(());
@@ -786,7 +789,11 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     // 6. Apply WordPress plugin/theme collection or global [wordpress.wp_config] constants
     if is_wp && !flags.vhostonly {
         if let Some(ref col) = resolved_collection {
-            apply_collection_to_site(&inserted, &cfg, col, out)?;
+            let opts = CollectionApplyOpts {
+                run_imports: true,
+                admin_user: wp_admin_user.as_deref(),
+            };
+            apply_collection_to_site(&inserted, &cfg, col, &opts, out)?;
         } else if !cfg.wordpress.wp_config.is_empty() {
             let user_for_wp = inserted.linux_user.as_deref().unwrap_or("www-data");
             let tmp_dir = format!("/var/www/{}/tmp", inserted.domain);
@@ -824,6 +831,11 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
 
 fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     check_eol_php_site(&flags)?;
+    if flags.with_imports && flags.collection.is_none() {
+        return Err(AwxError::InvalidArgs(
+            "--with-imports requires --collection=<name|path|url>".to_string(),
+        ));
+    }
     if !global.dry_run {
         require_root()?;
     }
@@ -940,6 +952,14 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             steps.push(crate::util::output::PlanStep::Run {
                 command: format!("apply WordPress collection '{spec}' to {}", flags.domain),
             });
+            if !spec.starts_with("http://") && !spec.starts_with("https://") {
+                let col = resolve_collection(spec, &cfg)?;
+                steps.extend(collection_extra_steps(
+                    &col,
+                    &flags.domain,
+                    flags.with_imports,
+                ));
+            }
         }
         out.print_dry_run(&steps);
         return Ok(());
@@ -960,7 +980,11 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             ));
         }
         let col = resolve_collection(spec, &cfg)?;
-        apply_collection_to_site(&site, &cfg, &col, out)?;
+        let opts = CollectionApplyOpts {
+            run_imports: flags.with_imports,
+            admin_user: flags.user.as_deref(),
+        };
+        apply_collection_to_site(&site, &cfg, &col, &opts, out)?;
     }
 
     if global.json {
@@ -1896,7 +1920,15 @@ pub fn handle_collection(
             name,
             domain,
             all_sites,
-        } => collection_apply(&name, domain, all_sites, global, out),
+            with_imports,
+            user,
+        } => {
+            let opts = CollectionApplyOpts {
+                run_imports: with_imports,
+                admin_user: user.as_deref(),
+            };
+            collection_apply(&name, domain, all_sites, &opts, global, out)
+        }
     }
 }
 
@@ -1915,7 +1947,40 @@ fn validate_collection_name(name: &str) -> Result<()> {
 
 const BUILTIN_DEFAULT_COLLECTION: &str = include_str!("../../collections/default.toml");
 
+/// Load a collection by name, path, or URL and reject invalid `imports` / `admin_caps`
+/// up front, before any site is created or changed.
 pub fn resolve_collection(spec: &str, cfg: &AwxConfig) -> Result<WpCollection> {
+    let col = load_collection(spec, cfg)?;
+    validate_collection(&col)?;
+    Ok(col)
+}
+
+fn validate_collection(col: &WpCollection) -> Result<()> {
+    for src in &col.imports {
+        // Local files are read by the site's own user, never root, so a shared collection
+        // cannot be used to expose root-only files to a site.
+        if !src.starts_with("https://") && !src.starts_with('/') {
+            return Err(AwxError::InvalidArgs(format!(
+                "Invalid import '{src}'; use an https:// URL or an absolute file path"
+            )));
+        }
+    }
+    for cap in &col.admin_caps {
+        if cap.is_empty()
+            || cap.starts_with('-')
+            || !cap
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(AwxError::InvalidArgs(format!(
+                "Invalid admin capability '{cap}'; use [a-zA-Z0-9_-]"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn load_collection(spec: &str, cfg: &AwxConfig) -> Result<WpCollection> {
     if spec.starts_with("http://") || spec.starts_with("https://") {
         let out = Command::new("curl")
             .args(["-fsSL", spec])
@@ -2004,14 +2069,16 @@ fn collection_list(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
                 ""
             };
             out.info(format!(
-                "{}{} ({}): plugins={}, inactive={}, themes={}, activate_theme={}",
+                "{}{} ({}): plugins={}, inactive={}, themes={}, activate_theme={}, imports={}, admin_caps={}",
                 name,
                 def,
                 source,
                 col.plugins.len(),
                 col.inactive_plugins.len(),
                 col.themes.len(),
-                col.activate_theme.as_deref().unwrap_or("-")
+                col.activate_theme.as_deref().unwrap_or("-"),
+                col.imports.len(),
+                col.admin_caps.len()
             ));
         }
     }
@@ -2053,8 +2120,11 @@ fn collection_add(
             inactive_plugins: args.inactive_plugins,
             themes: args.themes,
             activate_theme: args.activate_theme,
+            imports: args.imports,
+            admin_caps: args.admin_caps,
         }
     };
+    validate_collection(&col)?;
 
     let dest = PathBuf::from(format!("{COLLECTIONS_DIR}/{}.toml", args.name));
     let content = toml::to_string_pretty(&col)
@@ -2139,6 +2209,7 @@ fn collection_apply(
     name: &str,
     domain: Option<String>,
     all_sites: bool,
+    opts: &CollectionApplyOpts,
     global: &GlobalOpts,
     out: &mut OutputContext,
 ) -> Result<()> {
@@ -2174,8 +2245,12 @@ fn collection_apply(
     if global.dry_run {
         let steps: Vec<_> = targets
             .iter()
-            .map(|s| crate::util::output::PlanStep::Run {
-                command: format!("apply collection '{name}' to {}", s.domain),
+            .flat_map(|s| {
+                let mut steps = vec![crate::util::output::PlanStep::Run {
+                    command: format!("apply collection '{name}' to {}", s.domain),
+                }];
+                steps.extend(collection_extra_steps(&col, &s.domain, opts.run_imports));
+                steps
             })
             .collect();
         out.print_dry_run(&steps);
@@ -2184,14 +2259,15 @@ fn collection_apply(
 
     let mut applied = Vec::new();
     for site in &targets {
-        apply_collection_to_site(site, &cfg, &col, out)?;
+        apply_collection_to_site(site, &cfg, &col, opts, out)?;
         applied.push(site.domain.clone());
     }
 
     if global.json {
         out.print_json_ok(&serde_json::json!({
             "collection": name,
-            "applied_sites": applied
+            "applied_sites": applied,
+            "with_imports": opts.run_imports
         }));
     } else {
         out.info(format!(
@@ -2202,10 +2278,44 @@ fn collection_apply(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+pub struct CollectionApplyOpts<'a> {
+    /// Run the collection's XML `imports` (always on create, opt-in on existing sites)
+    pub run_imports: bool,
+    /// Administrator login that receives `admin_caps`; inferred when `None`
+    pub admin_user: Option<&'a str>,
+}
+
+/// Dry-run steps for a collection's `admin_caps` and `imports`.
+fn collection_extra_steps(
+    col: &WpCollection,
+    domain: &str,
+    run_imports: bool,
+) -> Vec<crate::util::output::PlanStep> {
+    let mut steps = Vec::new();
+    if !col.admin_caps.is_empty() {
+        steps.push(crate::util::output::PlanStep::Run {
+            command: format!(
+                "grant admin capabilities on {domain}: {}",
+                col.admin_caps.join(", ")
+            ),
+        });
+    }
+    if run_imports {
+        for src in &col.imports {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: format!("import {src} into {domain} and flush its Redis database"),
+            });
+        }
+    }
+    steps
+}
+
 pub fn apply_collection_to_site(
     site: &SiteRecord,
     cfg: &AwxConfig,
     col: &WpCollection,
+    opts: &CollectionApplyOpts,
     out: &mut OutputContext,
 ) -> Result<()> {
     let user = site.linux_user.as_deref().unwrap_or("www-data");
@@ -2309,6 +2419,55 @@ pub fn apply_collection_to_site(
         }
     }
 
+    if !col.admin_caps.is_empty() {
+        let res = grant_admin_caps(
+            &col.admin_caps,
+            opts.admin_user,
+            &cfg.wordpress.default_user,
+            user,
+            &env,
+            &path_flag,
+        );
+        if let Err(e) = res {
+            out.warn(format!("Failed admin_caps on {}: {e}", site.domain));
+            errors.push("admin_caps".to_string());
+        }
+    }
+
+    // Imports run last (plugins/themes register the post types they need) and one process
+    // per file, so an earlier file can register post types used by a later one.
+    if opts.run_imports {
+        if !col.imports.is_empty() && !Path::new(&wp_tmp_dir).is_dir() {
+            ensure_site_tmp_permissions(Path::new(&site_base), user)?;
+        }
+        let total = col.imports.len();
+        for (i, src) in col.imports.iter().enumerate() {
+            out.info(format!(
+                "Importing {src} into {} ({}/{total})...",
+                site.domain,
+                i + 1
+            ));
+            match import_wxr(src, i, &wp_tmp_dir, user, &env, &path_flag) {
+                Ok(failures) => {
+                    if let Some(msg) = failures.describe() {
+                        out.warn(format!("Import '{src}' on {}: {msg}", site.domain));
+                    }
+                }
+                Err(e) => {
+                    out.warn(format!("Failed import '{src}' on {}: {e}", site.domain));
+                    errors.push(format!("import:{src}"));
+                }
+            }
+            flush_site_object_cache(site, user, &env, &path_flag);
+        }
+    } else if !col.imports.is_empty() {
+        out.info(format!(
+            "Skipped {} XML import(s) on {}; pass --with-imports to run them.",
+            col.imports.len(),
+            site.domain
+        ));
+    }
+
     let _ = run_as_user(user, &env, "wp", &["rewrite", "flush", &path_flag]);
     enforce_webroot_permissions(Path::new(&site.webroot), user)?;
 
@@ -2317,6 +2476,231 @@ pub fn apply_collection_to_site(
             cmd: format!("apply collection on {}", site.domain),
             detail: format!("Failed items: {}", errors.join(", ")),
         });
+    }
+    Ok(())
+}
+
+/// Items the WordPress Importer dropped. It only prints these and still exits 0.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ImportFailures {
+    invalid_post_types: std::collections::BTreeMap<String, usize>,
+    other: usize,
+}
+
+impl ImportFailures {
+    fn parse(stdout: &str) -> Self {
+        let mut failures = Self::default();
+        for line in stdout.split('\n').flat_map(|l| l.split("<br />")) {
+            if !line.contains("Failed to import ") {
+                continue;
+            }
+            match line.rsplit_once("Invalid post type ") {
+                Some((_, post_type)) => {
+                    *failures
+                        .invalid_post_types
+                        .entry(post_type.trim().to_string())
+                        .or_default() += 1;
+                }
+                None => failures.other += 1,
+            }
+        }
+        failures
+    }
+
+    fn describe(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.invalid_post_types.is_empty() {
+            let types: Vec<String> = self
+                .invalid_post_types
+                .iter()
+                .map(|(t, n)| format!("{t} ({n})"))
+                .collect();
+            parts.push(format!(
+                "items skipped because their post type is not registered: {} \
+                 (check plugins and the order of `imports`)",
+                types.join(", ")
+            ));
+        }
+        if self.other > 0 {
+            parts.push(format!("{} other item(s) failed to import", self.other));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+/// Import one WXR file with `wp import` as the site's own user.
+fn import_wxr(
+    src: &str,
+    index: usize,
+    wp_tmp_dir: &str,
+    user: &str,
+    env: &[(&str, &str)],
+    path_flag: &str,
+) -> Result<ImportFailures> {
+    let is_url = src.starts_with("https://");
+    let file = if is_url {
+        format!("{wp_tmp_dir}/import-{}-{index}.xml", std::process::id())
+    } else {
+        src.to_string()
+    };
+
+    let result = (|| {
+        if is_url {
+            let args = [
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--retry",
+                "2",
+                "--connect-timeout",
+                "20",
+                "-o",
+                file.as_str(),
+                src,
+            ];
+            retry_on_transient(|| run_as_user(user, env, "curl", &args).map(|_| ()))?;
+        } else if run_as_user(user, env, "test", &["-r", src]).is_err() {
+            return Err(AwxError::NotFound(format!(
+                "'{src}' does not exist or is not readable by site user '{user}'"
+            )));
+        }
+        run_as_user(
+            user,
+            env,
+            "wp",
+            &["import", &file, "--authors=skip", path_flag],
+        )
+    })();
+    if is_url {
+        let _ = run_as_user(user, env, "rm", &["-f", &file]);
+    }
+
+    let stdout = String::from_utf8_lossy(&result?.stdout).into_owned();
+    // The importer can abort on a malformed file with exit code 0; only this line means it finished.
+    if !stdout.contains("Success: Finished importing") {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: format!("wp import {src}"),
+            detail: "Importer stopped before finishing; is this a valid WordPress export (WXR) file?"
+                .to_string(),
+        });
+    }
+    Ok(ImportFailures::parse(&stdout))
+}
+
+/// Flush the site's own Redis database and WordPress object cache.
+fn flush_site_object_cache(
+    site: &SiteRecord,
+    user: &str,
+    env: &[(&str, &str)],
+    path_flag: &str,
+) {
+    if let Some(rdb) = site.redis_db {
+        // `.output()` keeps redis-cli's "OK" out of `--json` stdout
+        let _ = Command::new("redis-cli")
+            .args([
+                "-s",
+                "/run/redis/redis-server.sock",
+                "-n",
+                &rdb.to_string(),
+                "FLUSHDB",
+            ])
+            .output();
+    }
+    let _ = run_as_user(user, env, "wp", &["cache", "flush", path_flag]);
+}
+
+/// Pick the administrator that receives `admin_caps`: the requested login, else the only
+/// administrator, else `[wordpress].default_user`. Never guesses between several.
+fn select_admin_user(
+    admins: &serde_json::Value,
+    requested: Option<&str>,
+    default_user: &str,
+) -> Result<String> {
+    let admins: Vec<(String, &str)> = admins
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = match &row["ID"] {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        _ => return None,
+                    };
+                    Some((id, row["user_login"].as_str()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let find = |login: &str| {
+        admins
+            .iter()
+            .find(|(_, l)| l.eq_ignore_ascii_case(login))
+            .map(|(id, _)| id.clone())
+    };
+
+    if let Some(login) = requested {
+        return find(login)
+            .ok_or_else(|| AwxError::NotFound(format!("'{login}' is not an administrator")));
+    }
+    if let [(id, _)] = admins.as_slice() {
+        return Ok(id.clone());
+    }
+    find(default_user.trim()).ok_or_else(|| {
+        let logins: Vec<&str> = admins.iter().map(|(_, l)| *l).collect();
+        AwxError::InvalidArgs(if logins.is_empty() {
+            "No administrator found".to_string()
+        } else {
+            format!(
+                "Several administrators ({}); choose one with --user=<login>",
+                logins.join(", ")
+            )
+        })
+    })
+}
+
+fn grant_admin_caps(
+    caps: &[String],
+    requested: Option<&str>,
+    default_user: &str,
+    user: &str,
+    env: &[(&str, &str)],
+    path_flag: &str,
+) -> Result<()> {
+    let listed = run_as_user(
+        user,
+        env,
+        "wp",
+        &[
+            "user",
+            "list",
+            "--role=administrator",
+            "--fields=ID,user_login",
+            "--format=json",
+            path_flag,
+            "--skip-plugins",
+            "--skip-themes",
+        ],
+    )?;
+    let admins: serde_json::Value = serde_json::from_slice(&listed.stdout)
+        .map_err(|e| AwxError::Runtime(format!("Parse `wp user list` output: {e}")))?;
+    let id = select_admin_user(&admins, requested, default_user)?;
+    for cap in caps {
+        run_as_user(
+            user,
+            env,
+            "wp",
+            &[
+                "user",
+                "add-cap",
+                &id,
+                cap,
+                path_flag,
+                "--skip-plugins",
+                "--skip-themes",
+            ],
+        )?;
     }
     Ok(())
 }
@@ -2975,6 +3359,8 @@ mod tests {
             inactive_plugins: vec!["query-monitor".to_string()],
             themes: vec!["kadence".to_string()],
             activate_theme: Some("kadence".to_string()),
+            imports: vec!["https://example.com/starter.xml".to_string()],
+            admin_caps: vec!["develop_for_awesomeui".to_string()],
         };
         let encoded = toml::to_string_pretty(&col).unwrap();
         fs::write(&col_path, encoded).unwrap();
@@ -2984,6 +3370,65 @@ mod tests {
         assert_eq!(loaded.plugins, vec!["wordfence", "wp-mail-smtp"]);
         assert_eq!(loaded.activate_theme.as_deref(), Some("kadence"));
         assert!(loaded.remove_default_plugins);
+        assert_eq!(loaded.imports, vec!["https://example.com/starter.xml"]);
+        assert_eq!(loaded.admin_caps, vec!["develop_for_awesomeui"]);
+    }
+
+    #[test]
+    fn test_collection_rejects_unsafe_imports_and_caps() {
+        let with = |imports: &[&str], caps: &[&str]| WpCollection {
+            imports: imports.iter().map(|s| s.to_string()).collect(),
+            admin_caps: caps.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(validate_collection(&with(
+            &["https://example.com/a.xml", "/srv/seed/b.xml"],
+            &["develop_for_awesomeui", "edit-things"]
+        ))
+        .is_ok());
+        for bad in ["http://example.com/a.xml", "a.xml", "--skip=x", ""] {
+            assert!(validate_collection(&with(&[bad], &[])).is_err(), "{bad}");
+        }
+        for bad in ["", "--force", "a b", "x;id"] {
+            assert!(validate_collection(&with(&[], &[bad])).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_import_failures_parsing() {
+        let clean = "Starting the import process...\n-- Imported post as post_id #5\n\
+                     Success: Finished importing from 'a.xml' file.\n";
+        assert_eq!(ImportFailures::parse(clean).describe(), None);
+
+        let partial = "Failed to import &#8220;Nav&#8221;: Invalid post type m_skin<br />\
+                       Failed to import &#8220;Form&#8221;: Invalid post type m_skin<br />\n\
+                       Failed to import &#8220;Core&#8221;: Invalid post type c_skin<br />\n\
+                       Failed to import Media &#8220;logo&#8221;<br />\n\
+                       Success: Finished importing from 'a.xml' file.\n";
+        let failures = ImportFailures::parse(partial);
+        assert_eq!(failures.invalid_post_types["m_skin"], 2);
+        assert_eq!(failures.invalid_post_types["c_skin"], 1);
+        assert_eq!(failures.other, 1);
+        let msg = failures.describe().unwrap();
+        assert!(msg.contains("c_skin (1), m_skin (2)"));
+        assert!(msg.contains("1 other item(s)"));
+    }
+
+    #[test]
+    fn test_select_admin_user() {
+        let one = serde_json::json!([{ "ID": 1, "user_login": "ops" }]);
+        let two = serde_json::json!([
+            { "ID": 1, "user_login": "ops" },
+            { "ID": "7", "user_login": "client" }
+        ]);
+        assert_eq!(select_admin_user(&one, None, "").unwrap(), "1");
+        assert_eq!(select_admin_user(&two, Some("client"), "ops").unwrap(), "7");
+        assert_eq!(select_admin_user(&two, None, "ops").unwrap(), "1");
+        // Never guess between administrators, and never fall back from an explicit login
+        let err = select_admin_user(&two, None, "").unwrap_err().to_string();
+        assert!(err.contains("ops, client") && err.contains("--user"));
+        assert!(select_admin_user(&two, Some("editor"), "ops").is_err());
+        assert!(select_admin_user(&serde_json::json!([]), None, "ops").is_err());
     }
 
     #[test]

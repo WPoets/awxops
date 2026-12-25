@@ -2,6 +2,12 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.17] - 2026-12-25
+
+### What Changed
+- **XML content imports in collections (`imports`)**: Collections can list WordPress export (WXR) files as `https://` URLs or absolute paths. They are imported in order with `wp import --authors=skip` as the site's Linux user, with the site's Redis database flushed after each file. Imports run on `site create`; on existing sites they run only with `--with-imports` (`collection apply` and `site update --collection`). Items skipped because their post type is not registered are reported as warnings.
+- **Admin capabilities in collections (`admin_caps`)**: Grants extra capabilities (e.g. `develop_for_awesomeui`) to the site's admin user. On existing sites with several administrators, choose one with `--user=<login>` or `[wordpress].default_user`.
+
 ## [v0.1.16] - 2026-12-25
 
 ### What Changed

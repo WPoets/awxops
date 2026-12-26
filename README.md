@@ -126,7 +126,7 @@ sudo awxops import --from-wordops --ssh root@<wordops-server> --dry-run
 sudo awxops import --from-wordops --ssh root@<wordops-server> --site example.com
 ```
 
-The WordOps server is only read, so its sites stay live until you switch DNS. This feature is new: start with one unimportant site, and read [Migrating from WordOps](docs/USAGE.md#39-migrating-from-wordops) first.
+The import logs in with a password or an [SSH key](docs/USAGE.md#step-1-let-the-new-server-log-in-to-the-wordops-server). The WordOps server is only read, so its sites stay live until you switch DNS. This feature is new: start with one unimportant site, and read [Migrating from WordOps](docs/USAGE.md#39-migrating-from-wordops) first.
 
 ## Design commitments
 

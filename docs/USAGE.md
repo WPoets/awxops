@@ -366,10 +366,32 @@ This feature is new in v0.1.21. Start with one unimportant site and check it bef
 
 To keep using the same machine or IP address, migrate to a temporary awxops server, switch DNS to it, reinstall the original server with a clean OS and awxops, then move the sites back by hand.
 
+The examples use `203.0.113.10` as the WordOps server's address.
+
+#### Step 1: Let the new server log in to the WordOps server
+The import needs a password or an SSH key. If root can log in to the WordOps server with a password, skip to step 2: the import asks for it once. If you get `Permission denied`, set up a key.
+
+1. **On the new server**, create a key and show its public half:
+   ```bash
+   sudo mkdir -p -m 700 /root/.ssh
+   sudo ssh-keygen -t ed25519 -f /root/.ssh/wordops_migrate -N "" -C awxops-migrate
+   sudo cat /root/.ssh/wordops_migrate.pub
+   ```
+2. **On the WordOps server**, as root, add the line it printed. Use `>>`: a single `>` erases your existing keys and can lock you out.
+   ```bash
+   mkdir -p -m 700 /root/.ssh
+   echo 'PASTE-THE-PUBLIC-KEY-LINE-HERE' >> /root/.ssh/authorized_keys
+   chmod 600 /root/.ssh/authorized_keys
+   ```
+3. **On the new server**, add `--ssh-key /root/.ssh/wordops_migrate` to every `awxops import` command below. With `sudo`, SSH looks for keys in `/root/.ssh`, so keys in your own user's folder or on your laptop are not used.
+
+The first connection asks you to confirm the WordOps server's fingerprint; type `yes` if it is the right server.
+
+#### Step 2: Copy the sites
 ```bash
 # On the new server
 sudo awxops stack install --yes
-sudo awxops import --from-wordops --ssh root@203.0.113.10 --dry-run              # List what would be copied
+sudo awxops import --from-wordops --ssh root@203.0.113.10 --dry-run              # Test the login and list what would be copied
 sudo awxops import --from-wordops --ssh root@203.0.113.10 --site example.com     # Start with one site
 sudo awxops import --from-wordops --ssh root@203.0.113.10                        # Then the rest
 ```
@@ -378,20 +400,26 @@ sudo awxops import --from-wordops --ssh root@203.0.113.10                       
 | :--- | :--- |
 | `--site <domain>` | Copy only this site (repeatable) |
 | `--php=<8.3\|8.4\|8.5>` | PHP version for sites whose own version isn't installed here. Needed for PHP 8.2 and older, which awxops doesn't support |
-| `--ssh-port`, `--ssh-key` | Connection settings. Password logins work too. A user other than root needs `sudo` without a password |
+| `--ssh-key <path>` | Private key from step 1. Not needed for password logins |
+| `--ssh-port <port>` | If the WordOps server's SSH isn't on port 22 |
+| `--ssh <user>@<host>` | A user other than root works only if they can use `sudo` without a password |
 | `--force` | Continue when the sites need more PHP workers than the server's RAM allows |
 
-Then, for each site:
+#### Step 3: Test and switch each site
 1. **Test it** by pointing the domain at the new server in your own hosts file. The copied certificate already works there.
 2. **Switch DNS.** Posts, orders and uploads added on the old server after the copy are not included. To copy a site again, run `sudo awxops site delete <domain>` **on the new server**, then import it again.
 3. **Start scheduled tasks**: `sudo awxops cron resume <domain>`. WP-Cron is paused until then, so emails and renewals don't run on both servers. Until you switch, avoid working in the copy's WP Admin on shops: plugins such as WooCommerce can also run scheduled tasks from there.
 
-**Not copied:**
+#### Step 4: Remove the key
+When every site is moved, delete the `awxops-migrate` line from `/root/.ssh/authorized_keys` on the WordOps server, because that key gives full root access to it. Then, on the new server: `sudo rm /root/.ssh/wordops_migrate /root/.ssh/wordops_migrate.pub`.
+
+#### What isn't copied
 - Multisite, proxy and alias sites, and sites whose database is on another server. They are listed as skipped.
 - Custom Nginx rules, including access restrictions, are saved to `/var/www/<domain>/conf/wordops/` but not active. Move the ones you need to `conf/nginx/`.
 - System cron jobs, email settings, and server-wide changes.
 
-If a site fails, it is removed again from the new server and the others continue. Sites already on the new server are skipped, so the command can be run again.
+#### If a site fails
+It is removed again from the new server and the others continue. Sites already on the new server are skipped, so the command can be run again.
 
 ---
 

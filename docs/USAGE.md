@@ -422,6 +422,24 @@ sudo awxops import --from-wordops --ssh root@203.0.113.10 --php=8.4             
 
 Only the copy on the new server uses PHP 8.4. Sites whose own version is installed on the new server keep it. The import doesn't check that a site's plugins, theme and custom code work on the newer version, so test each copy before you switch DNS.
 
+#### Redis settings in `wp-config.php`
+The import points each WordPress site at Redis on the new server, which uses a Unix socket instead of `127.0.0.1:6379`. If `wp-config.php` has Awesome Enterprise's own Redis settings, they are updated too:
+
+| Setting | New value |
+| :--- | :--- |
+| `REDIS_HOST` | `/run/redis/redis-server.sock` |
+| `REDIS_PORT` | `0` |
+| `REDIS_DATABASE_GLOBAL_CACHE`, `REDIS_DATABASE_SESSION_CACHE`, `REDIS_LOGGING_DB`, and `redis_db` in `CONNECTIONS` | The site's own Redis database number |
+
+If `CONNECTIONS` uses several different `redis_db` numbers, they are kept, because connections that share a number can load each other's cached code. The import lists them. Each must be between 1 and 63 and not used by another site on the server: check a site's number with `sudo awxops wp <domain> config get WP_REDIS_DATABASE`. New sites take the lowest free number, so choose from the top, such as 63.
+
+v0.1.22 and earlier didn't update `REDIS_HOST` and `REDIS_PORT`. To fix a site copied with them, run this on the new server:
+```bash
+sudo awxops wp example.com config set REDIS_HOST /run/redis/redis-server.sock --type=constant
+sudo awxops wp example.com config set REDIS_PORT 0 --raw --type=constant
+```
+Then check the `redis_db` numbers in `CONNECTIONS`. If they are all the same, change them to the number shown by `sudo awxops wp example.com config get WP_REDIS_DATABASE`. Otherwise follow the rule above.
+
 #### Step 3: Test and switch each site
 1. **Test it** by pointing the domain at the new server in your own hosts file. The copied certificate already works there.
 2. **Switch DNS.** Posts, orders and uploads added on the old server after the copy are not included. To copy a site again, run `sudo awxops site delete <domain>` **on the new server**, then import it again.

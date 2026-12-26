@@ -517,7 +517,14 @@ fn fill_site(
 
     // Before the other files: WordPress without a config would show the public installer
     if is_wp {
-        install_wp_config(remote, wo, &site, &user)?;
+        let kept = install_wp_config(remote, wo, &site, &user)?;
+        if !kept.is_empty() {
+            let kept: Vec<String> = kept.iter().map(|n| n.to_string()).collect();
+            notes.push(format!(
+                "CONNECTIONS in its wp-config.php uses several redis_db numbers ({}), which were kept. Change any that is over 63 or used by another site here",
+                kept.join(", ")
+            ));
+        }
     } else if site.site_type == "html" {
         // The placeholder page from `site create`
         let _ = fs::remove_file(Path::new(&site.webroot).join("index.html"));
@@ -616,7 +623,14 @@ fn fill_site(
 }
 
 /// WordOps keeps `wp-config.php` one level above the webroot; awxops keeps it inside.
-fn install_wp_config(remote: &Remote, wo: &WoSite, site: &SiteRecord, user: &str) -> Result<()> {
+///
+/// Returns the `redis_db` numbers that were kept because the site uses more than one.
+fn install_wp_config(
+    remote: &Remote,
+    wo: &WoSite,
+    site: &SiteRecord,
+    user: &str,
+) -> Result<BTreeSet<i64>> {
     // Same order as WordPress
     let config = match remote.read_file(&format!("{}/htdocs/wp-config.php", wo.path))? {
         Some(c) => c,
@@ -628,8 +642,16 @@ fn install_wp_config(remote: &Remote, wo: &WoSite, site: &SiteRecord, user: &str
     };
     let text = String::from_utf8(config)
         .map_err(|_| AwxError::Runtime("wp-config.php is not valid UTF-8".to_string()))?;
+    let (own_index, mut redis_dbs) = with_redis_db_numbers(&text, site.redis_db.unwrap_or(0));
+    // Cache keys don't name their connection, so connections kept apart must not share a database
+    let text = if redis_dbs.len() == 1 && site.redis_db.is_some() {
+        redis_dbs.clear();
+        own_index
+    } else {
+        text
+    };
     let temp_dir = format!("'/var/www/{}/tmp/wp'", wo.domain);
-    let constants = [
+    let mut constants = vec![
         ("DISABLE_WP_CRON", Some("true")),
         ("FS_CHMOD_DIR", Some("02750")),
         ("FS_CHMOD_FILE", Some("0640")),
@@ -639,6 +661,7 @@ fn install_wp_config(remote: &Remote, wo: &WoSite, site: &SiteRecord, user: &str
         // Redis has no password here
         ("WP_REDIS_PASSWORD", None),
     ];
+    constants.extend(awesome_redis_constants(&text));
     let wp = SiteWp::prepare(site)?;
     install_copied_wp_config(
         &with_wp_config_anchor(&text),
@@ -648,7 +671,53 @@ fn install_wp_config(remote: &Remote, wo: &WoSite, site: &SiteRecord, user: &str
         site,
         &wp,
         user,
-    )
+    )?;
+    Ok(redis_dbs)
+}
+
+/// Awesome Enterprise connects with its own constants. WordOps's Redis uses TCP, but here it only
+/// listens on a socket. Sites without them don't need them.
+fn awesome_redis_constants(text: &str) -> Vec<(&'static str, Option<&'static str>)> {
+    [
+        ("REDIS_HOST", "'/run/redis/redis-server.sock'"),
+        ("REDIS_PORT", "0"),
+    ]
+    .into_iter()
+    .filter(|(name, _)| {
+        // With the quotes, so that WP_REDIS_HOST doesn't match
+        text.contains(&format!("'{name}'")) || text.contains(&format!("\"{name}\""))
+    })
+    .map(|(name, value)| (name, Some(value)))
+    .collect()
+}
+
+/// Point every `'redis_db' => <number>` (Awesome Enterprise's `CONNECTIONS`) at the site's own
+/// Redis database: the old number may belong to another site here, or not exist.
+/// Also returns the old numbers.
+fn with_redis_db_numbers(text: &str, index: i64) -> (String, BTreeSet<i64>) {
+    let mut old = BTreeSet::new();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("redis_db") {
+        let (before, after) = rest.split_at(pos + "redis_db".len());
+        out.push_str(before);
+        rest = after;
+        let value = after
+            .strip_prefix(['\'', '"'])
+            .and_then(|s| s.trim_start().strip_prefix("=>"))
+            .map(|s| s.trim_start().trim_start_matches(['\'', '"']));
+        if let Some(value) = value {
+            let digits = value.len() - value.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if let Ok(number) = value[..digits].parse() {
+                old.insert(number);
+                out.push_str(&after[..after.len() - value.len()]);
+                out.push_str(&index.to_string());
+                rest = &value[digits..];
+            }
+        }
+    }
+    out.push_str(rest);
+    (out, old)
 }
 
 /// WP-CLI adds constants above the "stop editing" comment, and fails if someone removed it.
@@ -1051,6 +1120,34 @@ mod tests {
         let fixed = with_wp_config_anchor(bare);
         assert!(fixed.contains(&format!("{WP_CONFIG_ANCHOR}\nrequire_once")));
         assert_eq!(with_wp_config_anchor(&fixed), fixed);
+    }
+
+    #[test]
+    fn awesome_redis_constants_are_set_only_when_defined() {
+        let config = "define('REDIS_HOST', '127.0.0.1');\ndefine( \"REDIS_PORT\", '6379' );\n";
+        assert_eq!(
+            awesome_redis_constants(config),
+            [
+                ("REDIS_HOST", Some("'/run/redis/redis-server.sock'")),
+                ("REDIS_PORT", Some("0")),
+            ]
+        );
+        assert!(awesome_redis_constants("define('WP_REDIS_HOST', '127.0.0.1');").is_empty());
+    }
+
+    #[test]
+    fn redis_db_numbers_point_at_the_new_site() {
+        assert_eq!(
+            with_redis_db_numbers(
+                "array('a'=>array('redis_db'=>89), \"redis_db\" => '5', 'redis_db'=>MY_DB, 'redis_db_x'=>4)",
+                7
+            ),
+            (
+                "array('a'=>array('redis_db'=>7), \"redis_db\" => '7', 'redis_db'=>MY_DB, 'redis_db_x'=>4)"
+                    .to_string(),
+                BTreeSet::from([5, 89])
+            )
+        );
     }
 
     #[test]

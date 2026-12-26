@@ -1416,7 +1416,11 @@ fn install_copied_wp_config(
         if let Some(redis_db) = dst.redis_db {
             let index = redis_db.to_string();
             set_raw("WP_REDIS_DATABASE", &index)?;
-            for name in ["REDIS_DATABASE_GLOBAL_CACHE", "REDIS_DATABASE_SESSION_CACHE"] {
+            for name in [
+                "REDIS_DATABASE_GLOBAL_CACHE",
+                "REDIS_DATABASE_SESSION_CACHE",
+                "REDIS_LOGGING_DB",
+            ] {
                 if wp.run(&["config", "has", name, &file_flag]).is_ok() {
                     set_raw(name, &index)?;
                 }

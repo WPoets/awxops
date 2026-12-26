@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.23] - 2026-12-26
+
+### What Changed
+- **Fixed Redis settings on Awesome Enterprise sites copied from WordOps**: `import --from-wordops` left `REDIS_HOST` and `REDIS_PORT` in `wp-config.php` at the old server's values, usually `127.0.0.1` and `6379`, where awxops's Redis doesn't listen. They now point at its socket. `REDIS_LOGGING_DB` and `redis_db` in `CONNECTIONS` now use the site's own Redis database. If `CONNECTIONS` uses several different numbers, they are kept and listed for you to check. To fix a site you already copied, see [Redis settings](https://github.com/WPoets/awxops/blob/main/docs/USAGE.md#redis-settings-in-wp-configphp).
+
 ## [v0.1.22] - 2026-12-26
 
 ### What Changed

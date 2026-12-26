@@ -185,28 +185,31 @@ pub fn sync_upstream_repos(
         let _ = fs::remove_file(format!("{SOURCES_DIR}/awxops-nginx.sources"));
     }
 
-    // 2. PHP (ondrej PPA on Ubuntu / sury on Debian)
+    // 2. PHP (ondrej PPA on Ubuntu 22.04/24.04, sury on Debian and Ubuntu 26.04)
     {
         let keyring = format!("{KEYRINGS_DIR}/awxops-php.gpg");
         let sources_path = format!("{SOURCES_DIR}/awxops-php.sources");
-        let (uri, key_url) = match os.distro {
-            Distro::Ubuntu => (
+        // The PPA's "resolute" suite exists but is empty; the same maintainer publishes 26.04 on sury.
+        let use_ppa = os.distro == Distro::Ubuntu && os.codename != "resolute";
+        let (uri, key_url) = if use_ppa {
+            (
                 "https://ppa.launchpadcontent.net/ondrej/php/ubuntu",
                 "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xB8DC7E53946656EFBCE4C1DD71DAEAAB4AD4CAB6",
-            ),
-            Distro::Debian => (
+            )
+        } else {
+            (
                 "https://packages.sury.org/php",
                 "https://packages.sury.org/php/apt.gpg",
-            ),
+            )
         };
         let content = format!(
             "Types: deb\nURIs: {uri}\nSuites: {codename}\nComponents: main\nArchitectures: {arch}\nSigned-By: {keyring}\n"
         );
         if !dry_run {
-            if os.distro == Distro::Debian {
-                download_raw_key(key_url, Path::new(&keyring))?;
-            } else {
+            if use_ppa {
                 fetch_dearmor_key(key_url, Path::new(&keyring))?;
+            } else {
+                download_raw_key(key_url, Path::new(&keyring))?;
             }
             atomic_write_file(Path::new(&sources_path), content.as_bytes(), 0o644)?;
         }
@@ -348,5 +351,29 @@ mod tests {
             .unwrap();
         assert!(mdb.1.contains("https://deb.mariadb.org/12.3/ubuntu"));
         assert!(sync_upstream_repos(&os, "nginx_org", "mainline", "12.3/bad", true).is_err());
+    }
+
+    #[test]
+    fn php_repo_has_packages_for_each_release() {
+        for (distro, version_id, codename, uri) in [
+            (Distro::Ubuntu, "22.04", "jammy", "https://ppa.launchpadcontent.net/ondrej/php/ubuntu"),
+            (Distro::Ubuntu, "24.04", "noble", "https://ppa.launchpadcontent.net/ondrej/php/ubuntu"),
+            (Distro::Ubuntu, "26.04", "resolute", "https://packages.sury.org/php"),
+            (Distro::Debian, "13", "trixie", "https://packages.sury.org/php"),
+        ] {
+            let os = OsRelease {
+                distro,
+                version_id: version_id.to_string(),
+                codename: codename.to_string(),
+                apt_arch: "amd64".to_string(),
+            };
+            let sources = sync_upstream_repos(&os, "nginx_org", "mainline", "12.3", true).unwrap();
+            let php = &sources
+                .iter()
+                .find(|(p, _)| p.ends_with("awxops-php.sources"))
+                .unwrap()
+                .1;
+            assert!(php.contains(&format!("URIs: {uri}\nSuites: {codename}\n")), "{php}");
+        }
     }
 }

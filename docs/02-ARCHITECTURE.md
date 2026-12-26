@@ -304,7 +304,7 @@ to = ""
 
 - **Release check:** `awxops` reads `ID`, `VERSION_ID` and `VERSION_CODENAME` from `/etc/os-release`. Any other release fails preflight with exit `4`.
 - **Behaviour comes from detection, not the release name.** Nginx features come from `nginx -v` / `nginx -V` (1.25+ gets `http2 on`; QUIC lines only when `http_v3_module` is built in), PHP and MariaDB features from their reported versions. A new release then mostly needs a CI entry, not code.
-- **APT sources:** upstream repos (`nginx.org`, `packages.sury.org` / Ondřej PPA, `deb.mariadb.org`, `packages.redis.io`) are written as deb822 `/etc/apt/sources.list.d/awxops-<name>.sources` files with `Signed-By:` keyrings in `/etc/apt/keyrings/`, on every release. `apt-key` is never used. The suite is the detected codename.
+- **APT sources:** upstream repos (`nginx.org`, Ondřej PPA on Ubuntu 22.04/24.04 or `packages.sury.org` on Ubuntu 26.04 and Debian, `deb.mariadb.org`, `packages.redis.io`) are written as deb822 `/etc/apt/sources.list.d/awxops-<name>.sources` files with `Signed-By:` keyrings in `/etc/apt/keyrings/`, on every release. `apt-key` is never used. The suite is the detected codename.
 - **Debian 13 `/tmp`:** files in `/tmp` use RAM, which matters on 1 GB. PHP already uses each site's on-disk `tmp/` (03 §3.2), and `awxops` keeps its own temporary work (staging, backups, downloads) under `/var/lib/awxops` and `/var/tmp`. It leaves the `/tmp` mount alone, but `awxops info --ram` reports `/tmp` usage so it isn't invisible.
 - **Release upgrades:** after an in-place upgrade (for example Debian 12 → 13), `awxops maintenance --sync-repos` rewrites the upstream sources for the new codename, and `awxops sync` re-renders configs that depend on detected versions.
 

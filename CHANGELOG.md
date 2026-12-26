@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.22] - 2026-12-26
+
+### What Changed
+- **Fixed `stack install` failing on Ubuntu 26.04** with `Unable to locate package php8.4-fpm`: The PHP repository awxops used has no packages for 26.04. It now uses `packages.sury.org`, from the same maintainer, on that release. Run `sudo awxops stack install --yes` again after upgrading. If you added `packages.sury.org` to `/etc/apt/sources.list.d/` yourself, remove that file first, or apt reports conflicting keys.
+
 ## [v0.1.21] - 2026-12-26
 
 ### What Changed

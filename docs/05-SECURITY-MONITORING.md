@@ -23,7 +23,7 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
 ### Layer 3: OS & Site Isolation
 - Each site created with `--pool=isolated` runs under its own unprivileged Linux user (`awx_<slug>`), preventing cross-site file read/write via PHP.
 - `wp-config.php` forced to `0600` (`awx_<slug>:awx_<slug>`; under `--pool=shared`, owned by the shared pool's user).
-- Site directories are `2750` (setgid), so files PHP creates inherit group `www-data` and stay readable by Nginx.
+- Site files belong to `awx_<slug>:awx_<slug>` (`2750`/`0640`). Nginx reads them because `www-data` is a member of each site's group; other site users are not.
 - `php_admin_value[open_basedir]` restricts PHP file access to `/var/www/<domain>/htdocs:/var/www/<domain>/tmp:/usr/share/php`. Shared `/tmp` is excluded; sessions, uploads and temp files use the per-site `tmp/` dir.
 - `disable_functions` blocks the common shell-execution functions (`exec,passthru,shell_exec,system,popen,proc_open,pcntl_exec,show_source`). It is set per pool, so one site can be relaxed alone, and WP-CLI is unaffected (it uses the CLI `php.ini`). Treat it as a speed bump: the per-site Linux user is the real boundary.
 

@@ -165,9 +165,9 @@ MariaDB and Redis have no config syntax check. Their changes skip step 3, restar
 ### 4.3 Site Isolation Model (SpinupWP-Inspired + 1 GB Friendly)
 - **Isolated Mode (`--pool=isolated`, default for 1–3 sites)**:
   - Each site gets a dedicated unprivileged Linux user `awx_<slug>` (e.g., `awx_example_com`) with no login shell (`/usr/sbin/nologin`).
-  - Site webroot `/var/www/<domain>/htdocs` is owned by `awx_<slug>:www-data` (`2750` dirs, `0640` files; `wp-config.php` `0600` owned by `awx_<slug>`).
-  - The setgid bit on directories makes files that PHP creates (uploads, plugin updates, cache files) inherit group `www-data`, so Nginx can still serve them. `wp-config.php` also sets `FS_CHMOD_DIR = 02750` and `FS_CHMOD_FILE = 0640` so WordPress's own writes use the same modes.
-  - Nginx (`www-data`) can read static assets via group `www-data` (`rx`), while PHP executes strictly as `awx_<slug>` via `/run/php/php<ver>-fpm-<slug>.sock` (`0660`, `awx_<slug>:www-data`).
+  - Site webroot `/var/www/<domain>/htdocs` is owned by `awx_<slug>:awx_<slug>` (`2750` dirs, `0640` files; `wp-config.php` `0600` owned by `awx_<slug>`).
+  - `www-data` is a member of each site's private group, so Nginx can read whatever PHP, WP Admin or WP-CLI creates there. Setgid on `www-data`-owned directories is not enough: WordPress `chmod`s every directory it creates, and Linux drops setgid when the caller isn't in the directory's group. Site users are not in each other's groups.
+  - Nginx (`www-data`) can read static assets via the site's group (`rx`), while PHP executes strictly as `awx_<slug>` via `/run/php/php<ver>-fpm-<slug>.sock` (`0660`, `awx_<slug>:www-data`).
   - Cross-site lateral compromise (a hacked plugin on Site A reading Site B's `wp-config.php` DB password) is blocked at the OS UID level. The one exception is Redis: all sites share one instance, so a compromised site can read other sites' cached objects (see 06 §3.6).
   - Every WP-CLI call `awxops` makes (install, plugin setup, cron, checksums) runs as `awx_<slug>` via `runuser`. `awxops` never passes `--allow-root`.
   - All pools of one PHP version share one PHP-FPM master and one OPcache. `opcache.validate_permission = 1` stops a pool from running cached scripts it couldn't read itself, and a blocked `opcache.restrict_api` stops any site from listing or resetting the cache ([03](03-CONFIGS-1GB.md) §3.1).

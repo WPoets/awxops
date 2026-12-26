@@ -10,6 +10,7 @@ mod site;
 mod stack;
 mod templates;
 mod util;
+mod wp;
 
 use std::process::ExitCode;
 
@@ -89,5 +90,7 @@ fn dispatch(cli: Cli, out: &mut OutputContext) -> error::Result<()> {
         Commands::Import(args) => site::handle_import(args, g, out),
         Commands::SelfUpdate(args) => ops::handle_self_update(args, g, out),
         Commands::Collection(args) => site::handle_collection(args, g, out),
+        Commands::Wp(args) => wp::handle_wp(args, g, out),
+        Commands::Update(args) => wp::handle_update(args, g, out),
     }
 }

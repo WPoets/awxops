@@ -11,9 +11,10 @@ pub fn random_password(len: usize) -> String {
         b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#%^&*-_=+";
     let mut rng = OsRng;
     (0..len)
-        .map(|_| {
-            let idx = rng.gen_range(0..CHARSET.len());
-            CHARSET[idx] as char
+        .map(|i| {
+            // Start with a letter or digit: tools such as WP-CLI read a leading `-` as a flag
+            let max = if i == 0 { 62 } else { CHARSET.len() };
+            CHARSET[rng.gen_range(0..max)] as char
         })
         .collect()
 }

@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,7 +15,7 @@ use crate::cli::maintenance::MaintenanceArgs;
 use crate::cli::{GlobalOpts, SelfUpdateArgs};
 use crate::config::profile::{compute_profile, detect_hardware, ProfileName, ScalingOptions};
 use crate::config::AwxConfig;
-use crate::db::StateDb;
+use crate::db::{SiteRecord, StateDb};
 use crate::error::{AwxError, Result};
 use crate::os::apt::{apt_upgrade, sync_upstream_repos};
 use crate::os::release::detect_os_release;
@@ -241,6 +242,86 @@ pub fn handle_log(args: LogArgs, global: &GlobalOpts, out: &mut OutputContext) -
     Ok(())
 }
 
+/// Archive a site's `htdocs` and a fresh database dump into `/var/www/<domain>/backups`.
+/// `label` is appended to the file name. Returns the archive path.
+pub fn backup_site(db: &StateDb, site: &SiteRecord, dest: &str, label: &str) -> Result<String> {
+    let site_base = PathBuf::from(format!("/var/www/{}", site.domain));
+    let backup_dir = site_base.join("backups");
+    fs::create_dir_all(&backup_dir)?;
+    // Archives hold wp-config.php and the database: keep other local users out
+    fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700))?;
+
+    let stem = format!(
+        "{}-{}{label}",
+        site.slug,
+        Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    let archive = backup_dir.join(format!("{stem}.tar.zst"));
+    let sql_name = format!("{stem}.sql");
+    let sql_tmp = backup_dir.join(&sql_name);
+
+    let res = write_backup(&site_base, site.db_name.as_deref(), &archive, &sql_name);
+    let _ = fs::remove_file(&sql_tmp);
+    if let Err(e) = res {
+        let _ = fs::remove_file(&archive);
+        return Err(e);
+    }
+
+    let size_bytes = fs::metadata(&archive).map(|m| m.len() as i64).unwrap_or(0);
+    let loc = archive.display().to_string();
+    db.insert_backup(Some(site.id), dest, &loc, size_bytes)?;
+    Ok(loc)
+}
+
+fn write_backup(
+    site_base: &Path,
+    db_name: Option<&str>,
+    archive: &Path,
+    sql_name: &str,
+) -> Result<()> {
+    let sql_rel = format!("backups/{sql_name}");
+    let mut members = vec!["htdocs"];
+    if let Some(db_name) = db_name {
+        // Straight to disk: a dump can be larger than a small VPS's RAM
+        let dump = Command::new("nice")
+            .args([
+                "-n",
+                "19",
+                "ionice",
+                "-c3",
+                "mariadb-dump",
+                "--single-transaction",
+                db_name,
+            ])
+            .stdout(fs::File::create(site_base.join(&sql_rel))?)
+            .output()?;
+        if !dump.status.success() {
+            return Err(AwxError::ExternalCommandFailed {
+                cmd: format!("mariadb-dump {db_name}"),
+                detail: String::from_utf8_lossy(&dump.stderr).trim().to_string(),
+            });
+        }
+        members.push(&sql_rel);
+    }
+
+    // Only this run's dump is added from backups/, never earlier archives
+    let tar = Command::new("nice")
+        .args(["-n", "19", "ionice", "-c3", "tar", "--zstd", "-cf"])
+        .arg(archive)
+        .arg("-C")
+        .arg(site_base)
+        .args(&members)
+        .output()?;
+    // GNU tar exits 1 when a file changed while being read, which is normal on a live site
+    if !matches!(tar.status.code(), Some(0 | 1)) {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: format!("tar --zstd -cf {}", archive.display()),
+            detail: String::from_utf8_lossy(&tar.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     match args.command {
         BackupSubcommand::Create { domain, dest } => {
@@ -271,47 +352,8 @@ pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputCont
             }
 
             let mut created = Vec::new();
-            let ts = Utc::now().format("%Y%m%d-%H%M%S");
-            for s in targets {
-                let backup_dir = PathBuf::from(format!("/var/www/{}/backups", s.domain));
-                fs::create_dir_all(&backup_dir)?;
-                let archive = backup_dir.join(format!("{}-{ts}.tar.zst", s.slug));
-                let sql_tmp = backup_dir.join(format!("{}-{ts}.sql", s.slug));
-
-                if let Some(ref db_name) = s.db_name {
-                    let dump = Command::new("nice")
-                        .args(["-n", "19", "ionice", "-c3", "mariadb-dump", db_name])
-                        .output()?;
-                    if dump.status.success() {
-                        fs::write(&sql_tmp, &dump.stdout)?;
-                    }
-                }
-
-                let status = Command::new("nice")
-                    .args([
-                        "-n",
-                        "19",
-                        "ionice",
-                        "-c3",
-                        "tar",
-                        "--zstd",
-                        "-cf",
-                    ])
-                    .arg(&archive)
-                    .args(["-C", &format!("/var/www/{}", s.domain), "htdocs", "backups"])
-                    .status()?;
-                let _ = fs::remove_file(&sql_tmp);
-                if !status.success() {
-                    return Err(AwxError::ExternalCommandFailed {
-                        cmd: "tar --zstd".to_string(),
-                        detail: format!("Backup failed for {}", s.domain),
-                    });
-                }
-
-                let size_bytes = fs::metadata(&archive).map(|m| m.len() as i64).unwrap_or(0);
-                let loc = archive.display().to_string();
-                db.insert_backup(Some(s.id), &dest, &loc, size_bytes)?;
-                created.push(loc);
+            for s in &targets {
+                created.push(backup_site(&db, s, &dest, "")?);
             }
 
             if global.json {

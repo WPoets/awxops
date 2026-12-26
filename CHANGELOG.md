@@ -2,6 +2,24 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.18] - 2026-12-26
+
+**After upgrading, run `sudo awxops secure --fix-perms` once** to convert existing sites.
+
+**If you have used `site clone` on a WordPress site, repair the original first** (see below).
+
+### What Changed
+- **Fixed `site clone` using the original's live database**: Clones kept the original's `wp-config.php`, so both sites shared one MariaDB database and one Redis database, and the original's stored URLs were rewritten to the clone's domain (often hidden by the Redis object cache until it was flushed). A clone now gets its own database, Redis index, temp directory and page-cache purge worker, and any failed step stops the command. To repair a site cloned with v0.1.17 or earlier:
+  1. `sudo awxops wp <original> search-replace <clone> <original> --all-tables-with-prefix --dry-run`. If it reports replacements, run it again without `--dry-run`, then `sudo awxops wp <original> cache flush`.
+  2. `sudo awxops site delete <clone>` and clone again. Anything edited on the old clone was saved in the original.
+- **`site clone` rejects sites it cannot clone safely**: Multisite, `--mysql`, proxy and alias sites are refused instead of silently becoming plain HTML sites. PHP, WP Rocket, Cache Enabler and WP Super Cache sites keep their type.
+- **Fixed Nginx 403 on plugin/theme assets after installs and updates**: Files unpacked by WP Admin or WP-CLI got the site user's private group, which Nginx could not read. (WordPress `chmod`s the directories it creates, and Linux then drops the setgid bit the old layout relied on.) `www-data` is now a member of each isolated site's group and site files are `user:user`, so new files are readable without a follow-up permission fix. Sites still cannot read each other's files.
+- **Added `awxops wp <domain> <command>`**: Runs any WP-CLI command as the site's Linux user with the right paths and temp directories. Plugin, theme and core changes also reload PHP-FPM and Nginx and purge that site's page cache.
+- **Added `awxops update [<domain> | --all-sites]`**: Backs up, updates plugins and themes (`--plugins`, `--themes`, `--core`, `--exclude`), verifies the installed versions, then reloads PHP-FPM and Nginx and purges the page cache. `--check` only lists updates. Keeps the newest 3 pre-update backups per site (`--keep-backups`, `--no-backup`).
+- **Fixed `backup create`**: Archives no longer include earlier backups (each one contained all previous ones), a failed database dump is now an error instead of being ignored, and `/var/www/<domain>/backups` is readable by root only.
+- **Fixed re-creating a deleted site**: The site's Linux group is removed along with its user.
+- **Fixed stray `OK` lines** from Redis and Fail2Ban in the output of `site create`, `site delete` and `clean`, which broke `--json`.
+
 ## [v0.1.17] - 2026-12-25
 
 ### What Changed

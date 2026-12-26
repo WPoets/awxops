@@ -13,6 +13,8 @@ pub mod site;
 pub mod ssl;
 pub mod stack;
 pub mod tune;
+pub mod update;
+pub mod wp;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -112,6 +114,12 @@ pub enum Commands {
 
     /// Manage standardized WordPress plugin & theme collections
     Collection(collection::CollectionArgs),
+
+    /// Run any WP-CLI command on a site as its own Linux user
+    Wp(wp::WpArgs),
+
+    /// Back up, then update WordPress plugins and themes (use `self-update` for awxops itself)
+    Update(update::UpdateArgs),
 }
 
 #[derive(Debug, Clone, Args)]

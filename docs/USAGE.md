@@ -121,7 +121,7 @@ awxops site show example.com
 sudo awxops site update example.com --wp --php84 --woo
 sudo awxops site disable example.com
 sudo awxops site enable example.com
-sudo awxops site clone example.com staging.example.com --staging
+sudo awxops site clone example.com staging.example.com --staging   # own database; WordPress (single site), PHP and HTML
 sudo awxops site delete example.com --no-prompt
 ```
 
@@ -213,7 +213,36 @@ sudo curl -fsSL https://github.com/WPoets/awxops/releases/latest/download/config
 sudo curl -fsSL https://github.com/WPoets/awxops/releases/latest/download/default.toml -o /etc/awxops/collections/default.toml
 ```
 
-### 3.4 Purge Caches
+### 3.4 Installing & Updating Plugins, Themes and Core
+Use WP Admin as usual, or either command below. Files always end up owned by the site's Linux user and readable by Nginx, so no permission fix is needed afterwards.
+
+**`awxops wp <domain> <command>`** runs any WP-CLI command as the site's user. After a plugin, theme or core change it also reloads PHP and Nginx and purges that site's page cache:
+```bash
+sudo awxops wp example.com plugin list --update=available
+sudo awxops wp example.com plugin install woocommerce --activate
+sudo awxops wp example.com plugin update woocommerce
+sudo awxops wp example.com plugin install https://example.com/plugin.zip --force   # install or replace from a zip
+sudo awxops wp example.com db export - > /root/example.sql                          # output goes to your shell
+```
+Everything after the domain is passed to WP-CLI, so put `awxops` options such as `--dry-run` before `wp`.
+
+**`awxops update`** backs up each site, updates plugins and themes, then reloads PHP and Nginx and purges the page cache. Sites with nothing to update are left alone, and a site whose backup fails is not updated:
+```bash
+sudo awxops update example.com --check                 # list available updates only
+sudo awxops update example.com                         # plugins + themes
+sudo awxops update example.com --exclude=woocommerce   # leave some out
+sudo awxops update --all-sites --plugins               # plugins on every WordPress site
+sudo awxops update example.com --core                  # WordPress core only (add --plugins --themes for everything)
+```
+Backups go to `/var/www/<domain>/backups/*-preupdate.tar.zst`. The newest 3 are kept (`--keep-backups=N`); backups made with `awxops backup create` are never deleted. Use `--no-backup` to skip.
+
+If WordPress no longer loads after an update, the command stops on that site and prints the `awxops backup restore` command that puts the old files back. Restoring does not import the database; its dump is unpacked to `/var/www/<domain>/backups/*.sql` in case you need it.
+
+Plugins installed from GitHub appear here only if they include their own updater. Otherwise re-apply their collection, or reinstall the release zip with `awxops wp <domain> plugin install <zip-url> --force`.
+
+> **Upgrading from v0.1.17 or earlier:** run `sudo awxops secure --fix-perms` once to convert existing sites.
+
+### 3.5 Purge Caches
 ```bash
 # Purge FastCGI page cache (all sites or one domain)
 sudo awxops clean --fastcgi
@@ -226,7 +255,7 @@ sudo awxops clean --redis example.com
 sudo awxops clean --all
 ```
 
-### 3.5 MariaDB Diagnostics & Optimization
+### 3.6 MariaDB Diagnostics & Optimization
 ```bash
 sudo awxops db tune                  # Analyze buffer pool hit ratio & tmp disk tables
 sudo awxops db tune --apply          # Apply hardware-scaled 99-awxops.cnf
@@ -234,7 +263,7 @@ sudo awxops db optimize example.com --convert-innodb --clean-transients
 sudo awxops db slowlog --lines=50
 ```
 
-### 3.6 Security Hardening & Monitoring
+### 3.7 Security Hardening & Monitoring
 ```bash
 # Harden SSH (writes /etc/ssh/sshd_config.d/00-awxops.conf after checking authorized_keys)
 sudo awxops secure --ssh
@@ -245,7 +274,7 @@ sudo awxops secure --wp-admin example.com --user=wpoetsops --pass='StrongPass!'
 # Run WordPress permissions, wp-config.php (0600), and core checksum audit
 sudo awxops secure --wp-audit example.com
 
-# Re-apply webroot (user:www-data 2750/0640), wp-config.php (0600), and tmp/wp + WP_TEMP_DIR permissions
+# Re-apply webroot (user:user 2750/0640), wp-config.php (0600), tmp/, and Nginx group access
 sudo awxops secure --fix-perms example.com   # or omit domain for all sites
 
 # Telemetry & alerting
@@ -255,7 +284,7 @@ sudo awxops monitor audit
 sudo awxops monitor test-alert
 ```
 
-### 3.7 Maintenance, Backups, SSL, Cron & Import
+### 3.8 Maintenance, Backups, SSL, Cron & Import
 ```bash
 sudo awxops maintenance --sync-repos          # Refresh upstream deb822 APT sources & keyrings
 sudo awxops maintenance --security-only       # Non-interactive security updates
@@ -278,6 +307,6 @@ sudo awxops import --from-wordops             # Import existing sites from /var/
 | `/etc/awxops/secrets/<slug>.toml` | Per-site MariaDB credentials (`0600`) |
 | `/etc/awxops/secrets/dns-<provider>.env` | DNS-01 provider API credentials (`0600`) |
 | `/var/lib/awxops/awxops.db` | SQLite inventory (`meta`, `sites`, `backups`, `alerts_log`) |
-| `/var/www/<domain>/htdocs/` | Site webroot (`2750` dirs, `0640` files, `0600` `wp-config.php`) |
+| `/var/www/<domain>/htdocs/` | Site webroot, owned by the site user (`2750` dirs, `0640` files, `0600` `wp-config.php`); Nginx reads it through the site's group |
 | `/var/www/<domain>/conf/nginx/*.conf` | User-preserved custom Nginx includes |
 | `/var/log/awxops/` | `awxops.log` and `monitor.log` |

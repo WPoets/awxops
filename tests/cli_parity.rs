@@ -496,3 +496,76 @@ fn dry_run_stack_install_php85_omits_opcache_package() {
         .as_str()
         .is_some_and(|c| c.contains("php8.5-fpm") && !c.contains("php8.5-opcache"))));
 }
+
+fn dry_run_commands(args: &[&str]) -> Vec<String> {
+    let out = awxops().args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["data"]["dry_run"], true);
+    v["data"]["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["command"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn wp_passes_flags_through_to_wp_cli() {
+    // Flags after the command belong to WP-CLI, even ones awxops also has
+    let plan = dry_run_commands(&[
+        "--dry-run",
+        "--json",
+        "wp",
+        "example.com",
+        "search-replace",
+        "a",
+        "b",
+        "--dry-run",
+        "--yes",
+        "--format=json",
+    ]);
+    assert_eq!(plan.len(), 1);
+    assert!(plan[0].contains("wp search-replace a b --dry-run --yes --format=json"));
+
+    awxops().args(["wp", "example.com"]).assert().code(2);
+}
+
+#[test]
+fn dry_run_update_plans() {
+    let plan = dry_run_commands(&["update", "example.com", "--dry-run", "--json"]).join("\n");
+    assert!(plan.contains("plugins, themes"));
+    assert!(!plan.contains("core"));
+    assert!(plan.contains("back up example.com"));
+    assert!(plan.contains("purge the page cache"));
+
+    let plan = dry_run_commands(&[
+        "update",
+        "--all-sites",
+        "--core",
+        "--no-backup",
+        "--dry-run",
+        "--json",
+    ])
+    .join("\n");
+    assert!(plan.contains("(core) on all WordPress sites"));
+    assert!(!plan.contains("back up"));
+
+    let plan = dry_run_commands(&["update", "example.com", "--check", "--dry-run", "--json"]);
+    assert_eq!(plan.len(), 1);
+
+    // A target is required, and only one kind of target
+    awxops().arg("update").assert().code(2);
+    awxops()
+        .args(["update", "example.com", "--all-sites"])
+        .assert()
+        .code(2);
+    awxops()
+        .args(["update", "example.com", "--keep-backups=0"])
+        .assert()
+        .code(2);
+}

@@ -15,7 +15,6 @@ pub fn disable_now(unit: &str) -> Result<()> {
     run_systemctl(&["disable", "--now", unit])
 }
 
-#[allow(dead_code)]
 pub fn reload(unit: &str) -> Result<()> {
     run_systemctl(&["reload", unit])
 }

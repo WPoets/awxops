@@ -15,7 +15,7 @@ use crate::db::StateDb;
 use crate::error::{AwxError, Result};
 use crate::os::firewall::{allow_backend_port_for_cidrs, run_ufw};
 use crate::os::release::detect_nginx_capabilities;
-use crate::os::systemd::{daemon_reload, is_active, is_enabled, restart};
+use crate::os::systemd::{daemon_reload, is_active, is_enabled, reload, restart};
 use crate::os::users::{
     enforce_webroot_permissions, ensure_site_tmp_permissions, require_root, run_as_user,
 };
@@ -185,7 +185,7 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
             };
             out.print_dry_run(&[PlanStep::Run {
                 command: format!(
-                    "enforce webroot (user:www-data 2750/0640), wp-config.php (0600), and tmp/wp (2750) permissions + WP_TEMP_DIR for {scope}"
+                    "add www-data to the site group, then enforce webroot (user:user 2750/0640), wp-config.php (0600), and tmp/ (0700) permissions + WP_TEMP_DIR for {scope}"
                 ),
             }]);
             return Ok(());
@@ -230,9 +230,14 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
                 );
             }
             actions.push(format!(
-                "Fixed webroot and tmp/wp permissions for {} (owner={}:www-data)",
+                "Fixed webroot and tmp permissions for {} (owner={})",
                 site.domain, user
             ));
+        }
+
+        // Nginx remembers "permission denied" for up to 60 s (open_file_cache_errors)
+        if is_active("nginx.service") {
+            reload("nginx.service")?;
         }
     }
 

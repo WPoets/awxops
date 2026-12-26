@@ -418,6 +418,12 @@ impl StateDb {
         Ok(())
     }
 
+    pub fn delete_backup(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM backups WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn list_backups(&self, site_id: Option<i64>) -> Result<Vec<BackupRecord>> {
         let mut out = Vec::new();
         if let Some(sid) = site_id {

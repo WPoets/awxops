@@ -19,7 +19,7 @@ use crate::config::{AwxConfig, WpCollection, CONFIG_PATH};
 use crate::db::{NewSite, SiteRecord, StateDb};
 use crate::error::{AwxError, Result};
 use crate::os::release::detect_nginx_capabilities;
-use crate::os::systemd::{daemon_reload, disable_now, enable_now};
+use crate::os::systemd::{daemon_reload, disable_now, enable_now, reload};
 use crate::os::users::{
     enforce_webroot_permissions, ensure_site_tmp_permissions, ensure_site_user, remove_site_user,
     require_root, run_as_user,
@@ -34,6 +34,7 @@ use crate::util::password::{
     validate_wp_email, validate_wp_username,
 };
 use crate::util::tx::{atomic_write_file, ConfigTransaction, ValidationTarget};
+use crate::wp::SiteWp;
 
 #[derive(Debug, Serialize)]
 pub struct SiteCreateOutput {
@@ -719,26 +720,8 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             &["redis", "enable", &format!("--path={webroot}")],
         );
 
-        // Install awxops-purge mu-plugin and systemd path unit on --wpfc
         if cache_type == "wpfc" {
-            let mu_dir = format!("{webroot}/wp-content/mu-plugins");
-            fs::create_dir_all(&mu_dir)?;
-            let mu_code = WpPurgeMuPluginTemplate {
-                domain: flags.domain.clone(),
-            }
-            .render()?;
-            atomic_write_file(
-                Path::new(&format!("{mu_dir}/awxops-purge.php")),
-                mu_code.as_bytes(),
-                0o640,
-            )?;
-            let queue_file = format!("{site_base}/tmp/purge.queue");
-            atomic_write_file(Path::new(&queue_file), b"", 0o640)?;
-            let _ = Command::new("chown")
-                .args([&format!("{user_for_wp}:{user_for_wp}"), &queue_file])
-                .status();
-            let _ = daemon_reload();
-            let _ = enable_now(&format!("awxops-purge@{}.path", flags.domain));
+            install_purge_worker(&flags.domain, &webroot, user_for_wp)?;
         }
 
         enforce_webroot_permissions(Path::new(&webroot), user_for_wp)?;
@@ -810,7 +793,7 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
 
     // Reload fail2ban so log globs pick up the new site's logs (03 §7.3)
     if Path::new("/etc/fail2ban").exists() {
-        let _ = Command::new("fail2ban-client").arg("reload").status();
+        let _ = Command::new("fail2ban-client").arg("reload").output();
     }
 
     let final_record = db.get_site_required(&flags.domain)?;
@@ -1034,7 +1017,7 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
                 &rdb.to_string(),
                 "FLUSHDB",
             ])
-            .status();
+            .output();
     }
 
     let _ = disable_now(&format!("awxops-purge@{}.path", site.domain));
@@ -1072,7 +1055,7 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
     let _ = reb_tx.commit();
 
     if Path::new("/etc/fail2ban").exists() {
-        let _ = Command::new("fail2ban-client").arg("reload").status();
+        let _ = Command::new("fail2ban-client").arg("reload").output();
     }
 
     if global.json {
@@ -1240,6 +1223,301 @@ fn site_cd(domain: &str, global: &GlobalOpts, out: &mut OutputContext) -> Result
     Ok(())
 }
 
+/// Install the awxops-purge mu-plugin and the systemd path unit that empties its queue.
+fn install_purge_worker(domain: &str, webroot: &str, user: &str) -> Result<()> {
+    let mu_dir = format!("{webroot}/wp-content/mu-plugins");
+    fs::create_dir_all(&mu_dir)?;
+    let mu_code = WpPurgeMuPluginTemplate {
+        domain: domain.to_string(),
+    }
+    .render()?;
+    atomic_write_file(
+        Path::new(&format!("{mu_dir}/awxops-purge.php")),
+        mu_code.as_bytes(),
+        0o640,
+    )?;
+    let queue_file = format!("/var/www/{domain}/tmp/purge.queue");
+    atomic_write_file(Path::new(&queue_file), b"", 0o640)?;
+    let _ = Command::new("chown")
+        .args([&format!("{user}:{user}"), &queue_file])
+        .status();
+    let _ = daemon_reload();
+    let _ = enable_now(&format!("awxops-purge@{domain}.path"));
+    Ok(())
+}
+
+/// `site create` flags that reproduce `src`, or an error for types that can't be cloned safely.
+fn clone_flags(src: &SiteRecord, target: &str) -> Result<SiteMutateFlags> {
+    let mut flags = SiteMutateFlags {
+        domain: target.to_string(),
+        pool: Some(src.pool_mode.clone()),
+        pm: Some(src.pm_mode.clone()),
+        woo: src.woo_profile,
+        vhostonly: true,
+        no_collection: true,
+        ..Default::default()
+    };
+    match (src.site_type.as_str(), src.cache_type.as_str()) {
+        ("html", _) => flags.html = true,
+        ("php", _) => flags.php = Some(String::new()),
+        ("wp", "none") => flags.wp = true,
+        ("wp", "wpfc" | "wpredis") => flags.wpfc = true,
+        ("wp", "wprocket") => flags.wprocket = true,
+        ("wp", "wpce") => flags.wpce = true,
+        ("wp", "wpsc") => flags.wpsc = true,
+        ("mysql", _) => {
+            return Err(AwxError::InvalidArgs(format!(
+                "Cannot clone '{}': awxops does not know where a custom PHP app keeps its database \
+                 settings, so the clone would keep using the original's database",
+                src.domain
+            )));
+        }
+        (t, c) => {
+            return Err(AwxError::InvalidArgs(format!(
+                "Cloning is not supported for site type '{t}' (cache '{c}')"
+            )));
+        }
+    }
+    match src.php_version.as_deref() {
+        Some("8.3") => flags.php83 = true,
+        Some("8.4") => flags.php84 = true,
+        Some("8.5") => flags.php85 = true,
+        _ => {}
+    }
+    Ok(flags)
+}
+
+/// Replace `<prefix><from>` with `<new_prefix><to>` where `from` is a complete host name.
+fn replace_host(text: &str, prefix: &str, from: &str, new_prefix: &str, to: &str) -> String {
+    let needle = format!("{prefix}{from}");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        out.push_str(&rest[..pos]);
+        if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+            out.push_str(&needle);
+        } else {
+            out.push_str(new_prefix);
+            out.push_str(to);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Point URLs, paths and Redis indexes in a copied `wp-config.php` at the clone.
+/// Database constants are set separately with `wp config set`.
+fn rewrite_cloned_wp_config(
+    text: &str,
+    src: &str,
+    dst: &str,
+    redis: Option<(i64, i64)>,
+) -> String {
+    let mut out = text.to_string();
+    for (prefix, new_prefix) in [
+        ("://www.", "://"),
+        ("://", "://"),
+        ("/var/www/", "/var/www/"),
+        ("'", "'"),
+        ("\"", "\""),
+    ] {
+        out = replace_host(&out, prefix, src, new_prefix, dst);
+    }
+    if let Some((from, to)) = redis {
+        // `CONNECTIONS` in the default collection: 'redis_db'=>N
+        for arrow in ["'redis_db'=>", "'redis_db' => "] {
+            out = replace_host(&out, arrow, &from.to_string(), arrow, &to.to_string());
+        }
+    }
+    out
+}
+
+/// Write the clone's `wp-config.php` with its own database, Redis index and paths.
+fn write_cloned_wp_config(src: &SiteRecord, dst: &SiteRecord, wp: &SiteWp, user: &str) -> Result<()> {
+    let secrets_path = format!("/etc/awxops/secrets/{}.toml", dst.slug);
+    let secrets: toml::Value = toml::from_str(&fs::read_to_string(&secrets_path)?)
+        .map_err(|e| AwxError::Runtime(format!("Cannot read {secrets_path}: {e}")))?;
+    let secret = |key: &str| {
+        secrets
+            .get(key)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AwxError::Runtime(format!("Missing {key} in {secrets_path}")))
+    };
+    let db_name = secret("db_name")?;
+
+    let original = fs::read_to_string(Path::new(&src.webroot).join("wp-config.php"))?;
+    let text = rewrite_cloned_wp_config(
+        &original,
+        &src.domain,
+        &dst.domain,
+        src.redis_db.zip(dst.redis_db),
+    );
+
+    // Edited outside the webroot: until it is complete it still names the original's database
+    let staged = format!("/var/www/{}/tmp/wp/clone-wp-config.php", dst.domain);
+    atomic_write_file(Path::new(&staged), text.as_bytes(), 0o600)?;
+    let _ = Command::new("chown")
+        .args([&format!("{user}:{user}"), &staged])
+        .status();
+    let file_flag = format!("--config-file={staged}");
+
+    let edit = || -> Result<Vec<u8>> {
+        for (name, value) in [
+            ("DB_NAME", db_name),
+            ("DB_USER", secret("db_user")?),
+            ("DB_PASSWORD", secret("db_pass")?),
+            ("DB_HOST", "localhost"),
+        ] {
+            wp.run(&["config", "set", name, value, "--type=constant", &file_flag])
+                // The error text includes the command, and so the password
+                .map_err(|_| AwxError::Runtime(format!("Could not set {name} in {staged}")))?;
+        }
+        if let Some(redis_db) = dst.redis_db {
+            let index = redis_db.to_string();
+            wp.run(&[
+                "config",
+                "set",
+                "WP_REDIS_DATABASE",
+                &index,
+                "--type=constant",
+                "--raw",
+                &file_flag,
+            ])?;
+            for name in ["REDIS_DATABASE_GLOBAL_CACHE", "REDIS_DATABASE_SESSION_CACHE"] {
+                if wp.run(&["config", "has", name, &file_flag]).is_ok() {
+                    wp.run(&[
+                        "config",
+                        "set",
+                        name,
+                        &index,
+                        "--type=constant",
+                        "--raw",
+                        &file_flag,
+                    ])?;
+                }
+            }
+        }
+        // Evaluates the file, so this also catches configs that set DB_NAME in another way
+        let actual = wp.run(&["config", "get", "DB_NAME", "--type=constant", &file_flag])?;
+        if actual.trim() != db_name {
+            return Err(AwxError::Runtime(format!(
+                "wp-config.php of {} sets its database in an unsupported way; the clone would use '{}'",
+                src.domain,
+                actual.trim()
+            )));
+        }
+        Ok(fs::read(&staged)?)
+    };
+    let edited = edit();
+    let _ = fs::remove_file(&staged);
+    atomic_write_file(&Path::new(&dst.webroot).join("wp-config.php"), &edited?, 0o600)
+}
+
+/// Copy one database into another, failing if either side fails.
+fn copy_database(from: &str, to: &str) -> Result<()> {
+    let failed = |cmd: String, detail: &str| AwxError::ExternalCommandFailed {
+        cmd,
+        detail: detail.to_string(),
+    };
+    let mut dump = Command::new("mariadb-dump")
+        .args(["--single-transaction", from])
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let stdout = dump
+        .stdout
+        .take()
+        .ok_or_else(|| failed(format!("mariadb-dump {from}"), "no output"))?;
+    let import = Command::new("mariadb").arg(to).stdin(stdout).output()?;
+    let dump_status = dump.wait()?;
+    if !import.status.success() {
+        return Err(failed(
+            format!("mariadb {to}"),
+            String::from_utf8_lossy(&import.stderr).trim(),
+        ));
+    }
+    if !dump_status.success() {
+        return Err(failed(
+            format!("mariadb-dump {from}"),
+            "the database could not be read",
+        ));
+    }
+    Ok(())
+}
+
+/// Copy everything in the webroot except `wp-config.php`, which is written separately.
+fn copy_webroot(src: &str, dst: &str) -> Result<()> {
+    let entries: Vec<PathBuf> = fs::read_dir(src)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|e| e.file_name() != "wp-config.php")
+        .map(|e| e.path())
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let cp = Command::new("cp")
+        .args(["-a", "-t", dst, "--"])
+        .args(&entries)
+        .output()?;
+    if !cp.status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: format!("cp -a {src} {dst}"),
+            detail: String::from_utf8_lossy(&cp.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Fill the freshly created WordPress site `dst` with a copy of `src`.
+///
+/// The database and `wp-config.php` go first: WordPress files without a config would show the
+/// public installer, and nothing may run while the config still names the original's database.
+fn clone_wordpress(src: &SiteRecord, dst: &SiteRecord, staging: bool) -> Result<()> {
+    let (Some(src_db), Some(dst_db)) = (&src.db_name, &dst.db_name) else {
+        return Err(AwxError::Runtime(format!(
+            "No database recorded for {} or {}",
+            src.domain, dst.domain
+        )));
+    };
+    let user = dst.linux_user.as_deref().unwrap_or("www-data");
+    let wp = SiteWp::prepare(dst)?;
+
+    copy_database(src_db, dst_db)?;
+    write_cloned_wp_config(src, dst, &wp, user)?;
+    copy_webroot(&src.webroot, &dst.webroot)?;
+    if dst.cache_type == "wpfc" {
+        install_purge_worker(&dst.domain, &dst.webroot, user)?;
+    }
+    flush_redis_db(dst);
+    enforce_webroot_permissions(Path::new(&dst.webroot), user)?;
+
+    wp.run(&[
+        "search-replace",
+        &src.domain,
+        &dst.domain,
+        "--all-tables-with-prefix",
+        "--skip-plugins",
+        "--skip-themes",
+    ])?;
+    // The clone has no certificate yet, so it must not redirect to https
+    update_wp_site_urls(&dst.domain, &dst.webroot, user, dst.ssl_enabled);
+    if staging {
+        wp.run(&["option", "update", "blog_public", "0"])?;
+    }
+    flush_redis_db(dst);
+
+    let siteurl = wp.run(&["option", "get", "siteurl"])?;
+    if !siteurl.contains(&dst.domain) {
+        return Err(AwxError::Runtime(format!(
+            "Clone still uses the address {}",
+            siteurl.trim()
+        )));
+    }
+    Ok(())
+}
+
 fn site_clone(args: SiteCloneArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     validate_domain(&args.target_domain)?;
     if !global.dry_run {
@@ -1247,77 +1525,33 @@ fn site_clone(args: SiteCloneArgs, global: &GlobalOpts, out: &mut OutputContext)
     }
     let db = StateDb::open_default()?;
     let src = db.get_site_required(&args.source_domain)?;
+    let flags = clone_flags(&src, &args.target_domain)?;
 
-    // Create target site first with matching type/cache/php
-    let mut flags = SiteMutateFlags {
-        domain: args.target_domain.clone(),
-        wp: src.site_type == "wp" && src.cache_type == "none",
-        wpfc: src.site_type == "wp" && src.cache_type == "wpfc",
-        pool: Some(src.pool_mode.clone()),
-        pm: Some(src.pm_mode.clone()),
-        woo: src.woo_profile,
-        vhostonly: true,
-        ..Default::default()
+    // Create the empty target first. In --json mode only the clone result below is printed.
+    let create_opts = GlobalOpts {
+        json: global.json && global.dry_run,
+        ..global.clone()
     };
-    if let Some(ref pv) = src.php_version {
-        flags.php = Some(pv.clone());
-    }
-    site_create(flags, global, out)?;
+    site_create(flags, &create_opts, out)?;
     if global.dry_run {
         return Ok(());
     }
 
     let dst = db.get_site_required(&args.target_domain)?;
-    // Copy webroot files
-    let _ = Command::new("cp")
-        .args(["-a", &format!("{}/.", src.webroot), &dst.webroot])
-        .status();
-
-    // Clone database if present
-    if let (Some(src_db), Some(dst_db)) = (&src.db_name, &dst.db_name) {
-        let dump = Command::new("mariadb-dump").arg(src_db).output()?;
-        if dump.status.success() {
-            let mut imp = Command::new("mariadb")
-                .arg(dst_db)
-                .stdin(std::process::Stdio::piped())
-                .spawn()?;
-            if let Some(mut stdin) = imp.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(&dump.stdout);
-            }
-            let _ = imp.wait();
-        }
-    }
-
-    if let Some(ref u) = dst.linux_user {
-        enforce_webroot_permissions(Path::new(&dst.webroot), u)?;
-        let tmp_dir = format!("/var/www/{}/tmp", dst.domain);
-        let cache_dir = format!("{tmp_dir}/wp-cli");
-        let _ = run_as_user(
-            u,
-            &[("HOME", &tmp_dir), ("WP_CLI_CACHE_DIR", &cache_dir)],
-            "wp",
-            &[
-                "search-replace",
-                &src.domain,
-                &dst.domain,
-                &format!("--path={}", dst.webroot),
-            ],
-        );
-        if args.staging {
-            let _ = run_as_user(
-                u,
-                &[("HOME", &tmp_dir), ("WP_CLI_CACHE_DIR", &cache_dir)],
-                "wp",
-                &[
-                    "option",
-                    "update",
-                    "blog_public",
-                    "0",
-                    &format!("--path={}", dst.webroot),
-                ],
-            );
-        }
+    let copied = if dst.site_type == "wp" {
+        clone_wordpress(&src, &dst, args.staging)
+    } else {
+        copy_webroot(&src.webroot, &dst.webroot).and_then(|()| match dst.linux_user {
+            Some(ref u) => enforce_webroot_permissions(Path::new(&dst.webroot), u),
+            None => Ok(()),
+        })
+    };
+    if let Err(e) = copied {
+        out.warn(format!(
+            "{} is incomplete. Remove it with: sudo awxops site delete {}",
+            dst.domain, dst.domain
+        ));
+        return Err(e);
     }
 
     if args.staging {
@@ -1329,6 +1563,7 @@ fn site_clone(args: SiteCloneArgs, global: &GlobalOpts, out: &mut OutputContext)
             b"add_header X-Robots-Tag \"noindex, nofollow\" always;\n",
             0o644,
         )?;
+        reload("nginx.service")?;
     }
 
     if global.json {
@@ -1339,6 +1574,12 @@ fn site_clone(args: SiteCloneArgs, global: &GlobalOpts, out: &mut OutputContext)
         }));
     } else {
         out.info(format!("Cloned {} -> {}", src.domain, dst.domain));
+        if src.ssl_enabled {
+            out.info(format!(
+                "It uses http for now. Add a certificate with: sudo awxops site update {} -le",
+                dst.domain
+            ));
+        }
     }
     Ok(())
 }
@@ -1348,11 +1589,7 @@ pub fn handle_clean(args: CleanArgs, global: &GlobalOpts, out: &mut OutputContex
         require_root()?;
     }
     let cfg = AwxConfig::load_default_path()?;
-    let cache_dir = if cfg.nginx.cache_storage == "tmpfs" {
-        PathBuf::from("/var/cache/nginx-tmpfs")
-    } else {
-        PathBuf::from("/var/cache/nginx")
-    };
+    let cache_dir = fastcgi_cache_dir(&cfg);
 
     if let Some(ref queue_domain) = args.queue {
         let purged = process_fastcgi_purge_queue(queue_domain, &cache_dir)?;
@@ -1411,12 +1648,12 @@ pub fn handle_clean(args: CleanArgs, global: &GlobalOpts, out: &mut OutputContex
                         &rdb.to_string(),
                         "FLUSHDB",
                     ])
-                    .status();
+                    .output();
             }
         } else {
             let _ = Command::new("redis-cli")
                 .args(["-s", "/run/redis/redis-server.sock", "FLUSHALL"])
-                .status();
+                .output();
         }
     }
 
@@ -1560,6 +1797,19 @@ fn extract_url_path(input: &str) -> Option<String> {
         Some(without_query.to_string())
     } else {
         Some(format!("/{without_query}"))
+    }
+}
+
+/// Purge every cached page of one site from the configured FastCGI cache.
+pub fn purge_site_fastcgi_cache(cfg: &AwxConfig, domain: &str) -> Result<usize> {
+    purge_fastcgi_dir(&fastcgi_cache_dir(cfg), Some(domain))
+}
+
+fn fastcgi_cache_dir(cfg: &AwxConfig) -> PathBuf {
+    if cfg.nginx.cache_storage == "tmpfs" {
+        PathBuf::from("/var/cache/nginx-tmpfs")
+    } else {
+        PathBuf::from("/var/cache/nginx")
     }
 }
 
@@ -2590,12 +2840,8 @@ fn import_wxr(
 }
 
 /// Flush the site's own Redis database and WordPress object cache.
-fn flush_site_object_cache(
-    site: &SiteRecord,
-    user: &str,
-    env: &[(&str, &str)],
-    path_flag: &str,
-) {
+/// Empty the site's own Redis database.
+fn flush_redis_db(site: &SiteRecord) {
     if let Some(rdb) = site.redis_db {
         // `.output()` keeps redis-cli's "OK" out of `--json` stdout
         let _ = Command::new("redis-cli")
@@ -2608,6 +2854,15 @@ fn flush_site_object_cache(
             ])
             .output();
     }
+}
+
+fn flush_site_object_cache(
+    site: &SiteRecord,
+    user: &str,
+    env: &[(&str, &str)],
+    path_flag: &str,
+) {
+    flush_redis_db(site);
     let _ = run_as_user(user, env, "wp", &["cache", "flush", path_flag]);
 }
 
@@ -3263,7 +3518,7 @@ fn install_wp_item(
             }
         }
         let _ = fs::remove_dir_all(&stage_dir);
-        let _ = crate::os::users::chown_recursive(&target_dir, user, "www-data");
+        let _ = crate::os::users::chown_recursive(&target_dir, user, user);
 
         if activate {
             run_as_user(user, env, "wp", &[kind, "activate", &gh.repo, &path_flag])?;
@@ -3302,6 +3557,26 @@ mod tests {
         let purged = purge_fastcgi_dir(&cache_dir, Some(domain)).unwrap();
         assert_eq!(purged, 1);
         assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn test_rewrite_cloned_wp_config() {
+        let src = "define('WP_TEMP_DIR', '/var/www/example.com/tmp/wp');\n\
+                   define('WP_HOME', 'https://www.example.com');\n\
+                   define('WP_SITEURL', \"https://example.com/wp\");\n\
+                   define('COOKIE_DOMAIN', 'example.com');\n\
+                   define('OTHER', 'https://example.com.au');\n\
+                   define('CONNECTIONS', array('redis_db'=>3, 'x'=>array('redis_db'=>30)));\n";
+        let out = rewrite_cloned_wp_config(src, "example.com", "staging.example.com", Some((3, 7)));
+        assert_eq!(
+            out,
+            "define('WP_TEMP_DIR', '/var/www/staging.example.com/tmp/wp');\n\
+             define('WP_HOME', 'https://staging.example.com');\n\
+             define('WP_SITEURL', \"https://staging.example.com/wp\");\n\
+             define('COOKIE_DOMAIN', 'staging.example.com');\n\
+             define('OTHER', 'https://example.com.au');\n\
+             define('CONNECTIONS', array('redis_db'=>7, 'x'=>array('redis_db'=>30)));\n"
+        );
     }
 
     #[test]

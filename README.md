@@ -115,6 +115,19 @@ See [Quick Documentation](docs/USAGE.md) for the full command cheat sheet, globa
 
 Existing `wo` scripts keep working: symlink `wo` to `awxops`, or replace `wo` with `awxops` in the scripts.
 
+### Moving from WordOps
+
+awxops can't share a server with WordOps: both manage the same Nginx, PHP, MariaDB and Redis setup. **Don't run `awxops stack install` on a WordOps server.** Set up a new server and copy the sites to it over SSH:
+
+```bash
+# On the new server
+sudo awxops stack install --yes
+sudo awxops import --from-wordops --ssh root@<wordops-server> --dry-run
+sudo awxops import --from-wordops --ssh root@<wordops-server> --site example.com
+```
+
+The WordOps server is only read, so its sites stay live until you switch DNS. This feature is new: start with one unimportant site, and read [Migrating from WordOps](docs/USAGE.md#39-migrating-from-wordops) first.
+
 ## Design commitments
 
 These hold across every doc. If a later detail contradicts one of them, the detail is wrong.

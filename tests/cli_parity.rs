@@ -577,3 +577,28 @@ fn audit_dry_run_names_its_target() {
     let plan = dry_run_commands(&["monitor", "audit", "--dry-run", "--json"]);
     assert_eq!(plan, ["audit all WordPress sites (read-only)"]);
 }
+
+#[test]
+fn import_from_wordops_stops_before_changing_anything() {
+    // Without --ssh it would have to run on the WordOps server itself
+    awxops()
+        .args(["import", "--from-wordops", "--json"])
+        .assert()
+        .code(4)
+        .stdout(predicate::str::contains("\"kind\": \"preflight_failed\""))
+        .stdout(predicate::str::contains("--ssh"));
+    awxops().args(["import"]).assert().code(2);
+
+    for bad in [
+        vec!["--ssh=-oProxyCommand=x"],
+        vec!["--ssh=root@old.example.com", "--php=8.1"],
+        vec!["--ssh=root@old.example.com", "--site=../etc"],
+        vec!["--site=example.com"],
+    ] {
+        awxops()
+            .args(["import", "--from-wordops", "--dry-run"])
+            .args(bad)
+            .assert()
+            .code(2);
+    }
+}

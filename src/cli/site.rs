@@ -160,4 +160,21 @@ pub struct SiteMutateFlags {
     /// On `site update --collection`, also run the collection's XML `imports` (always run on create)
     #[arg(long)]
     pub with_imports: bool,
+
+    /// Set by migrations: keep this database name and login instead of generating new ones
+    #[arg(skip)]
+    pub db_credentials: Option<DbCredentials>,
+}
+
+#[derive(Clone)]
+pub struct DbCredentials {
+    pub name: String,
+    pub user: String,
+    pub pass: String,
+}
+
+impl std::fmt::Debug for DbCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DbCredentials({}, {}, ***)", self.name, self.user)
+    }
 }

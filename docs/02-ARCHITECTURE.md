@@ -322,7 +322,7 @@ to = ""
 - **One output path.** Both clients install certificates into `/etc/awxops/ssl/<domain>/`, so vhosts never care which client issued them.
 - **One renewal path.** `awxops-ssl-renew.timer` runs `awxops ssl renew` twice a day. For native certificates it asks the CA for its ARI renewal window and renews inside it, or `renew_before_days` before expiry if the CA has none; this copes with Let's Encrypt's announced move to shorter certificate lifetimes. acme.sh certificates are renewed by `awxops` calling `acme.sh --renew` from the same command. acme.sh never runs its own cron.
 - **Every renewal reloads Nginx through the transaction guard (§4.2)**, and a failed renewal raises an `ssl` alert.
-- **WordOps import:** certificates under `/etc/letsencrypt/live/<domain>/` are copied into `/etc/awxops/ssl/<domain>/` and kept until their next renewal, which the native client does (or acme.sh, for wildcards on other DNS providers).
+- **WordOps migration:** the certificate and key named in the site's `ssl.conf` are copied into `/etc/awxops/ssl/<domain>/`. Those from `/etc/letsencrypt/` are renewed by the native client over HTTP-01; any other certificate is recorded as `custom` and never renewed.
 
 ---
 

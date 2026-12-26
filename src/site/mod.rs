@@ -1,3 +1,5 @@
+mod wordops;
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -434,7 +436,9 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         None
     };
 
-    let (db_name, db_user) = if needs_db {
+    let (db_name, db_user) = if let (true, Some(c)) = (needs_db, &flags.db_credentials) {
+        (Some(c.name.clone()), Some(c.user.clone()))
+    } else if needs_db {
         let base = format!("wp_{}", slug.chars().take(24).collect::<String>());
         (Some(base.clone()), Some(base))
     } else {
@@ -541,7 +545,10 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
 
     // 2. Create MariaDB database & user if needed
     let db_pass = if let (Some(ref dn), Some(ref du)) = (&db_name, &db_user) {
-        let pass = random_password(24);
+        let pass = match flags.db_credentials {
+            Some(ref c) => c.pass.clone(),
+            None => random_password(24),
+        };
         let sql = format!(
             "CREATE DATABASE IF NOT EXISTS `{dn}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; \
              CREATE USER IF NOT EXISTS '{du}'@'localhost' IDENTIFIED BY '{pass}'; \
@@ -1047,6 +1054,7 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
     }
 
     db.delete_site(&site.domain)?;
+    db.set_cron_paused(&site.domain, false)?;
 
     // Rebalance remaining PHP pools
     let remaining = db.list_sites()?;
@@ -1338,6 +1346,29 @@ fn rewrite_cloned_wp_config(
 
 /// Write the clone's `wp-config.php` with its own database, Redis index and paths.
 fn write_cloned_wp_config(src: &SiteRecord, dst: &SiteRecord, wp: &SiteWp, user: &str) -> Result<()> {
+    let original = fs::read_to_string(Path::new(&src.webroot).join("wp-config.php"))?;
+    let text = rewrite_cloned_wp_config(
+        &original,
+        &src.domain,
+        &dst.domain,
+        src.redis_db.zip(dst.redis_db),
+    );
+    install_copied_wp_config(&text, &src.domain, None, &[], dst, wp, user)
+}
+
+/// Install a `wp-config.php` copied from another site, with `dst`'s own database and Redis index.
+///
+/// `expected_db`: fail unless this is the database the copied file names.
+/// `constants`: more constants to set, as raw PHP values. `None` removes the constant.
+fn install_copied_wp_config(
+    text: &str,
+    source: &str,
+    expected_db: Option<&str>,
+    constants: &[(&str, Option<&str>)],
+    dst: &SiteRecord,
+    wp: &SiteWp,
+    user: &str,
+) -> Result<()> {
     let secrets_path = format!("/etc/awxops/secrets/{}.toml", dst.slug);
     let secrets: toml::Value = toml::from_str(&fs::read_to_string(&secrets_path)?)
         .map_err(|e| AwxError::Runtime(format!("Cannot read {secrets_path}: {e}")))?;
@@ -1349,14 +1380,6 @@ fn write_cloned_wp_config(src: &SiteRecord, dst: &SiteRecord, wp: &SiteWp, user:
     };
     let db_name = secret("db_name")?;
 
-    let original = fs::read_to_string(Path::new(&src.webroot).join("wp-config.php"))?;
-    let text = rewrite_cloned_wp_config(
-        &original,
-        &src.domain,
-        &dst.domain,
-        src.redis_db.zip(dst.redis_db),
-    );
-
     // Edited outside the webroot: until it is complete it still names the original's database
     let staged = format!("/var/www/{}/tmp/wp/clone-wp-config.php", dst.domain);
     atomic_write_file(Path::new(&staged), text.as_bytes(), 0o600)?;
@@ -1364,8 +1387,22 @@ fn write_cloned_wp_config(src: &SiteRecord, dst: &SiteRecord, wp: &SiteWp, user:
         .args([&format!("{user}:{user}"), &staged])
         .status();
     let file_flag = format!("--config-file={staged}");
+    let set_raw = |name: &str, value: &str| {
+        wp.run(&["config", "set", name, value, "--type=constant", "--raw", &file_flag])
+    };
+    // Evaluates the file, so this also catches configs that set DB_NAME in another way
+    let current_db = || wp.run(&["config", "get", "DB_NAME", "--type=constant", &file_flag]);
 
     let edit = || -> Result<Vec<u8>> {
+        if let Some(expected) = expected_db {
+            let actual = current_db()?;
+            if actual.trim() != expected {
+                return Err(AwxError::Runtime(format!(
+                    "wp-config.php of {source} uses the database '{}', not '{expected}'",
+                    actual.trim()
+                )));
+            }
+        }
         for (name, value) in [
             ("DB_NAME", db_name),
             ("DB_USER", secret("db_user")?),
@@ -1378,35 +1415,24 @@ fn write_cloned_wp_config(src: &SiteRecord, dst: &SiteRecord, wp: &SiteWp, user:
         }
         if let Some(redis_db) = dst.redis_db {
             let index = redis_db.to_string();
-            wp.run(&[
-                "config",
-                "set",
-                "WP_REDIS_DATABASE",
-                &index,
-                "--type=constant",
-                "--raw",
-                &file_flag,
-            ])?;
+            set_raw("WP_REDIS_DATABASE", &index)?;
             for name in ["REDIS_DATABASE_GLOBAL_CACHE", "REDIS_DATABASE_SESSION_CACHE"] {
                 if wp.run(&["config", "has", name, &file_flag]).is_ok() {
-                    wp.run(&[
-                        "config",
-                        "set",
-                        name,
-                        &index,
-                        "--type=constant",
-                        "--raw",
-                        &file_flag,
-                    ])?;
+                    set_raw(name, &index)?;
                 }
             }
         }
-        // Evaluates the file, so this also catches configs that set DB_NAME in another way
-        let actual = wp.run(&["config", "get", "DB_NAME", "--type=constant", &file_flag])?;
+        for (name, value) in constants {
+            if let Some(value) = value {
+                set_raw(name, value)?;
+            } else if wp.run(&["config", "has", name, &file_flag]).is_ok() {
+                wp.run(&["config", "delete", name, &file_flag])?;
+            }
+        }
+        let actual = current_db()?;
         if actual.trim() != db_name {
             return Err(AwxError::Runtime(format!(
-                "wp-config.php of {} sets its database in an unsupported way; the clone would use '{}'",
-                src.domain,
+                "wp-config.php of {source} sets its database in an unsupported way; the copy would use '{}'",
                 actual.trim()
             )));
         }
@@ -1417,35 +1443,48 @@ fn write_cloned_wp_config(src: &SiteRecord, dst: &SiteRecord, wp: &SiteWp, user:
     atomic_write_file(&Path::new(&dst.webroot).join("wp-config.php"), &edited?, 0o600)
 }
 
-/// Copy one database into another, failing if either side fails.
-fn copy_database(from: &str, to: &str) -> Result<()> {
-    let failed = |cmd: String, detail: &str| AwxError::ExternalCommandFailed {
-        cmd,
+/// Run `from | to`, failing if either side fails. The names are used in error messages.
+fn pipe_commands(mut from: Command, from_name: &str, mut to: Command, to_name: &str) -> Result<()> {
+    let failed = |cmd: &str, detail: &str| AwxError::ExternalCommandFailed {
+        cmd: cmd.to_string(),
         detail: detail.to_string(),
     };
-    let mut dump = Command::new("mariadb-dump")
-        .args(["--single-transaction", from])
+    let mut source = from
         .stdout(std::process::Stdio::piped())
-        .spawn()?;
-    let stdout = dump
-        .stdout
-        .take()
-        .ok_or_else(|| failed(format!("mariadb-dump {from}"), "no output"))?;
-    let import = Command::new("mariadb").arg(to).stdin(stdout).output()?;
-    let dump_status = dump.wait()?;
-    if !import.status.success() {
+        .spawn()
+        .map_err(|e| failed(from_name, &e.to_string()))?;
+    let result = match source.stdout.take() {
+        Some(stdout) => to.stdin(stdout).output(),
+        None => return Err(failed(from_name, "no output")),
+    };
+    // Closes our copy of the pipe, so `from` stops if `to` ended early
+    drop(to);
+    let source_status = source.wait()?;
+    let result = result.map_err(|e| failed(to_name, &e.to_string()))?;
+    if !result.status.success() {
         return Err(failed(
-            format!("mariadb {to}"),
-            String::from_utf8_lossy(&import.stderr).trim(),
+            to_name,
+            String::from_utf8_lossy(&result.stderr).trim(),
         ));
     }
-    if !dump_status.success() {
-        return Err(failed(
-            format!("mariadb-dump {from}"),
-            "the database could not be read",
-        ));
+    if !source_status.success() {
+        return Err(failed(from_name, "could not read all the data"));
     }
     Ok(())
+}
+
+/// Copy one database into another, failing if either side fails.
+fn copy_database(from: &str, to: &str) -> Result<()> {
+    let mut dump = Command::new("mariadb-dump");
+    dump.args(["--single-transaction", from]);
+    let mut import = Command::new("mariadb");
+    import.arg(to);
+    pipe_commands(
+        dump,
+        &format!("mariadb-dump {from}"),
+        import,
+        &format!("mariadb {to}"),
+    )
 }
 
 /// Copy everything in the webroot except `wp-config.php`, which is written separately.
@@ -1873,6 +1912,7 @@ pub fn handle_cron(args: CronArgs, global: &GlobalOpts, out: &mut OutputContext)
             let sites = db.list_sites()?;
             let mut ran = Vec::new();
             let mut failed = Vec::new();
+            let mut paused = Vec::new();
 
             for site in sites {
                 if !site.is_enabled {
@@ -1885,6 +1925,10 @@ pub fn handle_cron(args: CronArgs, global: &GlobalOpts, out: &mut OutputContext)
                     if &site.domain != d {
                         continue;
                     }
+                }
+                if db.is_cron_paused(&site.domain)? {
+                    paused.push(site.domain.clone());
+                    continue;
                 }
                 let user = site.linux_user.as_deref().unwrap_or("www-data");
                 if global.dry_run {
@@ -1936,13 +1980,43 @@ pub fn handle_cron(args: CronArgs, global: &GlobalOpts, out: &mut OutputContext)
             }
 
             if global.json {
-                out.print_json_ok(&serde_json::json!({ "ran": ran, "failed": failed }));
+                out.print_json_ok(&serde_json::json!({
+                    "ran": ran,
+                    "failed": failed,
+                    "paused": paused
+                }));
             } else {
                 out.info(format!(
                     "WP-Cron finished: {} succeeded, {} failed.",
                     ran.len(),
                     failed.len()
                 ));
+                if !paused.is_empty() {
+                    out.info(format!(
+                        "Paused since their migration: {}. Once a domain points at this server: sudo awxops cron resume <domain>",
+                        paused.join(", ")
+                    ));
+                }
+            }
+            Ok(())
+        }
+        CronSubcommand::Resume { domain } => {
+            if !global.dry_run {
+                require_root()?;
+            }
+            let db = StateDb::open_default()?;
+            crate::wp::require_wordpress(&db, &domain)?;
+            if global.dry_run {
+                out.print_dry_run(&[crate::util::output::PlanStep::Run {
+                    command: format!("resume WP-Cron for {domain}"),
+                }]);
+                return Ok(());
+            }
+            db.set_cron_paused(&domain, false)?;
+            if global.json {
+                out.print_json_ok(&serde_json::json!({ "resumed": domain }));
+            } else {
+                out.info(format!("WP-Cron is running for {domain}"));
             }
             Ok(())
         }
@@ -2027,151 +2101,16 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts, out: &mut OutputCont
             "Pass --from-wordops to import from WordOps".to_string(),
         ));
     }
-    if !global.dry_run {
-        require_root()?;
-    }
-    let wo_path = Path::new(&args.db_path);
-    if !wo_path.exists() {
-        return Err(AwxError::NotFound(format!(
-            "WordOps database not found at {}",
-            args.db_path
-        )));
-    }
-
-    let wo_conn = rusqlite::Connection::open(wo_path)?;
-    let mut stmt = wo_conn.prepare(
-        "SELECT sitename, site_type, cache_type, php_version, site_path, is_ssl, db_name, db_user, is_enabled FROM sites",
-    )?;
-    struct WoSiteRow {
-        domain: String,
-        stype: String,
-        ctype: String,
-        php_v: Option<String>,
-        spath: String,
-        is_ssl: i64,
-        db_name: Option<String>,
-        db_user: Option<String>,
-        is_enabled: i64,
-    }
-    let rows: Vec<WoSiteRow> = stmt
-        .query_map([], |r| {
-            Ok(WoSiteRow {
-                domain: r.get(0)?,
-                stype: r.get(1)?,
-                ctype: r.get(2)?,
-                php_v: r.get(3)?,
-                spath: r.get(4)?,
-                is_ssl: r.get(5)?,
-                db_name: r.get(6)?,
-                db_user: r.get(7)?,
-                is_enabled: r.get(8)?,
-            })
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
-    if global.dry_run {
-        let steps: Vec<_> = rows
-            .iter()
-            .map(|r| crate::util::output::PlanStep::Run {
-                command: format!("import WordOps site {} ({}/{})", r.domain, r.stype, r.ctype),
-            })
-            .collect();
-        out.print_dry_run(&steps);
-        return Ok(());
-    }
-
-    let db = StateDb::open_default()?;
-    let mut imported = Vec::new();
-
-    for row in rows {
-        let WoSiteRow {
-            domain,
-            stype,
-            ctype,
-            php_v,
-            spath,
-            is_ssl,
-            db_name,
-            db_user,
-            is_enabled,
-        } = row;
-        if db.get_site(&domain)?.is_some() {
-            continue;
-        }
-        let slug = domain_to_slug(&domain);
-        let is_wp = matches!(stype.as_str(), "wp" | "wpsubdir" | "wpsubdomain");
-        let redis_db = if is_wp {
-            Some(db.allocate_redis_db()?)
-        } else {
-            None
-        };
-        let webroot = if spath.ends_with("/htdocs") {
-            spath
-        } else {
-            format!("{spath}/htdocs")
-        };
-
-        // Copy existing WordOps LE certs into /etc/awxops/ssl/<domain>/
-        let wo_le = PathBuf::from(format!("/etc/letsencrypt/live/{domain}"));
-        if is_ssl != 0 && wo_le.exists() {
-            let dst_ssl = PathBuf::from(format!("/etc/awxops/ssl/{domain}"));
-            fs::create_dir_all(&dst_ssl)?;
-            let _ = fs::copy(wo_le.join("fullchain.pem"), dst_ssl.join("fullchain.pem"));
-            let _ = fs::copy(wo_le.join("privkey.pem"), dst_ssl.join("key.pem"));
-        }
-
-        db.insert_site(&NewSite {
-            domain: domain.clone(),
-            slug: slug.clone(),
-            site_type: stype,
-            cache_type: ctype,
-            cache_valid_200: None,
-            cache_valid_other: None,
-            object_cache: is_wp,
-            redis_db,
-            php_version: php_v,
-            pool_mode: "isolated".to_string(),
-            pm_mode: "ondemand".to_string(),
-            pm_max_children: None,
-            woo_profile: false,
-            linux_user: Some(site_linux_user(&slug)),
-            webroot,
-            db_name,
-            db_user,
-            db_host: Some("localhost".to_string()),
-            ssl_enabled: is_ssl != 0,
-            ssl_provider: if is_ssl != 0 {
-                Some("letsencrypt".to_string())
-            } else {
-                None
-            },
-            ssl_client: if is_ssl != 0 {
-                Some("native".to_string())
-            } else {
-                None
-            },
-            dns_provider: None,
-            ssl_expires_at: None,
-            hsts_enabled: false,
-            xmlrpc_enabled: false,
-            wp_admin_auth: false,
-            is_enabled: is_enabled != 0,
-            proxy_target: None,
-            alias_target: None,
-        })?;
-        imported.push(domain);
-    }
-
-    if !imported.is_empty() {
-        handle_sync(global, out)?;
-    }
-
-    if global.json {
-        out.print_json_ok(&serde_json::json!({ "imported": imported }));
-    } else {
-        out.info(format!("Imported {} sites from WordOps.", imported.len()));
-    }
-    Ok(())
+    let Some(ref target) = args.ssh else {
+        return Err(AwxError::PreflightFailed(
+            "WordOps sites can't be imported on the server that runs them: the WordOps and awxops \
+             Nginx, PHP and package setups conflict. Nothing was changed.\n\
+             Set up a new server with `sudo awxops stack install --yes`, then copy the sites from there with:\n  \
+             sudo awxops import --from-wordops --ssh root@<this server>"
+                .to_string(),
+        ));
+    };
+    wordops::migrate(target, &args, global, out)
 }
 
 pub const COLLECTIONS_DIR: &str = "/etc/awxops/collections";

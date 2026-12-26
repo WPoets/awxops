@@ -188,7 +188,22 @@ impl StateDb {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    /// WP-Cron stays off on a migrated site until its domain points here, so that scheduled
+    /// emails and renewals don't run on the old and the new server at once.
+    pub fn is_cron_paused(&self, domain: &str) -> Result<bool> {
+        Ok(self.get_meta(&cron_paused_key(domain))?.is_some())
+    }
+
+    pub fn set_cron_paused(&self, domain: &str, paused: bool) -> Result<()> {
+        let key = cron_paused_key(domain);
+        if paused {
+            return self.set_meta(&key, "1");
+        }
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let val = self
             .conn
@@ -529,6 +544,10 @@ impl StateDb {
     }
 }
 
+fn cron_paused_key(domain: &str) -> String {
+    format!("cron_paused:{domain}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +592,12 @@ mod tests {
             .unwrap();
         assert_eq!(s1.domain, "example.com");
         assert_eq!(db.allocate_redis_db().unwrap(), 2);
+
+        db.set_cron_paused("example.com", true).unwrap();
+        assert!(db.is_cron_paused("example.com").unwrap());
+        assert!(!db.is_cron_paused("other.com").unwrap());
+        db.set_cron_paused("example.com", false).unwrap();
+        assert!(!db.is_cron_paused("example.com").unwrap());
 
         db.set_meta("shared_pool_max_children", "3").unwrap();
         assert_eq!(

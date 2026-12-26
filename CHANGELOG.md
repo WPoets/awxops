@@ -2,6 +2,13 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.21] - 2026-12-26
+
+### What Changed
+- **Migrate sites from a WordOps server**: On a new server with the awxops stack, `sudo awxops import --from-wordops --ssh root@<old-server>` copies HTML, PHP, MySQL and WordPress sites over SSH with their files, databases and SSL certificates. The WordOps server is only read. A site that fails is removed again from the new server. This is new and has not been tested between two real servers yet, so start with one unimportant site. See [Migrating from WordOps](https://github.com/WPoets/awxops/blob/main/docs/USAGE.md#39-migrating-from-wordops).
+- **`import --from-wordops` no longer runs on the WordOps server itself**: It could not work there, and v0.1.20 and earlier recorded the sites in awxops before failing. If you ran it on a WordOps server, **don't run `awxops site delete` there, because that deletes the live site**. If you never created sites with awxops on that server, move `/var/lib/awxops/awxops.db` away instead.
+- **WP-Cron stays paused on migrated sites** until you run `sudo awxops cron resume <domain>`, so scheduled emails and renewals don't run on both servers.
+
 ## [v0.1.20] - 2026-12-26
 
 ### What Changed

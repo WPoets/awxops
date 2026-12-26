@@ -106,7 +106,7 @@ pub enum Commands {
     /// Output shell wrapper function enabling `awxops site cd <domain>`
     ShellInit,
 
-    /// Import existing sites from WordOps (/var/lib/wo/dbase.db)
+    /// Migrate sites from a WordOps server over SSH
     Import(import::ImportArgs),
 
     /// Update the awxops binary to the latest GitHub Release

@@ -347,7 +347,7 @@ if (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https') {
 ```
 Then run `sudo systemctl reload php8.4-fpm` (use the site's PHP version).
 
-### 3.8 Maintenance, Backups, SSL, Cron & Import
+### 3.8 Maintenance, Backups, SSL & Cron
 ```bash
 sudo awxops maintenance --sync-repos          # Refresh upstream deb822 APT sources & keyrings
 sudo awxops maintenance --security-only       # Non-interactive security updates
@@ -356,8 +356,42 @@ sudo awxops ssl renew                         # Renew native & acme.sh certs (al
 sudo awxops cron run                          # Run due WP-Cron events as each site's Linux user
 sudo awxops backup create example.com         # Low-I/O MariaDB dump + tar.zst archive
 sudo awxops sync                              # Re-render Nginx rules, vhosts and pools (run after self-update)
-sudo awxops import --from-wordops             # Import existing sites from /var/lib/wo/dbase.db
+sudo awxops cron resume example.com           # Start WP-Cron on a migrated site
 ```
+
+### 3.9 Migrating from WordOps
+Sites are copied from the WordOps server to a **new** server over SSH. The WordOps server is only read, so its sites stay live until you switch DNS. awxops and WordOps can't share a server, because both manage the same Nginx, PHP, MariaDB and Redis setup. Never run `awxops stack install` on the WordOps server.
+
+This feature is new in v0.1.21. Start with one unimportant site and check it before you copy the rest.
+
+To keep using the same machine or IP address, migrate to a temporary awxops server, switch DNS to it, reinstall the original server with a clean OS and awxops, then move the sites back by hand.
+
+```bash
+# On the new server
+sudo awxops stack install --yes
+sudo awxops import --from-wordops --ssh root@203.0.113.10 --dry-run              # List what would be copied
+sudo awxops import --from-wordops --ssh root@203.0.113.10 --site example.com     # Start with one site
+sudo awxops import --from-wordops --ssh root@203.0.113.10                        # Then the rest
+```
+
+| Option | Purpose |
+| :--- | :--- |
+| `--site <domain>` | Copy only this site (repeatable) |
+| `--php=<8.3\|8.4\|8.5>` | PHP version for sites whose own version isn't installed here. Needed for PHP 8.2 and older, which awxops doesn't support |
+| `--ssh-port`, `--ssh-key` | Connection settings. Password logins work too. A user other than root needs `sudo` without a password |
+| `--force` | Continue when the sites need more PHP workers than the server's RAM allows |
+
+Then, for each site:
+1. **Test it** by pointing the domain at the new server in your own hosts file. The copied certificate already works there.
+2. **Switch DNS.** Posts, orders and uploads added on the old server after the copy are not included. To copy a site again, run `sudo awxops site delete <domain>` **on the new server**, then import it again.
+3. **Start scheduled tasks**: `sudo awxops cron resume <domain>`. WP-Cron is paused until then, so emails and renewals don't run on both servers. Until you switch, avoid working in the copy's WP Admin on shops: plugins such as WooCommerce can also run scheduled tasks from there.
+
+**Not copied:**
+- Multisite, proxy and alias sites, and sites whose database is on another server. They are listed as skipped.
+- Custom Nginx rules, including access restrictions, are saved to `/var/www/<domain>/conf/wordops/` but not active. Move the ones you need to `conf/nginx/`.
+- System cron jobs, email settings, and server-wide changes.
+
+If a site fails, it is removed again from the new server and the others continue. Sites already on the new server are skipped, so the command can be run again.
 
 ---
 

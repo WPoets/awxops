@@ -200,7 +200,8 @@ All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` co
   - `awxops backup status [--json]`: Last good run per site, repository size, estimated monthly cost, last check and test restore, and whether the recovery kit was confirmed.
   - `awxops backup recover --bucket=<name> --region=<region> [--site=<domain>] [--before=<date>]`: Rebuilds sites on a fresh server from the recovery kit.
 - `awxops shell-init`: Outputs a POSIX/bash/zsh shell function (`wo()`/`awxops()`) so `awxops site cd <domain>` can change the parent shell's directory (since a child binary cannot `chdir` its parent shell).
-- `awxops import --from-wordops`: Reads `/var/lib/wo/dbase.db` and adopts existing WordOps sites into `awxops`.
+- `awxops import --from-wordops --ssh=<user@host> [--ssh-port=<n>] [--ssh-key=<path>] [--site=<domain>]... [--php=<ver>] [--force]`: Runs on a new awxops server and copies sites from a WordOps server, which is only read. Without `--ssh`, or on a server that runs WordOps, it exits `4` before changing anything.
+- `awxops cron resume <domain>`: Starts WP-Cron on a migrated site. `cron run` skips the site until then.
 
 ---
 

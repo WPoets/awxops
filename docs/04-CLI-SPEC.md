@@ -97,13 +97,6 @@ awxops site cd <domain>                 # Requires `eval "$(awxops shell-init)"`
 awxops site clone <source_domain> <target_domain> [--staging]
 ```
 
-### WordPress: WP-CLI & Updates
-```bash
-awxops wp <domain> <wp-cli command...>  # Any WP-CLI command as the site's Linux user
-awxops update <domain> | --all-sites    # Back up, then update plugins + themes
-  [--check] [--plugins] [--themes] [--core] [--exclude=<slug,...>] [--no-backup] [--keep-backups=<n>]
-```
-
 **Site Type Flags (Mutually Exclusive):**
 - `--html` : Static HTML site (no PHP, no DB).
 - `--php` : Pure PHP site (no DB).
@@ -147,6 +140,13 @@ Every WordPress type (`--wp`, `--wpfc`, `--wpredis`, `--wprocket`, `--wpce`, `--
 - `--wo-compat` : Use WordOps defaults where `awxops` differs. Currently this means table prefix `wp_` instead of a random one.
 
 ---
+
+### WordPress: WP-CLI & Updates
+```bash
+awxops wp <domain> <wp-cli command...>  # Any WP-CLI command as the site's Linux user
+awxops update <domain> | --all-sites    # Back up, then update plugins + themes
+  [--check] [--plugins] [--themes] [--core] [--exclude=<slug,...>] [--no-backup] [--keep-backups=<n>]
+```
 
 ### 2.3 `awxops clean` (Cache Clearing)
 ```text

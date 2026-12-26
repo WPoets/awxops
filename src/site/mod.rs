@@ -3784,6 +3784,15 @@ mod tests {
         assert!(col.plugins.contains(&"wordpress-seo".to_string()));
         assert!(col.plugins.contains(&"two-factor".to_string()));
         assert_eq!(col.activate_theme.as_deref(), Some("monomyth-fse"));
+        assert!(col.plugins.contains(&"wordpress-importer".to_string()));
+        // core.xml registers the post types used by the other files
+        let files: Vec<&str> = col
+            .imports
+            .iter()
+            .filter_map(|u| u.rsplit('/').next())
+            .collect();
+        assert_eq!(files, ["core.xml", "awxcss.xml", "awxjs.xml"]);
+        assert_eq!(col.admin_caps, ["develop_for_awesomeui"]);
 
         assert_eq!(
             normalize_wp_org_spec("plugin", "https://wordpress.org/plugins/wordpress-seo/"),

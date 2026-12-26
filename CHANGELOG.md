@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [Unreleased]
+
+### What Changed
+- **Starter code in the `default` collection**: New sites created with `--collection=default` now import the Awesome XP core modules, CSS and JS from the latest [`aw-setup`](https://github.com/WPoets/aw-setup) release, and their admin user gets the `develop_for_awesomeui` capability. On existing sites the imports run only with `--with-imports`, and never replace modules the site already has. The capability is granted there too, so a site with several administrators needs `--user=<login>` or `[wordpress].default_user`.
+
 ## [v0.1.19] - 2026-12-26
 
 **After upgrading, run `sudo awxops sync` once** so existing servers get the new Nginx and Fail2Ban rules. It rewrites site vhosts, so keep custom rules in `/var/www/<domain>/conf/nginx/*.conf`.

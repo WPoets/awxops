@@ -144,6 +144,8 @@ sudo awxops site update example.com --collection=default
 sudo awxops collection apply default example.com        # or --all-sites
 ```
 
+On `site create` it also imports the Awesome XP starter code (`core.xml`, `awxcss.xml`, `awxjs.xml`) from the latest [`aw-setup` release](https://github.com/WPoets/aw-setup/releases/latest) and grants the site admin `develop_for_awesomeui`. See [XML Imports & Admin Capabilities](#xml-imports--admin-capabilities) for how this works on existing sites.
+
 #### Publishing & Using Your Own Custom Collections
 1. **Write a collection TOML** (`agency.toml`):
    ```toml

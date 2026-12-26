@@ -16,6 +16,13 @@ themes = [
     "https://github.com/WPoets/monomyth-fse/releases/latest",
 ]
 activate_theme = "monomyth-fse"
+# Awesome XP starter code. core.xml must stay first: it registers the apps the other two belong to.
+imports = [
+    "https://github.com/WPoets/aw-setup/releases/latest/download/core.xml",
+    "https://github.com/WPoets/aw-setup/releases/latest/download/awxcss.xml",
+    "https://github.com/WPoets/aw-setup/releases/latest/download/awxjs.xml",
+]
+admin_caps = ["develop_for_awesomeui"]
 
 [wp_config]
 SITE_URL = "{dynamic_site_url}"

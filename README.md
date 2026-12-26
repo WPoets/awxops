@@ -126,6 +126,8 @@ sudo awxops import --from-wordops --ssh root@<wordops-server> --dry-run
 sudo awxops import --from-wordops --ssh root@<wordops-server> --site example.com
 ```
 
+If sites are skipped because they use PHP 8.2 or older, [add `--php=8.4` to your command](docs/USAGE.md#if-sites-are-skipped-because-of-their-php-version), then test each copy before switching DNS.
+
 The import logs in with a password or an [SSH key](docs/USAGE.md#step-1-let-the-new-server-log-in-to-the-wordops-server). The WordOps server is only read, so its sites stay live until you switch DNS. This feature is new: start with one unimportant site, and read [Migrating from WordOps](docs/USAGE.md#39-migrating-from-wordops) first.
 
 ## Design commitments

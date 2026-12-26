@@ -405,6 +405,23 @@ sudo awxops import --from-wordops --ssh root@203.0.113.10                       
 | `--ssh <user>@<host>` | A user other than root works only if they can use `sudo` without a password |
 | `--force` | Continue when the sites need more PHP workers than the server's RAM allows |
 
+#### If sites are skipped because of their PHP version
+awxops supports PHP 8.3, 8.4 and 8.5. Sites on an older version are skipped until you choose a newer one:
+
+```text
+WARN: Skipping example.com: it uses PHP 8.1, which awxops does not support. Check that it works on a newer version, then pass e.g. --php=8.4
+Dry run plan (0 actions):
+```
+
+Add `--php=8.4` to your command:
+```bash
+sudo awxops import --from-wordops --ssh root@203.0.113.10 --php=8.4 --dry-run             # List what would be copied
+sudo awxops import --from-wordops --ssh root@203.0.113.10 --php=8.4 --site example.com    # Start with one site
+sudo awxops import --from-wordops --ssh root@203.0.113.10 --php=8.4                       # Then the rest
+```
+
+Only the copy on the new server uses PHP 8.4. Sites whose own version is installed on the new server keep it. The import doesn't check that a site's plugins, theme and custom code work on the newer version, so test each copy before you switch DNS.
+
 #### Step 3: Test and switch each site
 1. **Test it** by pointing the domain at the new server in your own hosts file. The copied certificate already works there.
 2. **Switch DNS.** Posts, orders and uploads added on the old server after the copy are not included. To copy a site again, run `sudo awxops site delete <domain>` **on the new server**, then import it again.

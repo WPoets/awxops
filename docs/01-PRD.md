@@ -100,7 +100,7 @@ Target server: **1 vCPU / 1024 MiB RAM / 20+ GB SSD** running 1–3 WordPress si
 ### Phase 3 — Backups, Cloning & Agent Ecosystem
 | ID | Feature | WordOps Parity | Enhancement Over WordOps |
 | :--- | :--- | :--- | :--- |
-| F3.1 | **`awxops backup` / `restore`** | No | Streaming `mysqldump` + `zstd` tarball or `restic` S3-compatible incremental backups with low-CPU `nice`/`ionice` |
+| F3.1 | **`awxops backup` / `restore`** | No | Local `mariadb-dump` + `zstd` archives (done). Off-site: deduplicated, encrypted `restic` backups to Amazon S3 with tamper protection, automatic retention and scheduled test restores ([08](08-BACKUPS.md); not implemented yet) |
 | F3.2 | **Staging & Cloning (`site clone`)** | No | Clone production site -> staging subdomain with automatic WP search-replace and `noindex` header |
 | F3.3 | **Profile Tuning (`awxops stack tune --profile=auto\|1gb\|2gb\|4gb\|8gb\|16gb`)** | No | Recomputes PHP-FPM `max_children`, MariaDB `innodb_buffer_pool_size`, Redis `maxmemory`, and Nginx workers on VPS resize |
 | F3.4 | **`wo` Compatibility Shim & Migration Importer** | Partial | `awxops import --from-wordops` reads `/var/lib/wo/dbase.db` and migrates existing WordOps sites cleanly |

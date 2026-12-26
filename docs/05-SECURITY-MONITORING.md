@@ -46,7 +46,7 @@ When installing WordPress via WP-CLI, `awxops` automatically configures:
 - Polling cadence:
   - Fast loop (`15s`): Memory/Swap/ZRAM pressure, load average, critical service liveness (`nginx`, `php*-fpm`, `mariadb`, `redis-server`).
   - Medium loop (`5m`): Disk space usage, Nginx `stub_status` active connections & request rate, PHP-FPM pool `active/idle/listen queue` depth, MariaDB active threads.
-  - Slow loop (`6h` / daily): SSL certificate expiry check (`< 14 days` warn, `< 5 days` critical), APT pending security updates, WordPress integrity audit.
+  - Slow loop (`6h` / daily): SSL certificate expiry check (`< 14 days` warn, `< 5 days` critical), APT pending security updates, WordPress integrity audit, and, once S3 backups are set up, the age of each site's last good backup ([08 §7](08-BACKUPS.md); planned).
 
 ### 2.2 OOM-Prevention Watchdog (Smart 1 GB Guard)
 Instead of waiting for the Linux kernel OOM killer to kill MariaDB randomly:

@@ -187,7 +187,17 @@ All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` co
 - `awxops ssl renew [<domain>] [--force]`: Automated renewal entrypoint invoked twice daily by `awxops-ssl-renew.timer` (reloads Nginx atomically when certs renew).
 - `awxops cron run [<domain>]`: Runs due WP-Cron events for every active WordPress site (or one), one site at a time, each as its own site user. Invoked every 5 minutes by `awxops-wpcron.timer`; safe to run by hand.
 - `awxops monitor <status|top|daemon|test-alert|audit>`: Live resource dashboard, background watchdog daemon control, and security audit.
-- `awxops backup <create|list|restore> [<domain>]`: Low-I/O `nice -n 19 ionice -c3` DB dump + `zstd` archive in `/var/www/<domain>/backups`. S3 upload is not implemented: `--dest=s3` only labels the record.
+- `awxops backup <create|list|restore> [<domain>]`: Low-I/O `nice -n 19 ionice -c3` DB dump + `zstd` archive in `/var/www/<domain>/backups`. S3 upload is not implemented: `--dest=s3` only labels the record. Until it is, it must exit `2` instead.
+- **S3 backups** *(planned; design in [08](08-BACKUPS.md))*:
+  - `awxops backup aws-template`: Prints a CloudFormation template for the bucket, lifecycle rules and limited IAM user.
+  - `awxops backup init --bucket=<name> --region=<region> [--kit-out=<path>]`: Checks the bucket and key, creates the repository, runs the first backup and hands over the recovery kit. `--yes` requires `--kit-out`. Exits `4` if the key can permanently delete old versions.
+  - `awxops backup create [<domain>] --dest=s3`: Backs up now.
+  - `awxops backup run`: Does whatever is due (backups, retention, checks, test restore). Started by `awxops-backup.timer`.
+  - `awxops backup list [<domain>] --dest=s3`: Lists runs from the repository itself, so it is right even if SQLite is lost.
+  - `awxops backup restore <domain> --dest=s3 [--snapshot=<run-id>] [--files | --db] [--target=<dir>] [--force]`: Restores files and database (newest `ok` run by default). `--force` continues when the pre-restore backup fails.
+  - `awxops backup verify [<domain>]`: Runs the integrity check and a test restore now.
+  - `awxops backup status [--json]`: Last good run per site, repository size, estimated monthly cost, last check and test restore, and whether the recovery kit was confirmed.
+  - `awxops backup recover --bucket=<name> --region=<region> [--site=<domain>] [--before=<date>]`: Rebuilds sites on a fresh server from the recovery kit.
 - `awxops shell-init`: Outputs a POSIX/bash/zsh shell function (`wo()`/`awxops()`) so `awxops site cd <domain>` can change the parent shell's directory (since a child binary cannot `chdir` its parent shell).
 - `awxops import --from-wordops`: Reads `/var/lib/wo/dbase.db` and adopts existing WordOps sites into `awxops`.
 
@@ -245,10 +255,23 @@ CREATE TABLE IF NOT EXISTS backups (
     created_at  TEXT NOT NULL
 );
 
+-- Planned with S3 backups (08). Keyed by domain, not site_id, so history outlives `site delete`.
+-- The restic repository is the source of truth; this table drives scheduling, status and alerts.
+CREATE TABLE IF NOT EXISTS backup_runs (
+    id             TEXT PRIMARY KEY,               -- run id, also the restic tag run:<id>
+    domain         TEXT,                           -- NULL for server config and repository-wide jobs
+    kind           TEXT NOT NULL,                  -- full | db | server | prune | check | test_restore
+    status         TEXT NOT NULL,                  -- running | ok | partial | failed
+    bytes_added    INTEGER NOT NULL DEFAULT 0,     -- new data uploaded after deduplication
+    error          TEXT,
+    started_at     TEXT NOT NULL,
+    finished_at    TEXT
+);
+
 CREATE TABLE IF NOT EXISTS alerts_log (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     severity    TEXT NOT NULL,                  -- info | warn | critical
-    category    TEXT NOT NULL,                  -- memory | service | ssl | security | disk
+    category    TEXT NOT NULL,                  -- memory | service | ssl | security | disk | backup
     message     TEXT NOT NULL,
     created_at  TEXT NOT NULL
 );

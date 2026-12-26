@@ -140,6 +140,7 @@ Read in order. Each doc answers one question.
 | 05 | [Security & monitoring](docs/05-SECURITY-MONITORING.md) | How is the server protected and watched? Firewall, rate limits, isolation layers, the `<10 MB` monitor daemon, alerts. |
 | 06 | [Scaling, MariaDB, Redis](docs/06-SCALING-MARIADB-REDIS.md) | How do settings change from 1 GB to 16 GB+? Scaling formulas and tier table, `awxops db` commands, Redis practices. |
 | 07 | [Webinoly & ARM64](docs/07-ARM64-WEBINOLY-REVIEW.md) | What do we take from Webinoly, and what changes on `aarch64`? |
+| 08 | [S3 backups](docs/08-BACKUPS.md) | How do backups stay cheap and restorable? Engine, bucket and key setup, retention, cost, restore and verification. *Specified, not implemented.* |
 
 ### Which doc wins when they disagree
 
@@ -152,6 +153,7 @@ Some facts appear in more than one doc. Each fact has one owner:
 | `config.toml` keys and defaults | **02 §4.5** |
 | Rendered config file contents | **03** |
 | Scope and phase of a feature | **01** |
+| Backup design, retention and cost | **08** |
 
 ## Decisions
 
@@ -175,6 +177,13 @@ Settled on 2026-12-17:
 - **Debian 13 is supported**, alongside Debian 12. Release-specific behaviour comes from detection, not from the release name (02 §4.6).
 - **ACME is native, with acme.sh as a fallback.** `awxops` issues HTTP-01 and Cloudflare DNS-01 certificates itself. Only a wildcard request for another DNS provider (`--dns=dns_*`) installs `acme.sh`, pinned and checksummed, with awxops still owning renewals (02 §4.7).
 - **Shared Nginx files stay shared.** `common/*.conf` and the security-headers snippet read per-site values (PHP socket, HSTS, `Alt-Svc`) from variables the vhost sets (03 §2.5).
+
+Settled on 2026-12-26 (specified, not implemented yet):
+
+- **Off-site backups use restic and Amazon S3 only**, with one bucket and one repository per server (08 §2).
+- **Versioning plus a limited key protects backups from a hacked server.** The server's key can't delete old object versions. Object Lock isn't used (08 §3).
+- **Old backup data moves to Glacier Instant Retrieval after 30 days** through an S3 lifecycle rule (08 §3).
+- **A backup counts only once it has been test-restored.** Checks run weekly and test restores monthly (08 §7).
 
 ## Out of scope (v1)
 

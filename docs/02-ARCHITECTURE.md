@@ -76,6 +76,8 @@ awxops/
 │   ├── tmpfiles/
 │   │   └── awxops-thp.conf.j2
 │   └── systemd/
+│       ├── awxops-backup.service.j2    # planned (08)
+│       ├── awxops-backup.timer.j2      # planned (08)
 │       ├── awxops-monitor.service.j2
 │       ├── awxops-purge@.path.j2
 │       ├── awxops-purge@.service.j2
@@ -184,7 +186,8 @@ MariaDB and Redis have no config syntax check. Their changes skip step 3, restar
 /var/lib/awxops/
 ├── awxops.db                   # SQLite inventory (sites, dbs, php versions, ssl, checksums)
 ├── stage/                      # Staged config trees, validated before the swap (§4.2)
-└── acme.sh/                    # Only present once a non-Cloudflare DNS provider is used (§4.7)
+├── acme.sh/                    # Only present once a non-Cloudflare DNS provider is used (§4.7)
+└── restic-cache/               # Only present once S3 backups are set up (08 §2)
 /var/log/awxops/
 ├── awxops.log                  # CLI action audit log
 └── monitor.log                 # Telemetry & security alerts
@@ -193,7 +196,7 @@ MariaDB and Redis have no config syntax check. Their changes skip step 3, restar
 ├── tmp/                        # Per-site PHP session/temp dir (inside open_basedir)
 ├── conf/nginx/                 # User-preserved custom Nginx includes (*.conf)
 ├── logs/                       # Per-site access.log & error.log (logrotated)
-└── backups/                    # Local staging/pre-update snapshots (optional)
+└── backups/                    # Local archives, including pre-update backups (S3 backups are streamed, not staged here)
 /etc/nginx/
 ├── nginx.conf
 ├── conf.d/                     # 00-default-server.conf (catch-all, QUIC reuseport)
@@ -238,6 +241,21 @@ renew_before_days = 30          # fallback when the CA offers no ARI renewal win
 
 [ssl.cloudflare]                # native DNS-01 for --dns=dns_cf
 api_token_env = "AWXOPS_CF_TOKEN"   # scoped token: Zone.DNS edit on the site's zone only
+
+[backup]                        # S3 backups (08); planned, not read by the code yet
+enabled = false                 # set to true by `awxops backup init`
+bucket = ""
+region = ""
+db_interval_hours = 24          # WooCommerce sites use 6, or this value if lower
+keep_all = "2d"                 # restic --keep-within
+keep_daily = "14d"              # --keep-within-daily
+keep_weekly = "2m"              # --keep-within-weekly
+keep_monthly = "6m"             # --keep-within-monthly
+keep_deleted_site_days = 30
+exclude = []                    # added to the built-in exclusions
+limit_upload_kib = 0            # KiB/s; 0 = unlimited
+max_age_hours = 36              # alert when a site's last good backup is older
+heartbeat_url_env = "AWXOPS_BACKUP_HEARTBEAT_URL"
 
 [monitor]
 enabled = true
@@ -318,7 +336,8 @@ Because `awxops` will primarily be built by a coding agent, the implementation m
    - **Milestone 3**: `site create/update/delete/list/info/enable/disable` + WP-CLI integration + ACME SSL with `ssl renew` and its timer + `cron run` and its timer (sites are created with `DISABLE_WP_CRON`, so cron must ship with them) + the FastCGI purge queue + `sync`.
    - **Milestone 4**: `clean`, `secure`, `maintenance`, `info`, `log`, `db tune/optimize/slowlog`. This completes Phase 1 ([01](01-PRD.md) §5).
    - **Milestone 5** (Phase 2): `monitor` daemon + alerts + WP security auditor.
-   - **Milestone 6** (Phase 3): `backup`/`restore`, `site clone`, `stack tune`, `import --from-wordops`.
+   - **Milestone 6** (Phase 3): local `backup`/`restore`, `site clone`, `stack tune`, `import --from-wordops`.
+   - **Milestone 7** (Phase 3): S3 backups ([08](08-BACKUPS.md)), in this order: `init` with its safety probes, `run`, `restore` and `recover`, then retention, checks and alerts. Restore comes before retention, so nothing is deleted until restoring is proven.
 2. **Test Harness**:
    - **Unit tests**: CLI flag parsing (all WordOps flags), RAM math calculations, password/salt generation, Nginx vhost rendering diffs.
    - **Containerized E2E Tests**: `systemd`-enabled containers for every supported release (Ubuntu 22.04/24.04/26.04, Debian 12/13) on **both `linux/amd64` and `linux/arm64`** running `awxops stack install` -> `awxops site create test.local --wpfc` -> `curl` verifying `X-Cache-Status: MISS` then `HIT`, Redis Unix socket connectivity, security headers present on PHP & static responses, and idle memory `< 400 MB` (excluding page cache).
@@ -326,4 +345,5 @@ Because `awxops` will primarily be built by a coding agent, the implementation m
    - **Nginx Rule Tests** (E2E): `/wp-config.php`, `/wp-content/uploads/x.php` and `/.env` return `403`; a tracking-only query string (`?utm_source=x`) gets `HIT`; a static asset carries the security headers and exactly one `Cache-Control`.
    - **Purge Tests** (E2E): editing a post through WP-CLI makes its next request a `MISS`, while another site's cached pages stay `HIT`.
    - **Upgrade Test**: a Debian 12 server with two sites is `dist-upgrade`d to Debian 13; after `awxops maintenance --sync-repos`, `awxops sync` and `awxops stack tune --profile=auto --apply`, both sites still pass the cache and header checks.
+   - **S3 Backup Tests**: the list in [08 §8](08-BACKUPS.md), against a real throwaway bucket.
    - **Rollback Tests**: a deliberately broken template fails validation, exits `4`, and leaves every live file byte-for-byte unchanged.

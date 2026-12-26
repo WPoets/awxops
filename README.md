@@ -91,13 +91,18 @@ awxops collection show default
 sudo awxops site create example.com --wpfc -le --collection=default
 sudo awxops collection add agency --from https://example.com/my-collection.toml --set-default
 
-# 4. Inspect stack services, RAM, and site details
+# 4. Update plugins and themes (backs up first), or run any WP-CLI command as the site's user
+sudo awxops update example.com --check
+sudo awxops update example.com
+sudo awxops wp example.com plugin install woocommerce --activate
+
+# 5. Inspect stack services, RAM, and site details
 awxops stack status
 awxops info --ram
 awxops site list
 awxops site info example.com
 
-# 5. Re-tune after resizing a VPS, clean caches, optimize DB, harden SSH, or self-update
+# 6. Re-tune after resizing a VPS, clean caches, optimize DB, harden SSH, or self-update
 sudo awxops stack tune --profile=auto --apply
 sudo awxops clean --all
 sudo awxops db optimize example.com --convert-innodb --clean-transients

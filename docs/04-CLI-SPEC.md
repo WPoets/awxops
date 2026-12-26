@@ -187,7 +187,7 @@ All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` co
 - `awxops ssl renew [<domain>] [--force]`: Automated renewal entrypoint invoked twice daily by `awxops-ssl-renew.timer` (reloads Nginx atomically when certs renew).
 - `awxops cron run [<domain>]`: Runs due WP-Cron events for every active WordPress site (or one), one site at a time, each as its own site user. Invoked every 5 minutes by `awxops-wpcron.timer`; safe to run by hand.
 - `awxops monitor <status|top|daemon|test-alert|audit>`: Live resource dashboard, background watchdog daemon control, and security audit.
-- `awxops backup <create|list|restore> [<domain>] [--dest=<local|s3>]`: Low-I/O `nice -n 19 ionice -c3` DB dump + `zstd` archive.
+- `awxops backup <create|list|restore> [<domain>]`: Low-I/O `nice -n 19 ionice -c3` DB dump + `zstd` archive in `/var/www/<domain>/backups`. S3 upload is not implemented: `--dest=s3` only labels the record.
 - `awxops shell-init`: Outputs a POSIX/bash/zsh shell function (`wo()`/`awxops()`) so `awxops site cd <domain>` can change the parent shell's directory (since a child binary cannot `chdir` its parent shell).
 - `awxops import --from-wordops`: Reads `/var/lib/wo/dbase.db` and adopts existing WordOps sites into `awxops`.
 

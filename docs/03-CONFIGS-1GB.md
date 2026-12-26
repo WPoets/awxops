@@ -248,8 +248,8 @@ location ~ /\.(?!well-known).* {
     log_not_found off;
 }
 
-# Block sensitive WordPress & backup files
-location ~* /(?:wp-config\.php|wp-config-sample\.php|readme\.html|license\.txt|debug\.log|\.(?:bak|conf|dist|fla|in[ci]|log|psd|sh|sql|sw[op]))$ {
+# Block wp-config copies, database dumps, backups, logs & config files, whatever their name
+location ~* (?:/(?:readme\.html|license\.txt|wp-config[^/]*\.(?:php[^/]*|txt))|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|conf|dist|inc|ini|log|sh)|~)$ {
     deny all;
     access_log off;
     log_not_found off;
@@ -285,6 +285,8 @@ location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
     add_header Cache-Control "public, max-age=15552000, immutable";   # 180 days; not `expires`, which would add a second Cache-Control
 }
 ```
+
+PHP and HTML sites use `common/locations.conf` instead. It blocks database dumps and backup copies too, but not logs, configs or scripts, which such sites may publish on purpose.
 
 ### 2.5 WordPress Site Vhost (`/etc/nginx/sites-available/<domain>`)
 Rendered from `templates/nginx/sites/vhost-wp.conf`. Example for `--wpfc -le`:
@@ -350,6 +352,8 @@ server {
     return 444;
 }
 ```
+
+**Visitor IPs behind Cloudflare** (`/etc/nginx/conf.d/01-cloudflare-realip.conf`): one `set_real_ip_from` per Cloudflare range, plus `real_ip_header CF-Connecting-IP`. Without it, `$binary_remote_addr` and the access logs hold Cloudflare's address, and rate limits hit every visitor behind it. The header is ignored from any other address, so it can't be forged by connecting to the server directly. Nginx accepts only one `real_ip_header` per level, so the file is left out if another file in `conf.d/` (or a hand-edited `nginx.conf`) sets it. The ranges are built into `awxops` ([source](https://www.cloudflare.com/ips/)); a new range works as if this file were missing until the next release.
 
 ### 2.6 FastCGI Cache Purging
 PHP can't purge the cache itself: cache files belong to `www-data` in `0700` directories, and `open_basedir` keeps PHP out of `/var/cache/nginx` anyway. So purging is split in two:
@@ -629,8 +633,12 @@ enabled = true
 port = {{ ssh_port }}
 backend = systemd
 
+# The website jails read Nginx's log files; Ubuntu 24.04 defaults to the systemd journal.
+# They skip private addresses: a load balancer on one would otherwise be banned for its visitors.
 [nginx-http-auth]
 enabled = true
+backend = auto
+ignoreip = %(default/ignoreip)s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
 logpath = /var/log/nginx/error.log
           /var/www/*/logs/error.log
 
@@ -638,22 +646,43 @@ logpath = /var/log/nginx/error.log
 enabled = true
 filter = awxops-wplogin
 port = http,https
-logpath = /var/www/*/logs/access.log
+backend = auto
+ignoreip = %(default/ignoreip)s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
+logpath = /var/log/nginx/access.log
+          /var/www/*/logs/access.log
 findtime = 2m
 maxretry = 8
 
+# These 404s are only in the access logs. The filter's own webmail list also has `mail`, which
+# would ban visitors who follow broken links such as /mail-order/.
 [nginx-botsearch]
 enabled = true
+filter = nginx-botsearch[webmail="roundcube|horde|(v-?)?webmail"]
 port = http,https
-logpath = /var/log/nginx/error.log
-          /var/www/*/logs/error.log
+backend = auto
+ignoreip = %(default/ignoreip)s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
+logpath = /var/log/nginx/access.log
+          /var/www/*/logs/access.log
+```
+`/etc/fail2ban/jail.d/00-awxops.conf`:
+```ini
+# Fail2Ban's own default, written out because the website jails in awxops.conf add to it.
+# Don't edit: to never ban an address, set ignoreip under [DEFAULT] in /etc/fail2ban/jail.local.
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1
 ```
 `/etc/fail2ban/filter.d/awxops-wplogin.conf`:
 ```ini
 [Definition]
 # A failed WordPress login re-renders the form (200); a successful one redirects (302). 429 = already rate-limited.
-failregex = ^<HOST> \S+ \S+ \[[^\]]+\] "POST /wp-login\.php[^"]*" (?:200|429)
+# Fail2Ban cuts the date out before matching, so the brackets are empty.
+failregex = ^<HOST> \S+ \S+ \[[^\]]*\] "POST /wp-login\.php[^"]*" (?:200|429)
 ignoreregex =
 ```
+- `backend = auto` for the website jails: Ubuntu 24.04 sets `backend = systemd` for every jail, and with it `logpath` is ignored and nothing is ever banned.
+- `ignoreip`: `%(default/ignoreip)s` keeps the admin's own list from `jail.local`. It must be defined somewhere or Fail2Ban won't start, so `00-awxops.conf` sets it with the lowest priority.
+- A jail without any log file also stops Fail2Ban, and SSH protection with it. `stack install --fail2ban` and `stack purge --nginx` therefore create empty logs in `/var/log/nginx`.
+- `awxops sync` rewrites these files and keeps the SSH port. Put local changes in `/etc/fail2ban/jail.local`.
+- Behind a load balancer or another proxy, see [USAGE §3.7](USAGE.md#cloudflare-load-balancers-and-other-proxies).
 - `backend = systemd` for `sshd`: Debian 12 and 13 have no `/var/log/auth.log` by default, only the journal. It needs `python3-systemd`, which `--fail2ban` installs.
 - Log globs are expanded when Fail2Ban starts, so `site create` and `site delete` run `fail2ban-client reload`.

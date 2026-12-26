@@ -16,6 +16,6 @@ pub enum MonitorSubcommand {
     Daemon,
     /// Send a synthetic test alert to configured channels
     TestAlert,
-    /// On-demand security & WordPress checksum audit across all sites
+    /// Audit all WordPress sites: permissions, core files, suspicious PHP (exits 7 if it finds problems)
     Audit,
 }

@@ -68,6 +68,7 @@ Available on every subcommand:
 | `4` | Pre-flight or config validation failed (`nginx -t`, `php-fpm -t`, unsupported OS, PHP worker budget exceeded) |
 | `5` | Target resource or site not found |
 | `6` | External command failure (`apt-get`, `wp`, `systemctl`, `acme.sh`, APT lock timeout, checksum mismatch) |
+| `7` | A WordPress audit ran, but found problems or could not finish a check |
 
 ---
 
@@ -271,7 +272,7 @@ sudo awxops secure --ssh
 # Add HTTP Basic Auth to wp-login.php & /wp-admin/ (excluding admin-ajax.php)
 sudo awxops secure --wp-admin example.com --user=wpoetsops --pass='StrongPass!'
 
-# Run WordPress permissions, wp-config.php (0600), and core checksum audit
+# Audit one site: permissions, changed core files, PHP in uploads, suspicious code (exits 7 on problems)
 sudo awxops secure --wp-audit example.com
 
 # Re-apply webroot (user:user 2750/0640), wp-config.php (0600), tmp/, and Nginx group access
@@ -280,9 +281,69 @@ sudo awxops secure --fix-perms example.com   # or omit domain for all sites
 # Telemetry & alerting
 awxops monitor status --json
 awxops monitor top
-sudo awxops monitor audit
+sudo awxops monitor audit                     # The same audit for every WordPress site
 sudo awxops monitor test-alert
 ```
+
+**Blocked files.** Nginx answers `403` for database dumps (`.sql`, `.sql.gz`) and backup copies (`.bak`, `.old`, `.orig`, `.save`, `.swp`, `~`). On WordPress sites it also blocks copies of `wp-config.php` and `.log`, `.conf`, `.ini`, `.inc`, `.dist` and `.sh` files. To offer one for download, add `location = /path/file.sh { }` to a `.conf` file in `/var/www/<domain>/conf/nginx/`, then run `sudo nginx -t && sudo systemctl reload nginx`.
+
+**Bans.** Fail2Ban blocks an address on ports 80 and 443 for an hour after 8 failed WordPress logins in 2 minutes, 5 wrong `--wp-admin` passwords in 10 minutes, or 5 scans for tools such as phpMyAdmin in 10 minutes.
+```bash
+sudo fail2ban-client status awxops-wplogin    # Who is banned
+sudo fail2ban-client unban 198.51.100.7       # Lift a ban
+```
+To never ban an address, such as your office, list it in `/etc/fail2ban/jail.local`, then run `sudo fail2ban-client reload`:
+```ini
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1 198.51.100.7
+```
+
+#### Cloudflare, load balancers and other proxies
+
+Behind a proxy, Nginx must be told where to find the visitor's IP. If it isn't, everyone shares one login limit, and **Fail2Ban can ban the proxy, which takes every site offline for an hour**.
+
+| In front of the server | What to do |
+| :--- | :--- |
+| Nothing, or only Cloudflare | Nothing. Cloudflare is set up automatically. |
+| Load balancer, CDN or reverse proxy (HTTP/HTTPS mode) | Follow the steps below |
+| Cloudflare, then a load balancer | Follow the steps below, and trust Cloudflare's ranges too (step 2) |
+| Cloudflare Tunnel on this server | Follow the steps below, with `set_real_ip_from 127.0.0.1;`, `set_real_ip_from ::1;` and `real_ip_header CF-Connecting-IP;` |
+| TCP load balancer that keeps the visitor's IP (e.g. AWS NLB with client IP preservation) | Nothing |
+| TCP load balancer using the PROXY protocol | Not supported. Use HTTP/HTTPS mode. |
+
+Do this **before** sending traffic through the proxy. If a server is already behind one, do it before you run `awxops sync` on v0.1.19 or later.
+
+1. **Set up the proxy.** It must pass on the original `Host` header and add the visitor's IP to `X-Forwarded-For`. For sites with SSL, it must connect to this server over **HTTPS (port 443)**, because plain HTTP is redirected to HTTPS and would loop.
+2. **Tell Nginx which addresses to trust.** Create `/etc/nginx/conf.d/realip.conf` with every address or range the proxy connects from:
+   ```nginx
+   set_real_ip_from 203.0.113.10;
+   set_real_ip_from 203.0.113.11;
+   real_ip_header X-Forwarded-For;
+   real_ip_recursive on;
+   ```
+   List only the proxy's own addresses: anyone you trust here can pretend to be any visitor. If Cloudflare is in front of the load balancer, add its ranges too, **before** step 4:
+   ```bash
+   grep -h set_real_ip_from /etc/nginx/conf.d/01-cloudflare-realip.conf | sudo tee -a /etc/nginx/conf.d/realip.conf
+   ```
+3. **Tell Fail2Ban never to ban the proxy.** Add the same addresses to `ignoreip` in `/etc/fail2ban/jail.local`, as shown above. Website bans already skip private addresses (`10.x`, `172.16–31.x`, `192.168.x`, `fc00::/7`).
+4. **Apply it.** Your file replaces the Cloudflare one, which `sync` removes:
+   ```bash
+   sudo awxops sync
+   ```
+5. **Check it.** Open the site from your phone. The first column must show the phone's public IP, not the proxy's:
+   ```bash
+   sudo tail /var/www/example.com/logs/access.log
+   ```
+
+**Bans don't reach visitors behind a proxy.** The server only ever sees connections from the proxy, so a banned visitor still gets through. The login limit still works for each visitor. To block someone completely, use the proxy's own firewall.
+
+**If the proxy can only use plain HTTP to this server**, keep the site without SSL in `awxops` and let the proxy handle HTTPS. The proxy must also send `X-Forwarded-Proto`, and WordPress needs this right after `<?php` in `wp-config.php`, or `/wp-admin/` redirects in a loop:
+```php
+if (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https') {
+    $_SERVER['HTTPS'] = 'on';
+}
+```
+Then run `sudo systemctl reload php8.4-fpm` (use the site's PHP version).
 
 ### 3.8 Maintenance, Backups, SSL, Cron & Import
 ```bash
@@ -292,7 +353,7 @@ sudo awxops self-update                       # Update awxops binary to latest r
 sudo awxops ssl renew                         # Renew native & acme.sh certs (also run by timer)
 sudo awxops cron run                          # Run due WP-Cron events as each site's Linux user
 sudo awxops backup create example.com         # Low-I/O MariaDB dump + tar.zst archive
-sudo awxops sync                              # Re-render vhosts/pools from SQLite state
+sudo awxops sync                              # Re-render Nginx rules, vhosts and pools (run after self-update)
 sudo awxops import --from-wordops             # Import existing sites from /var/lib/wo/dbase.db
 ```
 

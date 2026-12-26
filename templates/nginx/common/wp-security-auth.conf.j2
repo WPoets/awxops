@@ -5,8 +5,8 @@ location ~ /\.(?!well-known).* {
     log_not_found off;
 }
 
-# Block sensitive WordPress & backup files
-location ~* /(?:wp-config\.php|wp-config-sample\.php|readme\.html|license\.txt|debug\.log|\.(?:bak|conf|dist|fla|in[ci]|log|psd|sh|sql|sw[op]))$ {
+# Block wp-config copies, database dumps, backups, logs & config files, whatever their name
+location ~* (?:/(?:readme\.html|license\.txt|wp-config[^/]*\.(?:php[^/]*|txt))|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|conf|dist|inc|ini|log|sh)|~)$ {
     deny all;
     access_log off;
     log_not_found off;

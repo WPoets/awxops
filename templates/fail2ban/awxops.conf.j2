@@ -11,8 +11,12 @@ enabled = true
 port = {{ ssh_port }}
 backend = systemd
 
+# The website jails read Nginx's log files; Ubuntu 24.04 defaults to the systemd journal.
+# They skip private addresses: a load balancer on one would otherwise be banned for its visitors.
 [nginx-http-auth]
 enabled = true
+backend = auto
+ignoreip = %(default/ignoreip)s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
 logpath = /var/log/nginx/error.log
           /var/www/*/logs/error.log
 
@@ -20,13 +24,20 @@ logpath = /var/log/nginx/error.log
 enabled = true
 filter = awxops-wplogin
 port = http,https
+backend = auto
+ignoreip = %(default/ignoreip)s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
 logpath = /var/log/nginx/access.log
           /var/www/*/logs/access.log
 findtime = 2m
 maxretry = 8
 
+# These 404s are only in the access logs. The filter's own webmail list also has `mail`, which
+# would ban visitors who follow broken links such as /mail-order/.
 [nginx-botsearch]
 enabled = true
+filter = nginx-botsearch[webmail="roundcube|horde|(v-?)?webmail"]
 port = http,https
-logpath = /var/log/nginx/error.log
-          /var/www/*/logs/error.log
+backend = auto
+ignoreip = %(default/ignoreip)s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
+logpath = /var/log/nginx/access.log
+          /var/www/*/logs/access.log

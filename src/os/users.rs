@@ -192,6 +192,15 @@ pub fn run_as_user(
     Ok(out)
 }
 
+/// Let Nginx's workers read the HTTP Basic Auth files; without this every protected page is a 500.
+pub fn give_nginx_htpasswd_access() -> Result<()> {
+    let dir = Path::new("/etc/awxops/htpasswd");
+    if !dir.exists() {
+        return Ok(());
+    }
+    chown_recursive(dir, "root", "www-data")
+}
+
 /// Set `owner:group` recursively via `chown -R`.
 pub fn chown_recursive(path: &Path, owner: &str, group: &str) -> Result<()> {
     let spec = format!("{owner}:{group}");

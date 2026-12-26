@@ -5,6 +5,13 @@ location ~ /\.(?!well-known).* {
     log_not_found off;
 }
 
+# Block database dumps & backup copies of files
+location ~* (?:\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?)|~)$ {
+    deny all;
+    access_log off;
+    log_not_found off;
+}
+
 # Static asset caching + suppress noisy logs
 location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
     access_log off;

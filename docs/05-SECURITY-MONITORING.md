@@ -16,9 +16,12 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
 - **Nginx Edge Rate Limiting (`limit_req_zone`)**:
   - `/wp-login.php`: `1 req/sec`, `burst=5`, returning HTTP `429` before touching PHP-FPM or MariaDB (stops credential stuffing with near-zero CPU/RAM).
   - `/xmlrpc.php`: Denied (`403`/`444`) by default.
+  - Sites behind Cloudflare are limited by the visitor's own IP (03 §2.5).
 - **Fail2Ban (Minimal Footprint Mode)**:
   - Uses `nftables` sets (`banaction = nftables-multiport`) instead of legacy `iptables` chains.
-  - Enabled jails: `sshd`, `nginx-http-auth`, `awxops-wplogin` (bans IPs exceeding 8 failed/429 `wp-login.php` hits in 2m), `nginx-botsearch` (blocks high-rate `.env` / `wp-config.php~` / `phpinfo.php` scanners).
+  - Enabled jails: `sshd`, `nginx-http-auth`, `awxops-wplogin` (bans IPs after 8 failed/429 `wp-login.php` hits in 2m), `nginx-botsearch` (bans IPs after 5 `404`s in 10m on phpMyAdmin, webmail, `cgi-bin` or missing `wp-login.php` URLs).
+  - The website jails never ban private addresses, where load balancers usually sit. Behind Cloudflare or another proxy, a ban can't stop the visitor, because connections come from the proxy; the login limit still applies.
+  - Servers behind a proxy other than Cloudflare need setup first: [USAGE §3.7](USAGE.md#cloudflare-load-balancers-and-other-proxies).
 
 ### Layer 3: OS & Site Isolation
 - Each site created with `--pool=isolated` runs under its own unprivileged Linux user (`awx_<slug>`), preventing cross-site file read/write via PHP.
@@ -57,11 +60,14 @@ Instead of waiting for the Linux kernel OOM killer to kill MariaDB randomly:
   - Nothing else. Nginx's cache manager already keeps the FastCGI cache under `max_size`, and the kernel frees page cache on its own under pressure, so the daemon touches neither.
 
 ### 2.3 Security & Integrity Audits (`awxops monitor audit` / `awxops secure --wp-audit`)
-Runs without ClamAV's 1 GB RAM signature database:
-1. **WP Core Integrity**: Checks SHA256 hashes natively, or runs `wp core verify-checksums` as the site user (never with `--allow-root`) per WP site; alerts immediately if core files are modified.
-2. **Suspicious File Detection**: Fast Rust directory walk over `wp-content/uploads/` looking for unexpected `.php` / `.phtml` / `.phar` files, and scanning recently modified `.php` files (<24h) for common webshell signatures (`eval(base64_decode`, `gzinflate(`, `str_rot13(`) with low false-positive reporting.
+Runs on demand, as root, without ClamAV's 1 GB RAM signature database:
+1. **WP Core Integrity**: Runs `wp core verify-checksums` as the site user (never with `--allow-root`) and lists changed, missing and unexpected core files. WP-CLI's cache and config are ignored, because the site could have written them. `readme.html` and `license.txt` are skipped.
+2. **Suspicious File Detection**: Lists `.php` / `.phtml` / `.phar` files in `wp-content/uploads/` (except the empty `index.php` files plugins add), and PHP files changed in the last 24 hours that `eval` decoded text or visitor input. `eval` or a decoder alone is normal plugin code and isn't reported.
 3. **Permission Drift Check**: Flags world-writable (`o+w`) files/dirs, and any `wp-config.php` whose mode isn't `0600`.
-4. **Auth & Log Anomaly Digest**: Summarizes top blocked scanner IPs, `wp-login.php` 429 bursts, and SSH failed attempts.
+
+The command exits `7` if it finds a problem or can't finish a check, so a failed checksum download never looks like a clean site. An enabled file editor (`DISALLOW_FILE_EDIT`) is only noted.
+
+**Not implemented yet:** scheduled audits with alerts, and a digest of blocked scanner IPs, `wp-login.php` 429 bursts and failed SSH logins.
 
 ### 2.4 Alerting Channels (`/etc/awxops/config.toml`)
 Thresholds and channels live in the `[monitor]` and `[alerts]` sections of `/etc/awxops/config.toml`. [02 §4.5](02-ARCHITECTURE.md) owns the keys and defaults; they aren't repeated here, so the two docs can't drift apart.

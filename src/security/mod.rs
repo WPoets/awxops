@@ -1,12 +1,12 @@
+pub mod audit;
+
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use askama::Template;
-use serde::Serialize;
 
 use crate::cli::secure::SecureArgs;
 use crate::cli::GlobalOpts;
@@ -17,56 +17,22 @@ use crate::os::firewall::{allow_backend_port_for_cidrs, run_ufw};
 use crate::os::release::detect_nginx_capabilities;
 use crate::os::systemd::{daemon_reload, is_active, is_enabled, reload, restart};
 use crate::os::users::{
-    enforce_webroot_permissions, ensure_site_tmp_permissions, require_root, run_as_user,
+    enforce_webroot_permissions, ensure_site_tmp_permissions, give_nginx_htpasswd_access,
+    require_root,
 };
-use crate::templates::{
-    render_site_vhost, Fail2BanDaemonConfTemplate, Fail2BanJailTemplate, SshdConfTemplate,
-    VhostBackendTemplate,
-};
+use crate::stack::fail2ban_configs;
+use crate::templates::{render_site_vhost, SshdConfTemplate, VhostBackendTemplate};
 use crate::util::output::{OutputContext, PlanStep};
 use crate::util::password::{format_htpasswd_apr1, validate_wp_username};
 use crate::util::tx::{atomic_write_file, ConfigTransaction, ValidationTarget};
 
-#[derive(Debug, Serialize)]
-pub struct WpAuditSiteResult {
-    pub domain: String,
-    pub wp_config_mode_ok: bool,
-    pub disallow_file_edit: bool,
-    pub core_checksums_ok: Option<bool>,
-    pub suspicious_uploads: Vec<String>,
-    pub recent_webshell_hits: Vec<String>,
-    pub world_writable_paths: Vec<String>,
-}
-
 pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
-    if !global.dry_run && args.wp_audit.is_none() {
-        require_root()?;
-    }
-
     if let Some(ref target) = args.wp_audit {
-        let filter = if target.is_empty() {
-            None
-        } else {
-            Some(target.clone())
-        };
-        let results = run_wp_audit(filter.as_deref())?;
-        if global.json {
-            out.print_json_ok(&results);
-        } else {
-            for r in &results {
-                out.info(format!(
-                    "Audit {}: wp-config=0600:{}, DISALLOW_FILE_EDIT:{}, checksums:{:?}, suspicious_uploads:{}, webshell_hits:{}, world_writable:{}",
-                    r.domain,
-                    r.wp_config_mode_ok,
-                    r.disallow_file_edit,
-                    r.core_checksums_ok,
-                    r.suspicious_uploads.len(),
-                    r.recent_webshell_hits.len(),
-                    r.world_writable_paths.len(),
-                ));
-            }
-        }
-        return Ok(());
+        let domain = Some(target.as_str()).filter(|d| !d.is_empty());
+        return audit::handle_audit(domain, global, out);
+    }
+    if !global.dry_run {
+        require_root()?;
     }
 
     let mut cfg = AwxConfig::load_default_path()?;
@@ -80,6 +46,7 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
                 format!("{line}\n").as_bytes(),
                 0o640,
             )?;
+            give_nginx_htpasswd_access()?;
         }
         actions.push("Updated backend tools HTTP Basic Auth (/etc/awxops/htpasswd/22222)".into());
     }
@@ -120,7 +87,6 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
             ssh_port,
         }
         .render()?;
-        let f2b_jail = Fail2BanJailTemplate { ssh_port }.render()?;
 
         if !global.dry_run {
             if args.sshport.is_some() {
@@ -152,17 +118,10 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
             }
 
             if Path::new("/etc/fail2ban").exists() {
-                atomic_write_file(
-                    Path::new("/etc/fail2ban/fail2ban.d/awxops.conf"),
-                    Fail2BanDaemonConfTemplate.render()?.as_bytes(),
-                    0o644,
-                )?;
-                atomic_write_file(
-                    Path::new("/etc/fail2ban/jail.d/awxops.conf"),
-                    f2b_jail.as_bytes(),
-                    0o644,
-                )?;
-                let _ = Command::new("fail2ban-client").arg("reload").status();
+                for (path, text) in fail2ban_configs(Some(ssh_port))? {
+                    atomic_write_file(Path::new(path), text.as_bytes(), 0o644)?;
+                }
+                let _ = Command::new("fail2ban-client").arg("reload").output();
             }
             if let Some(new_port) = args.sshport {
                 if new_port != 22 {
@@ -305,6 +264,7 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
             return Ok(());
         }
         tx.commit()?;
+        give_nginx_htpasswd_access()?;
         db.update_site(&site)?;
         actions.push(format!(
             "Updated wp-admin HTTP Basic Auth for {} (enabled={})",
@@ -364,130 +324,6 @@ pub fn has_nonempty_authorized_keys() -> bool {
             .map(|c| c.lines().any(|l| !l.trim().is_empty() && !l.trim().starts_with('#')))
             .unwrap_or(false)
     })
-}
-
-pub fn run_wp_audit(domain_filter: Option<&str>) -> Result<Vec<WpAuditSiteResult>> {
-    let db = StateDb::open_default()?;
-    let sites = db.list_sites()?;
-    let mut results = Vec::new();
-
-    for site in sites {
-        if let Some(d) = domain_filter {
-            if site.domain != d {
-                continue;
-            }
-        }
-        if !matches!(site.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain") {
-            continue;
-        }
-        let webroot = Path::new(&site.webroot);
-        let wp_config = webroot.join("wp-config.php");
-
-        let wp_config_mode_ok = fs::metadata(&wp_config)
-            .map(|m| (m.permissions().mode() & 0o777) == 0o600)
-            .unwrap_or(false);
-
-        let disallow_file_edit = fs::read_to_string(&wp_config)
-            .map(|c| c.contains("DISALLOW_FILE_EDIT") && c.contains("true"))
-            .unwrap_or(false);
-
-        let core_checksums_ok = if Path::new("/usr/local/bin/wp").exists() {
-            let user = site.linux_user.as_deref().unwrap_or("www-data");
-            let tmp_dir = format!("/var/www/{}/tmp", site.domain);
-            let cache_dir = format!("{tmp_dir}/wp-cli");
-            Some(
-                run_as_user(
-                    user,
-                    &[("HOME", &tmp_dir), ("WP_CLI_CACHE_DIR", &cache_dir)],
-                    "wp",
-                    &["core", "verify-checksums", &format!("--path={}", site.webroot)],
-                )
-                .is_ok(),
-            )
-        } else {
-            None
-        };
-
-        let mut suspicious_uploads = Vec::new();
-        let uploads_dir = webroot.join("wp-content/uploads");
-        if uploads_dir.exists() {
-            scan_uploads_for_php(&uploads_dir, &mut suspicious_uploads);
-        }
-
-        let mut recent_webshell_hits = Vec::new();
-        let mut world_writable_paths = Vec::new();
-        if webroot.exists() {
-            scan_webroot_security(webroot, &mut recent_webshell_hits, &mut world_writable_paths);
-        }
-
-        results.push(WpAuditSiteResult {
-            domain: site.domain,
-            wp_config_mode_ok,
-            disallow_file_edit,
-            core_checksums_ok,
-            suspicious_uploads,
-            recent_webshell_hits,
-            world_writable_paths,
-        });
-    }
-
-    Ok(results)
-}
-
-fn scan_uploads_for_php(dir: &Path, out: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            scan_uploads_for_php(&p, out);
-        } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-            let lower = ext.to_ascii_lowercase();
-            if matches!(lower.as_str(), "php" | "phtml" | "phar" | "php5" | "php7") {
-                out.push(p.display().to_string());
-            }
-        }
-    }
-}
-
-fn scan_webroot_security(
-    dir: &Path,
-    webshell_hits: &mut Vec<String>,
-    world_writable: &mut Vec<String>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let now = std::time::SystemTime::now();
-    for e in entries.flatten() {
-        let p = e.path();
-        if let Ok(meta) = e.metadata() {
-            if (meta.permissions().mode() & 0o002) != 0 {
-                world_writable.push(p.display().to_string());
-            }
-            if meta.is_dir() {
-                scan_webroot_security(&p, webshell_hits, world_writable);
-            } else if p.extension().and_then(|s| s.to_str()) == Some("php") {
-                let recently_modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| now.duration_since(m).ok())
-                    .map(|d| d.as_secs() < 86400)
-                    .unwrap_or(false);
-                if recently_modified {
-                    if let Ok(content) = fs::read_to_string(&p) {
-                        if content.contains("eval(base64_decode")
-                            || content.contains("gzinflate(")
-                            || content.contains("str_rot13(")
-                        {
-                            webshell_hits.push(p.display().to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn render_ssh_socket_dropin(ssh_port: u16) -> String {

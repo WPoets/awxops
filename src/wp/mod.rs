@@ -22,11 +22,11 @@ use crate::util::output::{OutputContext, PlanStep};
 
 const PRE_UPDATE_LABEL: &str = "-preupdate";
 
-fn is_wordpress(site: &SiteRecord) -> bool {
+pub fn is_wordpress(site: &SiteRecord) -> bool {
     matches!(site.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain")
 }
 
-fn require_wordpress(db: &StateDb, domain: &str) -> Result<SiteRecord> {
+pub fn require_wordpress(db: &StateDb, domain: &str) -> Result<SiteRecord> {
     let site = db.get_site_required(domain)?;
     if !is_wordpress(&site) {
         return Err(AwxError::InvalidArgs(format!(

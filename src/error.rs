@@ -3,6 +3,9 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, AwxError>;
 
+/// Exit code of an audit that ran, but found problems or could not finish a check.
+pub const AUDIT_PROBLEMS_EXIT_CODE: i32 = 7;
+
 #[derive(Debug, Error)]
 pub enum AwxError {
     #[error("{0}")]

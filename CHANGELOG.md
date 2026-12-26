@@ -2,6 +2,20 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.1.19] - 2026-12-26
+
+**After upgrading, run `sudo awxops sync` once** so existing servers get the new Nginx and Fail2Ban rules. It rewrites site vhosts, so keep custom rules in `/var/www/<domain>/conf/nginx/*.conf`.
+
+**If the server is behind a load balancer or proxy other than Cloudflare, [set up visitor IPs](https://github.com/WPoets/awxops/blob/main/docs/USAGE.md#cloudflare-load-balancers-and-other-proxies) before running `sync`.** Fail2Ban's website bans now work, and could otherwise ban the proxy and take every site offline.
+
+### What Changed
+- **Fixed backup files being downloadable**: Nginx blocked names like `/.sql` but not `/dump.sql` or `/wp-config.php.bak`. WordPress sites now block copies of `wp-config.php`, database dumps, backup copies, logs and config files whatever their name. PHP and HTML sites block database dumps and backup copies.
+- **Fixed login limits behind Cloudflare**: Nginx saw Cloudflare's address instead of the visitor's, so one visitor could use up the login limit for everyone on that address. The visitor's IP is now used for limits and logs, and is trusted only from Cloudflare's own ranges. A server that already sets `real_ip_header` in `/etc/nginx/conf.d/` keeps its own setup.
+- **Fixed Fail2Ban never banning anyone on websites**: The login rule couldn't match a log line, the scanner rule read the wrong log, on Ubuntu 24.04 no website rule read the logs at all, and a new install didn't load the rules until a site was created. Repeated failed logins and scans are now banned for an hour. Private addresses are never banned, and your own `ignoreip` list in `/etc/fail2ban/jail.local` is respected. SSH bans were not affected.
+- **Fixed `secure --wp-admin` breaking logins**: Nginx couldn't read the password file, so protected pages returned `500` even with the right password. `secure --auth` had the same problem. `sync` repairs existing sites.
+- **Clearer audits (`secure --wp-audit`, `monitor audit`)**: They list the files involved, and exit with the new code `7` if they find problems or can't finish a check. A mistyped domain is an error, and both need `sudo`.
+- **More reliable audits**: They report unexpected files in WordPress core folders, use checksums the site can't tamper with, detect code that runs visitor input, and no longer flag ordinary plugins for using `gzinflate()` or `str_rot13()`.
+
 ## [v0.1.18] - 2026-12-26
 
 **After upgrading, run `sudo awxops secure --fix-perms` once** to convert existing sites.

@@ -1,0 +1,4 @@
+# Fail2Ban's own default, written out because the website jails in awxops.conf add to it.
+# Don't edit: to never ban an address, set ignoreip under [DEFAULT] in /etc/fail2ban/jail.local.
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1

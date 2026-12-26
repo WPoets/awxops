@@ -15,7 +15,7 @@ use crate::config::AwxConfig;
 use crate::db::StateDb;
 use crate::error::Result;
 use crate::os::systemd::is_active;
-use crate::security::run_wp_audit;
+use crate::security::audit::handle_audit;
 use crate::util::output::OutputContext;
 
 #[derive(Debug, Serialize)]
@@ -48,25 +48,7 @@ pub fn handle_monitor(
         MonitorSubcommand::Top => monitor_top(out),
         MonitorSubcommand::Daemon => run_daemon(out),
         MonitorSubcommand::TestAlert => test_alert(global, out),
-        MonitorSubcommand::Audit => {
-            let results = run_wp_audit(None)?;
-            if global.json {
-                out.print_json_ok(&results);
-            } else {
-                for r in &results {
-                    out.info(format!(
-                        "{}: wp-config 0600={}, checksums={:?}, suspicious_uploads={}, webshells={}, world_writable={}",
-                        r.domain,
-                        r.wp_config_mode_ok,
-                        r.core_checksums_ok,
-                        r.suspicious_uploads.len(),
-                        r.recent_webshell_hits.len(),
-                        r.world_writable_paths.len()
-                    ));
-                }
-            }
-            Ok(())
-        }
+        MonitorSubcommand::Audit => handle_audit(None, global, out),
     }
 }
 

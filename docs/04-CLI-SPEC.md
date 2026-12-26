@@ -22,6 +22,7 @@
 | `4` | Pre-flight or config validation failed (`nginx -t`, `php-fpm -t`, insufficient RAM/disk) |
 | `5` | Target resource not found (site/stack/service missing) |
 | `6` | External command failure (`apt-get`, `wp`, `acme.sh`, `systemctl`) |
+| `7` | A WordPress audit ran, but found problems or could not finish a check. With `--json`, `status` is still `ok` and each site has its own `ok` field |
 
 ### `--json` Output Shape
 Success:
@@ -171,7 +172,7 @@ awxops secure [FLAGS]
 - `--sshport <port>` : Change SSH port and update firewall rules atomically before restarting `sshd`.
 - `--allowpassword` : Keep SSH password authentication enabled during `--ssh` hardening.
 - `--wp-admin [<domain>] [--user=<u_name> --pass=<p_word>] [--off]` : Add/remove optional HTTP Basic Auth gate in front of `wp-login.php` & `/wp-admin/` (excluding `admin-ajax.php`), following `wo secure --auth` syntax.
-- `--wp-audit [<domain>]` : Run WordPress security audit (file permissions, `wp-config.php` `0600`, core checksums, `DISALLOW_FILE_EDIT`).
+- `--wp-audit [<domain>]` : Audit one WordPress site, or all (05 §2.3). Exits `7` if it finds problems.
 
 ---
 
@@ -180,7 +181,7 @@ All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` co
 - `awxops maintenance [--security-only] [--sync-repos]`: Safe non-interactive `apt update && apt dist-upgrade` (`--force-confold`), `autoremove`, `autoclean`, plus auto-purge old logs; `--sync-repos` refreshes upstream Nginx/PHP/MariaDB/Redis APT GPG keys and source lists (`amd64` & `arm64`).
 - `awxops info [--nginx] [--php] [--mysql] [--redis] [--ram] [--arch] [--json]`: Snapshot of architecture (`amd64`/`arm64`), page size, versions, RAM usage per service, PHP limits, InnoDB pool, cache hit stats.
 - `awxops log show [<domain>] [--nginx] [--php] [--mysql] [--error] [--access] [--lines=100] [--follow]`: Tail or inspect logs cleanly.
-- `awxops sync`: Synchronize SQLite site/SSL state with Nginx vhosts and issued certificates (WordOps `wo sync` parity).
+- `awxops sync`: Synchronize SQLite site/SSL state with Nginx vhosts and issued certificates (WordOps `wo sync` parity), and refresh the shared Nginx files (`common/`, `snippets/`, `conf.d/`) after a self-update.
 - `awxops db tune [--apply] [--strict-acid] [--json]`: Analyzes live MariaDB runtime metrics (InnoDB buffer-pool hit rate, tmp disk tables, max connections) and applies hardware-scaled best-practice tuning.
 - `awxops db optimize [<domain>] [--convert-innodb] [--clean-transients] [--json]`: Audits `wp_options` autoload bloat, checks indexes, converts MyISAM -> InnoDB, and runs `mariadb-check --optimize`.
 - `awxops db slowlog [<domain>] [--lines=50]`: Summarizes slowest queries from MariaDB slow query log.

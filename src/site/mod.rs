@@ -19,14 +19,16 @@ use crate::config::{AwxConfig, WpCollection, CONFIG_PATH};
 use crate::db::{NewSite, SiteRecord, StateDb};
 use crate::error::{AwxError, Result};
 use crate::os::release::detect_nginx_capabilities;
-use crate::os::systemd::{daemon_reload, disable_now, enable_now, reload};
+use crate::os::systemd::{daemon_reload, disable_now, enable_now, is_active, reload};
 use crate::os::users::{
-    enforce_webroot_permissions, ensure_site_tmp_permissions, ensure_site_user, remove_site_user,
-    require_root, run_as_user,
+    enforce_webroot_permissions, ensure_site_tmp_permissions, ensure_site_user,
+    give_nginx_htpasswd_access, remove_site_user, require_root, run_as_user,
 };
 use crate::stack::acme::{issue_certificate, purge_certificate};
 use crate::stack::db_tools::run_mariadb_admin_sql;
-use crate::stack::rebalance_php_pools_into_tx;
+use crate::stack::{
+    fail2ban_configs, rebalance_php_pools_into_tx, stage_nginx_shared_configs, FAIL2BAN_JAIL_CONF,
+};
 use crate::templates::{render_site_vhost, WpPurgeMuPluginTemplate};
 use crate::util::output::OutputContext;
 use crate::util::password::{
@@ -1970,6 +1972,8 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     );
 
     let mut tx = ConfigTransaction::default_new();
+    // Also brings security rules from a newer awxops version to an existing server
+    stage_nginx_shared_configs(&mut tx, &cfg, false)?;
     for s in &sites {
         let vhost = render_site_vhost(s, caps.http2_modern, caps.has_quic)?;
         tx.write_file(
@@ -1986,6 +1990,12 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     }
     tx.add_validator(ValidationTarget::Nginx);
     tx.add_reload("nginx.service", false);
+    let manages_fail2ban = Path::new(FAIL2BAN_JAIL_CONF).exists();
+    if manages_fail2ban {
+        for (path, text) in fail2ban_configs(None)? {
+            tx.write_file(path, text, 0o644);
+        }
+    }
     rebalance_php_pools_into_tx(&mut tx, &db, &sites, &computed, &cfg, true)?;
 
     if global.dry_run {
@@ -1993,6 +2003,16 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
         return Ok(());
     }
     tx.commit()?;
+    give_nginx_htpasswd_access()?;
+    if manages_fail2ban && is_active("fail2ban.service") {
+        let reload = Command::new("fail2ban-client").arg("reload").output()?;
+        if !reload.status.success() {
+            out.warn(format!(
+                "Fail2Ban did not reload, so its new rules are not active: {}",
+                String::from_utf8_lossy(&reload.stderr).trim()
+            ));
+        }
+    }
     if global.json {
         out.print_json_ok(&serde_json::json!({ "synced_sites": sites.len() }));
     } else {

@@ -569,3 +569,11 @@ fn dry_run_update_plans() {
         .assert()
         .code(2);
 }
+
+#[test]
+fn audit_dry_run_names_its_target() {
+    let plan = dry_run_commands(&["secure", "--wp-audit", "example.com", "--dry-run", "--json"]);
+    assert_eq!(plan, ["audit example.com (read-only)"]);
+    let plan = dry_run_commands(&["monitor", "audit", "--dry-run", "--json"]);
+    assert_eq!(plan, ["audit all WordPress sites (read-only)"]);
+}

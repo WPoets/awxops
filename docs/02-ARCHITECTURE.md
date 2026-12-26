@@ -50,7 +50,7 @@ awxops/
 ├── templates/                  # Embedded Askama templates
 │   ├── nginx/
 │   │   ├── nginx.conf.j2
-│   │   ├── conf.d/             # 00-default-server.conf (catch-all + QUIC reuseport)
+│   │   ├── conf.d/             # 00-default-server.conf (catch-all + QUIC reuseport), 01-cloudflare-realip.conf
 │   │   ├── snippets/           # security-headers.conf (included inside server/location blocks)
 │   │   ├── common/             # wpcommon-php.conf, wpfc.conf, wp-security.conf, locations.conf
 │   │   └── sites/              # vhost-wp.conf, vhost-php.conf, vhost-html.conf, vhost-proxy.conf
@@ -199,7 +199,7 @@ MariaDB and Redis have no config syntax check. Their changes skip step 3, restar
 └── backups/                    # Local archives, including pre-update backups (S3 backups are streamed, not staged here)
 /etc/nginx/
 ├── nginx.conf
-├── conf.d/                     # 00-default-server.conf (catch-all, QUIC reuseport)
+├── conf.d/                     # 00-default-server.conf (catch-all, QUIC reuseport), 01-cloudflare-realip.conf
 ├── common/                     # Shared WP/PHP/Cache location blocks (wpfc.conf, wp-security.conf)
 ├── snippets/                   # Small includes for server/location blocks (security-headers.conf)
 ├── sites-available/            # Generated site vhosts

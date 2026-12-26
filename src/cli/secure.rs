@@ -39,7 +39,7 @@ pub struct SecureArgs {
     #[arg(long)]
     pub off: bool,
 
-    /// Run WordPress security audit (file permissions, wp-config.php 0600, checksums)
+    /// Audit one WordPress site, or all if no domain is given: permissions, core files, suspicious PHP (exits 7 if it finds problems)
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub wp_audit: Option<String>,
 

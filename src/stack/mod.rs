@@ -2,7 +2,7 @@ pub mod acme;
 pub mod db_tools;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use askama::Template;
@@ -25,7 +25,7 @@ use crate::os::firewall::configure_default_ufw;
 use crate::os::release::{detect_nginx_capabilities, detect_os_release};
 use crate::os::swap::{probe_zram_available, setup_zram_and_swap};
 use crate::os::systemd::{
-    apply_kernel_configs, daemon_reload, enable_now, is_active, unit_memory_bytes,
+    apply_kernel_configs, daemon_reload, enable_now, is_active, restart, unit_memory_bytes,
 };
 use crate::os::users::{add_user_to_group, require_root};
 use crate::templates::*;
@@ -529,28 +529,13 @@ fn install_stack(
         configure_default_ufw(22)?;
     }
     if want_fail2ban {
-        let _ = fs::create_dir_all("/var/log/nginx");
-        for p in ["/var/log/nginx/access.log", "/var/log/nginx/error.log"] {
-            if !Path::new(p).exists() {
-                let _ = fs::OpenOptions::new().create(true).append(true).open(p);
-            }
+        ensure_nginx_logs();
+        for (path, text) in fail2ban_configs(None)? {
+            atomic_write_file(Path::new(path), text.as_bytes(), 0o644)?;
         }
-        atomic_write_file(
-            Path::new("/etc/fail2ban/fail2ban.d/awxops.conf"),
-            Fail2BanDaemonConfTemplate.render()?.as_bytes(),
-            0o644,
-        )?;
-        atomic_write_file(
-            Path::new("/etc/fail2ban/filter.d/awxops-wplogin.conf"),
-            Fail2BanWpLoginFilterTemplate.render()?.as_bytes(),
-            0o644,
-        )?;
-        atomic_write_file(
-            Path::new("/etc/fail2ban/jail.d/awxops.conf"),
-            Fail2BanJailTemplate { ssh_port: 22 }.render()?.as_bytes(),
-            0o644,
-        )?;
         enable_now("fail2ban")?;
+        // APT already started it with the distro's defaults
+        restart("fail2ban")?;
     }
 
     if want_backend_tools {
@@ -654,6 +639,9 @@ fn remove_stack(
     if !pkgs.is_empty() {
         let refs: Vec<&str> = pkgs.iter().map(|s| s.as_str()).collect();
         apt_remove(&refs, purge)?;
+        if purge && flags.nginx && !all && Path::new(FAIL2BAN_JAIL_CONF).exists() {
+            ensure_nginx_logs(); // purging Nginx deletes its logs
+        }
     }
     for p in &removed_paths {
         let path = Path::new(p);
@@ -936,17 +924,108 @@ pub fn stage_all_service_configs(
     Ok(())
 }
 
+/// Fail2Ban refuses to start, SSH protection included, when a jail has no log file at all.
+fn ensure_nginx_logs() {
+    let _ = fs::create_dir_all("/var/log/nginx");
+    for p in ["/var/log/nginx/access.log", "/var/log/nginx/error.log"] {
+        if !Path::new(p).exists() {
+            let _ = fs::OpenOptions::new().create(true).append(true).open(p);
+        }
+    }
+}
+
+pub const FAIL2BAN_JAIL_CONF: &str = "/etc/fail2ban/jail.d/awxops.conf";
+
+/// Every Fail2Ban file awxops manages. Without `ssh_port`, the port already in use is kept.
+pub fn fail2ban_configs(ssh_port: Option<u16>) -> Result<[(&'static str, String); 4]> {
+    let ssh_port = ssh_port
+        .or_else(|| fail2ban_ssh_port(&fs::read_to_string(FAIL2BAN_JAIL_CONF).ok()?))
+        .unwrap_or(22);
+    Ok([
+        (
+            "/etc/fail2ban/fail2ban.d/awxops.conf",
+            Fail2BanDaemonConfTemplate.render()?,
+        ),
+        (
+            "/etc/fail2ban/filter.d/awxops-wplogin.conf",
+            Fail2BanWpLoginFilterTemplate.render()?,
+        ),
+        (
+            "/etc/fail2ban/jail.d/00-awxops.conf",
+            Fail2BanDefaultsTemplate.render()?,
+        ),
+        (
+            FAIL2BAN_JAIL_CONF,
+            Fail2BanJailTemplate { ssh_port }.render()?,
+        ),
+    ])
+}
+
+fn fail2ban_ssh_port(jail_conf: &str) -> Option<u16> {
+    jail_conf
+        .lines()
+        .skip_while(|l| l.trim() != "[sshd]")
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .find_map(|l| l.strip_prefix("port")?.trim_start().strip_prefix('='))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+const CLOUDFLARE_REALIP_CONF: &str = "/etc/nginx/conf.d/01-cloudflare-realip.conf";
+
+/// Whether an admin's own config already sets `real_ip_header` for the whole server.
+fn has_own_real_ip_setup(nginx_dir: &Path, check_nginx_conf: bool) -> bool {
+    let mut files: Vec<PathBuf> = fs::read_dir(nginx_dir.join("conf.d"))
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.retain(|p| {
+        p.extension().is_some_and(|x| x == "conf")
+            && p.file_name() != Path::new(CLOUDFLARE_REALIP_CONF).file_name()
+    });
+    if check_nginx_conf {
+        files.push(nginx_dir.join("nginx.conf"));
+    }
+    files.iter().any(|p| {
+        fs::read_to_string(p).is_ok_and(|text| {
+            text.lines()
+                .any(|l| l.trim_start().starts_with("real_ip_header"))
+        })
+    })
+}
+
 pub fn stage_nginx_configs(
     tx: &mut ConfigTransaction,
     computed: &ComputedProfile,
     cfg: &AwxConfig,
 ) -> Result<()> {
-    let caps = detect_nginx_capabilities();
     tx.write_file(
         "/etc/nginx/nginx.conf",
         NginxConfTemplate::from_profile(computed, cfg).render()?,
         0o644,
     );
+    stage_nginx_shared_configs(tx, cfg, true)
+}
+
+/// Stage every Nginx file that all sites share, except `nginx.conf` itself.
+/// `replaces_nginx_conf`: the same transaction also rewrites `nginx.conf`.
+pub fn stage_nginx_shared_configs(
+    tx: &mut ConfigTransaction,
+    cfg: &AwxConfig,
+    replaces_nginx_conf: bool,
+) -> Result<()> {
+    let caps = detect_nginx_capabilities();
+    // Nginx rejects a second `real_ip_header`, so leave an existing real-IP setup alone
+    if has_own_real_ip_setup(Path::new("/etc/nginx"), !replaces_nginx_conf) {
+        if Path::new(CLOUDFLARE_REALIP_CONF).exists() {
+            tx.remove_file(CLOUDFLARE_REALIP_CONF);
+        }
+    } else {
+        tx.write_file(
+            CLOUDFLARE_REALIP_CONF,
+            CloudflareRealIpTemplate.render()?,
+            0o644,
+        );
+    }
     tx.write_file(
         "/etc/nginx/conf.d/00-default-server.conf",
         DefaultServerTemplate {
@@ -1542,6 +1621,28 @@ fn selected_php_version(flags: &StackComponentFlags, cfg: &AwxConfig) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fail2ban_ssh_port_survives_a_rewrite() {
+        let conf = Fail2BanJailTemplate { ssh_port: 2222 }.render().unwrap();
+        assert_eq!(fail2ban_ssh_port(&conf), Some(2222));
+        assert_eq!(fail2ban_ssh_port("[awxops-wplogin]\nport = 80\n"), None);
+    }
+
+    #[test]
+    fn own_real_ip_setup_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf_d = dir.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        fs::write(dir.path().join("nginx.conf"), "http {\n    real_ip_header X-Real-IP;\n}\n").unwrap();
+        fs::write(conf_d.join("01-cloudflare-realip.conf"), "real_ip_header CF-Connecting-IP;\n").unwrap();
+        fs::write(conf_d.join("notes.conf"), "# real_ip_header is not set here\n").unwrap();
+        assert!(!has_own_real_ip_setup(dir.path(), false));
+        assert!(has_own_real_ip_setup(dir.path(), true));
+
+        fs::write(conf_d.join("cloudflare.conf"), "  real_ip_header CF-Connecting-IP;\n").unwrap();
+        assert!(has_own_real_ip_setup(dir.path(), false));
+    }
 
     #[test]
     fn test_php_packages_for_version_skips_opcache_on_8_5() {

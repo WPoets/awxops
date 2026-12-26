@@ -44,6 +44,10 @@ pub struct DefaultServerTemplate {
 }
 
 #[derive(Template)]
+#[template(path = "nginx/conf.d/01-cloudflare-realip.conf.j2", escape = "none")]
+pub struct CloudflareRealIpTemplate;
+
+#[derive(Template)]
 #[template(path = "nginx/snippets/security-headers.conf.j2", escape = "none")]
 pub struct SecurityHeadersTemplate;
 
@@ -382,6 +386,10 @@ pub struct WpPurgeMuPluginTemplate {
 pub struct Fail2BanDaemonConfTemplate;
 
 #[derive(Template)]
+#[template(path = "fail2ban/00-awxops.conf.j2", escape = "none")]
+pub struct Fail2BanDefaultsTemplate;
+
+#[derive(Template)]
 #[template(path = "fail2ban/awxops.conf.j2", escape = "none")]
 pub struct Fail2BanJailTemplate {
     pub ssh_port: u16,
@@ -555,6 +563,18 @@ pub fn render_site_vhost(site: &SiteRecord, http2_modern: bool, has_quic: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_wp_security_files_block_the_same_paths() {
+        let deny_rule = |text: &str| {
+            text.lines()
+                .find(|l| l.starts_with("location") && l.contains("wp-config"))
+                .map(str::to_string)
+        };
+        let plain = deny_rule(&WpSecurityConfTemplate.render().unwrap());
+        assert!(plain.is_some());
+        assert_eq!(plain, deny_rule(&WpSecurityAuthConfTemplate.render().unwrap()));
+    }
     use crate::config::profile::{compute_profile, HardwareInfo, ScalingOptions, StorageKind};
 
     fn profile_1gb() -> ComputedProfile {
@@ -673,6 +693,14 @@ mod tests {
         let jail_conf = Fail2BanJailTemplate { ssh_port: 2222 }.render().unwrap();
         assert!(!jail_conf.contains("allowipv6"));
         assert!(jail_conf.contains("port = 2222"));
+        // Without this the distro's `backend = systemd` leaves the website jails with no logs
+        assert_eq!(jail_conf.matches("backend = auto").count(), 3);
+        assert_eq!(jail_conf.matches("%(default/ignoreip)s").count(), 3);
+        assert!(Fail2BanDefaultsTemplate.render().unwrap().contains("[DEFAULT]\nignoreip = "));
+
+        // Fail2Ban matches this after cutting out the date, which leaves `[]`
+        let filter = Fail2BanWpLoginFilterTemplate.render().unwrap();
+        assert!(filter.contains(r#"\[[^\]]*\] "POST /wp-login"#));
 
         let pool_conf = PhpPoolTemplate {
             pool_slug: "example_com".to_string(),

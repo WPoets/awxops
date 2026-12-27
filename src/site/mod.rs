@@ -987,6 +987,23 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     Ok(())
 }
 
+fn annotate_post_delete_rebalance_err(domain: &str, err: AwxError) -> AwxError {
+    let prefix = format!("Site {domain} was deleted, but rebalancing remaining PHP pools failed");
+    match err {
+        AwxError::ConfigValidationFailed { message, detail } => AwxError::ConfigValidationFailed {
+            message: format!("{prefix}: {message}"),
+            detail,
+        },
+        AwxError::ExternalCommandFailed { cmd, detail } => AwxError::ExternalCommandFailed {
+            cmd,
+            detail: format!("{prefix}: {detail}"),
+        },
+        AwxError::OomRisk(msg) => AwxError::OomRisk(format!("{prefix}: {msg}")),
+        AwxError::PreflightFailed(msg) => AwxError::PreflightFailed(format!("{prefix}: {msg}")),
+        other => AwxError::Runtime(format!("{prefix}: {other}")),
+    }
+}
+
 fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     if !global.dry_run {
         require_root()?;
@@ -1056,13 +1073,16 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
     db.delete_site(&site.domain)?;
     db.set_cron_paused(&site.domain, false)?;
 
-    // Rebalance remaining PHP pools
+    // Rebalance remaining PHP pools; the site is already deleted so surface any failure clearly.
     let remaining = db.list_sites()?;
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
     let computed = compute_profile(&hw, &ScalingOptions::default());
     let mut reb_tx = ConfigTransaction::default_new();
-    let _ = rebalance_php_pools_into_tx(&mut reb_tx, &db, &remaining, &computed, &cfg, true);
-    let _ = reb_tx.commit();
+    rebalance_php_pools_into_tx(&mut reb_tx, &db, &remaining, &computed, &cfg, true)
+        .map_err(|e| annotate_post_delete_rebalance_err(&site.domain, e))?;
+    reb_tx
+        .commit()
+        .map_err(|e| annotate_post_delete_rebalance_err(&site.domain, e))?;
 
     if Path::new("/etc/fail2ban").exists() {
         let _ = Command::new("fail2ban-client").arg("reload").output();
@@ -3880,5 +3900,27 @@ mod tests {
         assert!(args.contains(&"TMPDIR=/var/www/example.com/tmp/wp".to_string()));
         assert!(args.contains(&"WP_CLI_CACHE_DIR=/var/www/example.com/tmp/wp-cli".to_string()));
         assert!(args.contains(&"--path=/var/www/example.com/htdocs".to_string()));
+    }
+
+    #[test]
+    fn test_annotate_post_delete_rebalance_err_preserves_exit_code() {
+        let err = annotate_post_delete_rebalance_err(
+            "gone.com",
+            AwxError::ConfigValidationFailed {
+                message: "php-fpm test failed".to_string(),
+                detail: "bad syntax".to_string(),
+            },
+        );
+        assert_eq!(err.exit_code(), 4);
+        assert!(err.to_string().contains("gone.com was deleted"));
+        assert!(err.to_string().contains("rebalancing remaining PHP pools"));
+        assert_eq!(err.detail(), Some("bad syntax"));
+
+        let oom = annotate_post_delete_rebalance_err(
+            "gone.com",
+            AwxError::OomRisk("budget exceeded".to_string()),
+        );
+        assert_eq!(oom.exit_code(), 4);
+        assert!(oom.to_string().contains("budget exceeded"));
     }
 }

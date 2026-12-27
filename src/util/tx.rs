@@ -41,6 +41,13 @@ pub struct ServiceReload {
     pub restart: bool,
 }
 
+#[derive(Debug, Clone)]
+enum SnapshotEntry {
+    Absent,
+    File { content: Vec<u8>, mode: u32 },
+    Symlink { target: PathBuf },
+}
+
 #[derive(Debug)]
 pub struct ConfigTransaction {
     pub id: String,
@@ -49,9 +56,8 @@ pub struct ConfigTransaction {
     pub ops: Vec<StagedOp>,
     pub validators: Vec<ValidationTarget>,
     pub reloads: Vec<ServiceReload>,
-    #[allow(dead_code)]
     pub health_urls: Vec<String>,
-    snapshots: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    snapshots: BTreeMap<PathBuf, SnapshotEntry>,
     committed: bool,
 }
 
@@ -108,6 +114,14 @@ impl ConfigTransaction {
         let unit = unit.into();
         if !self.reloads.iter().any(|r| r.unit == unit) {
             self.reloads.push(ServiceReload { unit, restart });
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn add_health_url(&mut self, url: impl Into<String>) {
+        let url = url.into();
+        if !self.health_urls.contains(&url) {
+            self.health_urls.push(url);
         }
     }
 
@@ -210,20 +224,26 @@ impl ConfigTransaction {
             if self.snapshots.contains_key(path) {
                 continue;
             }
-            let existing = if path.is_symlink() {
-                None
-            } else {
-                fs::read(path).ok()
-            };
-            if let Some(ref bytes) = existing {
-                let rel = path.strip_prefix("/").unwrap_or(path);
-                let bak_path = self.backup_dir.join(rel);
-                if let Some(parent) = bak_path.parent() {
-                    fs::create_dir_all(parent)?;
+            let entry = match fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = fs::read_link(path)?;
+                    SnapshotEntry::Symlink { target }
                 }
-                fs::write(&bak_path, bytes)?;
-            }
-            self.snapshots.insert(path.clone(), existing);
+                Ok(meta) if meta.file_type().is_file() => {
+                    let content = fs::read(path)?;
+                    let mode = meta.permissions().mode() & 0o7777;
+                    let rel = path.strip_prefix("/").unwrap_or(path);
+                    let bak_path = self.backup_dir.join(rel);
+                    if let Some(parent) = bak_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&bak_path, &content)?;
+                    let _ = fs::set_permissions(&bak_path, fs::Permissions::from_mode(mode));
+                    SnapshotEntry::File { content, mode }
+                }
+                _ => SnapshotEntry::Absent,
+            };
+            self.snapshots.insert(path.clone(), entry);
         }
         Ok(())
     }
@@ -411,6 +431,21 @@ impl ConfigTransaction {
                 30,
             )?;
         }
+        for v in &self.validators {
+            if let ValidationTarget::PhpFpm(ver) = v {
+                let sock = PathBuf::from(format!("/run/php/php{ver}-fpm-ping.sock"));
+                if sock.exists() {
+                    wait_for_fpm_ping(&sock, 10)?;
+                }
+            }
+        }
+        if !self.health_urls.is_empty() {
+            for url in &self.health_urls {
+                wait_for_http_health(url, 10)?;
+            }
+        } else if self.validators.contains(&ValidationTarget::Nginx) {
+            wait_for_http_health("http://127.0.0.1/", 10)?;
+        }
 
         Ok(())
     }
@@ -423,16 +458,45 @@ impl ConfigTransaction {
     }
 
     pub fn rollback(&self) {
-        for (path, maybe_bytes) in &self.snapshots {
-            match maybe_bytes {
-                Some(bytes) => {
-                    let _ = atomic_write_file(path, bytes, 0o644);
+        for (path, entry) in &self.snapshots {
+            match entry {
+                SnapshotEntry::File { content, mode } => {
+                    let _ = atomic_write_file(path, content, *mode);
                 }
-                None => {
+                SnapshotEntry::Symlink { target } => {
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Ok(tmp_link) = hidden_tmp_path(path) {
+                        let _ = fs::remove_file(&tmp_link);
+                        if std::os::unix::fs::symlink(target, &tmp_link).is_ok() {
+                            let _ = fs::rename(&tmp_link, path);
+                        }
+                    }
+                }
+                SnapshotEntry::Absent => {
                     let _ = fs::remove_file(path);
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    fn commit_with_health_check<F>(&mut self, check: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        self.snapshot_targets()?;
+        if let Err(e) = self.apply_atomic_swaps() {
+            self.rollback();
+            return Err(e);
+        }
+        if let Err(e) = check() {
+            self.rollback();
+            return Err(e);
+        }
+        self.committed = true;
+        Ok(())
     }
 }
 
@@ -571,6 +635,88 @@ fn wait_for_service_ping(bin: &str, args: &[&str], timeout_secs: u64) -> Result<
     }
 }
 
+fn build_fcgi_ping_request() -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(128);
+    // FCGI_BEGIN_REQUEST (version=1, type=1, req_id=1, content_len=8, pad=0, res=0)
+    pkt.extend_from_slice(&[1, 1, 0, 1, 0, 8, 0, 0]);
+    // role=FCGI_RESPONDER (1), flags=0
+    pkt.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+
+    let mut params = Vec::new();
+    for (k, v) in [
+        ("REQUEST_METHOD", "GET"),
+        ("SCRIPT_NAME", "/fpm-ping"),
+        ("SCRIPT_FILENAME", "/fpm-ping"),
+    ] {
+        params.push(k.len() as u8);
+        params.push(v.len() as u8);
+        params.extend_from_slice(k.as_bytes());
+        params.extend_from_slice(v.as_bytes());
+    }
+    let len = params.len() as u16;
+    // FCGI_PARAMS (type=4)
+    pkt.extend_from_slice(&[1, 4, 0, 1, (len >> 8) as u8, len as u8, 0, 0]);
+    pkt.extend_from_slice(&params);
+    // Terminating empty FCGI_PARAMS
+    pkt.extend_from_slice(&[1, 4, 0, 1, 0, 0, 0, 0]);
+    pkt
+}
+
+fn wait_for_fpm_ping(sock: &Path, timeout_secs: u64) -> Result<()> {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let req = build_fcgi_ping_request();
+    loop {
+        if let Ok(mut stream) = UnixStream::connect(sock) {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            if stream.write_all(&req).is_ok() {
+                let mut buf = Vec::new();
+                let _ = stream.read_to_end(&mut buf);
+                if String::from_utf8_lossy(&buf).contains("pong") {
+                    return Ok(());
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AwxError::ConfigValidationFailed {
+                message: format!("PHP-FPM /fpm-ping failed on {} within {timeout_secs}s", sock.display()),
+                detail: String::new(),
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+fn wait_for_http_health(url: &str, timeout_secs: u64) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AwxError::Runtime(format!("Failed creating HTTP healthcheck runtime: {e}")))?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| AwxError::Runtime(format!("Failed building HTTP healthcheck client: {e}")))?;
+
+    loop {
+        let last_err = match rt.block_on(async { client.get(url).send().await }) {
+            Ok(resp) if resp.status().as_u16() < 500 => return Ok(()),
+            Ok(resp) => format!("HTTP {}", resp.status()),
+            Err(e) => e.to_string(),
+        };
+        if std::time::Instant::now() >= deadline {
+            return Err(AwxError::ConfigValidationFailed {
+                message: format!("Health check failed for {url} within {timeout_secs}s"),
+                detail: last_err,
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 fn compute_simple_diff(old: Option<&str>, new: &str) -> String {
     match old {
         None => format!("+++ new file ({} bytes)", new.len()),
@@ -635,5 +781,46 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(res.unwrap_err().exit_code(), 4);
         assert_eq!(fs::read_to_string(&target).unwrap(), "live-good");
+    }
+
+    #[test]
+    fn test_rollback_preserves_mode_and_symlink_on_failed_healthcheck() {
+        let tmp = TempDir::new().unwrap();
+        let htpasswd = tmp.path().join("htpasswd");
+        atomic_write_file(&htpasswd, b"old-secret", 0o640).unwrap();
+
+        let avail = tmp.path().join("sites-available/example.com");
+        let enabled = tmp.path().join("sites-enabled/example.com");
+        atomic_write_file(&avail, b"server {}", 0o644).unwrap();
+        fs::create_dir_all(enabled.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&avail, &enabled).unwrap();
+
+        let mut tx = ConfigTransaction::new(&tmp.path().join("bak"), &tmp.path().join("stage"));
+        tx.write_file(&htpasswd, b"new-secret", 0o600);
+        tx.remove_file(&enabled);
+
+        let err = tx
+            .commit_with_health_check(|| {
+                Err(AwxError::ConfigValidationFailed {
+                    message: "health check failed".to_string(),
+                    detail: "HTTP 502".to_string(),
+                })
+            })
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 4);
+
+        // File content and original 0640 mode are restored
+        assert_eq!(fs::read_to_string(&htpasswd).unwrap(), "old-secret");
+        assert_eq!(
+            fs::metadata(&htpasswd).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        // Existing symlink is restored with its original target
+        assert!(fs::symlink_metadata(&enabled)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&enabled).unwrap(), avail);
     }
 }

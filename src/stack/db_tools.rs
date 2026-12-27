@@ -48,7 +48,7 @@ pub fn handle_db(args: DbArgs, global: &GlobalOpts, out: &mut OutputContext) -> 
             convert_innodb,
             clean_transients,
         } => db_optimize(domain, convert_innodb, clean_transients, global, out),
-        DbSubcommand::Slowlog { domain: _, lines } => db_slowlog(lines, global, out),
+        DbSubcommand::Slowlog { domain, lines } => db_slowlog(domain, lines, global, out),
     }
 }
 
@@ -277,35 +277,294 @@ fn db_optimize(
     Ok(())
 }
 
-fn db_slowlog(lines: usize, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+#[derive(Debug, Clone, Serialize)]
+pub struct SlowlogPattern {
+    pub fingerprint: String,
+    pub count: usize,
+    pub total_time_secs: f64,
+    pub max_time_secs: f64,
+    pub avg_time_secs: f64,
+    pub rows_examined_total: u64,
+    pub schemas: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SlowlogEntry {
+    schema: Option<String>,
+    query_time: f64,
+    rows_examined: u64,
+    sql: String,
+}
+
+fn parse_slowlog_kv(line: &str, key: &str) -> Option<String> {
+    let idx = line.find(key)?;
+    let rest = line[idx + key.len()..].trim_start();
+    let val = rest.split_whitespace().next()?;
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn normalize_sql_pattern(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    let mut last_space = true;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            let quote = c;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push('?');
+            last_space = false;
+            continue;
+        }
+        if c.is_ascii_digit()
+            && (out.is_empty()
+                || out.ends_with(|p: char| !p.is_ascii_alphanumeric() && p != '_' && p != '$'))
+        {
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            out.push('?');
+            last_space = false;
+            continue;
+        }
+        if c.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        last_space = false;
+        i += 1;
+    }
+    out.trim().trim_end_matches(';').trim().to_string()
+}
+
+fn parse_slowlog_entries(raw: &str) -> Vec<SlowlogEntry> {
+    let mut entries = Vec::new();
+    let mut current_schema: Option<String> = None;
+    let mut entry_schema: Option<String> = None;
+    let mut query_time: Option<f64> = None;
+    let mut rows_examined: u64 = 0;
+    let mut sql_lines: Vec<&str> = Vec::new();
+
+    let flush = |entries: &mut Vec<SlowlogEntry>,
+                 qt: &mut Option<f64>,
+                 re: &mut u64,
+                 es: &mut Option<String>,
+                 lines: &mut Vec<&str>| {
+        if let Some(t) = qt.take() {
+            let sql = lines.join(" ").trim().to_string();
+            if !sql.is_empty() {
+                entries.push(SlowlogEntry {
+                    schema: es.take(),
+                    query_time: t,
+                    rows_examined: *re,
+                    sql,
+                });
+            }
+        }
+        *re = 0;
+        *es = None;
+        lines.clear();
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if trimmed.starts_with("# Time:") {
+                flush(
+                    &mut entries,
+                    &mut query_time,
+                    &mut rows_examined,
+                    &mut entry_schema,
+                    &mut sql_lines,
+                );
+            } else if trimmed.starts_with("# Query_time:") {
+                flush(
+                    &mut entries,
+                    &mut query_time,
+                    &mut rows_examined,
+                    &mut entry_schema,
+                    &mut sql_lines,
+                );
+                query_time = parse_slowlog_kv(trimmed, "Query_time:").and_then(|v| v.parse().ok());
+                rows_examined = parse_slowlog_kv(trimmed, "Rows_examined:")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if let Some(schema) = parse_slowlog_kv(trimmed, "Schema:") {
+                    current_schema = Some(schema.clone());
+                    entry_schema = Some(schema);
+                } else {
+                    entry_schema = current_schema.clone();
+                }
+            } else if let Some(schema) = parse_slowlog_kv(trimmed, "Schema:") {
+                current_schema = Some(schema.clone());
+                entry_schema = Some(schema);
+            }
+            continue;
+        }
+        if query_time.is_some() {
+            if let Some(rest) = trimmed.strip_prefix("use ").or_else(|| trimmed.strip_prefix("USE "))
+            {
+                let db = rest.trim().trim_end_matches(';').trim().trim_matches('`');
+                if !db.is_empty() {
+                    current_schema = Some(db.to_string());
+                    entry_schema = Some(db.to_string());
+                    continue;
+                }
+            }
+            if trimmed.starts_with("SET timestamp=") {
+                continue;
+            }
+            sql_lines.push(trimmed);
+        }
+    }
+    flush(
+        &mut entries,
+        &mut query_time,
+        &mut rows_examined,
+        &mut entry_schema,
+        &mut sql_lines,
+    );
+    entries
+}
+
+fn rank_slowlog_patterns(
+    raw: &str,
+    schema_filter: Option<&str>,
+    limit: usize,
+) -> Vec<SlowlogPattern> {
+    #[derive(Default)]
+    struct Acc {
+        count: usize,
+        total_time: f64,
+        max_time: f64,
+        rows_examined: u64,
+        schemas: std::collections::BTreeSet<String>,
+    }
+    let mut map: BTreeMap<String, Acc> = BTreeMap::new();
+    for entry in parse_slowlog_entries(raw) {
+        if let Some(filter) = schema_filter {
+            match entry.schema.as_deref() {
+                Some(s) if s.eq_ignore_ascii_case(filter) => {}
+                _ => continue,
+            }
+        }
+        let fp = normalize_sql_pattern(&entry.sql);
+        if fp.is_empty() {
+            continue;
+        }
+        let acc = map.entry(fp).or_default();
+        acc.count += 1;
+        acc.total_time += entry.query_time;
+        if entry.query_time > acc.max_time {
+            acc.max_time = entry.query_time;
+        }
+        acc.rows_examined += entry.rows_examined;
+        if let Some(s) = entry.schema {
+            acc.schemas.insert(s);
+        }
+    }
+
+    let mut ranked: Vec<SlowlogPattern> = map
+        .into_iter()
+        .map(|(fingerprint, acc)| {
+            let avg = if acc.count > 0 {
+                acc.total_time / acc.count as f64
+            } else {
+                0.0
+            };
+            SlowlogPattern {
+                fingerprint,
+                count: acc.count,
+                total_time_secs: (acc.total_time * 1000.0).round() / 1000.0,
+                max_time_secs: (acc.max_time * 1000.0).round() / 1000.0,
+                avg_time_secs: (avg * 1000.0).round() / 1000.0,
+                rows_examined_total: acc.rows_examined,
+                schemas: acc.schemas.into_iter().collect(),
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.total_time_secs
+            .total_cmp(&a.total_time_secs)
+            .then_with(|| b.count.cmp(&a.count))
+    });
+    ranked.truncate(limit);
+    ranked
+}
+
+fn db_slowlog(
+    domain: Option<String>,
+    lines: usize,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    let schema_filter = if let Some(ref d) = domain {
+        let db = StateDb::open_default()?;
+        let site = db.get_site_required(d)?;
+        site.db_name
+    } else {
+        None
+    };
+
     let path = Path::new("/var/log/mysql/mariadb-slow.log");
     if !path.exists() {
         if global.json {
-            out.print_json_ok(&serde_json::json!({ "entries": [], "path": path.display().to_string() }));
+            out.print_json_ok(&serde_json::json!({
+                "entries": [],
+                "path": path.display().to_string(),
+                "schema_filter": schema_filter,
+            }));
         } else {
             out.info("No MariaDB slow query log entries found.");
         }
         return Ok(());
     }
     let raw = fs::read_to_string(path)?;
-    let tail: Vec<String> = raw
-        .lines()
-        .rev()
-        .take(lines)
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let entries = rank_slowlog_patterns(&raw, schema_filter.as_deref(), lines);
 
     if global.json {
         out.print_json_ok(&serde_json::json!({
             "path": path.display().to_string(),
-            "lines": tail
+            "schema_filter": schema_filter,
+            "entries": entries,
         }));
+    } else if entries.is_empty() {
+        out.info("No matching MariaDB slow query patterns found.");
     } else {
-        for l in tail {
-            println!("{l}");
+        for e in &entries {
+            out.info(format!(
+                "count={} total={:.3}s avg={:.3}s max={:.3}s rows={} | {}",
+                e.count,
+                e.total_time_secs,
+                e.avg_time_secs,
+                e.max_time_secs,
+                e.rows_examined_total,
+                e.fingerprint
+            ));
         }
     }
     Ok(())
@@ -474,5 +733,39 @@ mod tests {
         );
 
         assert!(find_missing_wp_indexes("wp_", None, None).is_empty());
+    }
+
+    #[test]
+    fn ranks_and_filters_slowlog_patterns() {
+        let log = "\
+# Time: 261227 10:00:01
+# User@Host: wp_a[wp_a] @ localhost []
+# Thread_id: 10  Schema: wp_a  QC_hit: No
+# Query_time: 1.500  Lock_time: 0.001  Rows_sent: 1  Rows_examined: 500
+SET timestamp=1798365601;
+SELECT * FROM wp_options WHERE option_name = 'foo';
+# Query_time: 2.000  Lock_time: 0.002  Rows_sent: 1  Rows_examined: 700
+SET timestamp=1798365602;
+SELECT * FROM wp_options WHERE option_name = 'bar';
+# Thread_id: 11  Schema: wp_b  QC_hit: No
+# Query_time: 5.000  Lock_time: 0.000  Rows_sent: 10  Rows_examined: 9000
+SET timestamp=1798365603;
+SELECT ID FROM wp_posts WHERE post_author = 42;
+";
+        let all = rank_slowlog_patterns(log, None, 10);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].total_time_secs, 5.0);
+        assert_eq!(all[0].fingerprint, "SELECT ID FROM wp_posts WHERE post_author = ?");
+        assert_eq!(all[1].count, 2);
+        assert_eq!(all[1].total_time_secs, 3.5);
+        assert_eq!(all[1].rows_examined_total, 1200);
+        assert_eq!(
+            all[1].fingerprint,
+            "SELECT * FROM wp_options WHERE option_name = ?"
+        );
+
+        let only_a = rank_slowlog_patterns(log, Some("wp_a"), 10);
+        assert_eq!(only_a.len(), 1);
+        assert_eq!(only_a[0].schemas, vec!["wp_a".to_string()]);
     }
 }

@@ -615,14 +615,35 @@ fn db_slowlog(
     Ok(())
 }
 
-pub fn run_mariadb_admin_sql(sql: &str) -> Result<String> {
-    let out = Command::new("mariadb")
-        .args(["-N", "-B", "-e", sql])
-        .output()
+fn run_mariadb_stdin(args: &[&str], sql: &str) -> Result<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("mariadb")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| AwxError::ExternalCommandFailed {
             cmd: "mariadb".to_string(),
             detail: e.to_string(),
         })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut buf = sql.to_string();
+        if !buf.ends_with('\n') {
+            buf.push('\n');
+        }
+        stdin.write_all(buf.as_bytes()).map_err(|e| {
+            AwxError::ExternalCommandFailed {
+                cmd: "mariadb".to_string(),
+                detail: e.to_string(),
+            }
+        })?;
+    }
+    let out = child.wait_with_output().map_err(|e| AwxError::ExternalCommandFailed {
+        cmd: "mariadb".to_string(),
+        detail: e.to_string(),
+    })?;
     if !out.status.success() {
         return Err(AwxError::ExternalCommandFailed {
             cmd: "mariadb".to_string(),
@@ -632,21 +653,12 @@ pub fn run_mariadb_admin_sql(sql: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+pub fn run_mariadb_admin_sql(sql: &str) -> Result<String> {
+    run_mariadb_stdin(&["-N", "-B"], sql)
+}
+
 fn run_mariadb_exec(db: &str, sql: &str) -> Result<String> {
-    let out = Command::new("mariadb")
-        .args(["-N", "-B", db, "-e", sql])
-        .output()
-        .map_err(|e| AwxError::ExternalCommandFailed {
-            cmd: "mariadb".to_string(),
-            detail: e.to_string(),
-        })?;
-    if !out.status.success() {
-        return Err(AwxError::ExternalCommandFailed {
-            cmd: "mariadb".to_string(),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    run_mariadb_stdin(&["-N", "-B", db], sql)
 }
 
 fn query_mariadb_status() -> Option<BTreeMap<String, String>> {

@@ -665,17 +665,19 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
              define('WP_REDIS_DATABASE', {rdb});\n"
         );
 
-        run_as_user(
+        run_wp_with_secret_config(
             user_for_wp,
             &env,
-            "wp",
+            Path::new(&wp_tmp_dir),
+            "config create",
+            "dbpass",
+            db_pass.as_deref().unwrap_or(""),
             &[
                 "config",
                 "create",
                 &format!("--path={webroot}"),
                 &format!("--dbname={}", db_name.as_deref().unwrap_or("")),
                 &format!("--dbuser={}", db_user.as_deref().unwrap_or("")),
-                &format!("--dbpass={}", db_pass.as_deref().unwrap_or("")),
                 "--dbhost=localhost",
                 &format!("--dbprefix={prefix}"),
                 &format!("--extra-php={extra_php}"),
@@ -701,7 +703,6 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             format!("--url=http://{}", flags.domain),
             format!("--title={title}"),
             format!("--admin_user={admin_user}"),
-            format!("--admin_password={admin_pass}"),
             format!("--admin_email={admin_email}"),
             "--skip-email".to_string(),
         ];
@@ -709,7 +710,16 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             install_args.push("--subdomains".to_string());
         }
         let arg_refs: Vec<&str> = install_args.iter().map(|s| s.as_str()).collect();
-        run_as_user(user_for_wp, &env, "wp", &arg_refs)?;
+        let install_section = format!("core {install_cmd}");
+        run_wp_with_secret_config(
+            user_for_wp,
+            &env,
+            Path::new(&wp_tmp_dir),
+            &install_section,
+            "admin_password",
+            &admin_pass,
+            &arg_refs,
+        )?;
 
         let permalink = cfg.wordpress.permalink_structure.trim();
         if !permalink.is_empty() {
@@ -2996,6 +3006,38 @@ fn flush_redis_db(site: &SiteRecord) {
     }
 }
 
+fn render_wp_cli_secret_yaml(subcommand: &str, key: &str, value: &str) -> Result<String> {
+    let quoted = serde_json::to_string(value)
+        .map_err(|e| AwxError::Runtime(format!("Failed encoding WP-CLI secret: {e}")))?;
+    Ok(format!("{subcommand}:\n  {key}: {quoted}\n"))
+}
+
+fn run_wp_with_secret_config(
+    user: &str,
+    env: &[(&str, &str)],
+    tmp_dir: &Path,
+    subcommand: &str,
+    key: &str,
+    secret: &str,
+    args: &[&str],
+) -> Result<std::process::Output> {
+    let cfg_path = tmp_dir.join(format!(".awx-wp-secret-{}.yml", random_password(12)));
+    let yaml = render_wp_cli_secret_yaml(subcommand, key, secret)?;
+    atomic_write_file(&cfg_path, yaml.as_bytes(), 0o600)?;
+    if user != "root" {
+        let _ = Command::new("chown")
+            .args([&format!("{user}:{user}")])
+            .arg(&cfg_path)
+            .status();
+    }
+    let cfg_str = cfg_path.to_string_lossy().to_string();
+    let mut full_env = env.to_vec();
+    full_env.push(("WP_CLI_CONFIG_PATH", &cfg_str));
+    let res = run_as_user(user, &full_env, "wp", args);
+    let _ = fs::remove_file(&cfg_path);
+    res
+}
+
 fn install_and_enable_redis_cache(
     db: &StateDb,
     site: &mut SiteRecord,
@@ -4182,5 +4224,16 @@ mod tests {
         // TTY honors y/yes and aborts on anything else
         assert!(check_delete_confirmation(&site, true, true, false, true, || Ok("y\n".into())).unwrap());
         assert!(!check_delete_confirmation(&site, true, true, false, true, || Ok("\n".into())).unwrap());
+    }
+
+    #[test]
+    fn test_wp_cli_secret_yaml_quotes_special_chars() {
+        let yaml = render_wp_cli_secret_yaml("core install", "admin_password", "p\"a\\s#s: -1")
+            .unwrap();
+        assert!(yaml.starts_with("core install:\n  admin_password: "));
+        let val_line = yaml.lines().nth(1).unwrap().trim_start();
+        let json_str = val_line.strip_prefix("admin_password: ").unwrap();
+        let decoded: String = serde_json::from_str(json_str).unwrap();
+        assert_eq!(decoded, "p\"a\\s#s: -1");
     }
 }

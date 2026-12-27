@@ -79,7 +79,8 @@ awxops stack install --dry-run
 # 2. Install Nginx + PHP-FPM 8.4 + MariaDB + Redis + WP-CLI + UFW + Fail2Ban + Monitor
 sudo awxops stack install --yes
 
-# Optional components (Composer, Adminer, phpMyAdmin, phpRedisAdmin behind port 22222)
+# Optional components (Composer, Adminer, phpMyAdmin, phpRedisAdmin behind port 22222;
+# locked down with TLS + deny all until `secure --auth` and `secure --ip` are set)
 sudo awxops stack install --composer --yes
 sudo awxops stack install --adminer --phpredisadmin --yes
 

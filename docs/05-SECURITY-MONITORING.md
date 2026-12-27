@@ -9,7 +9,7 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
 ### Layer 1: Network & Firewall (`nftables` / `ufw`)
 - Default policy: `deny incoming`, `allow outgoing`.
 - Allowed inbound ports by default: `22/tcp` (or custom `--sshport`), `80/tcp`, `443/tcp`, `443/udp` (HTTP/3 QUIC).
-- Backend port `22222/tcp`: **Closed by default** unless `adminer` / `phpmyadmin` / `monitor` web endpoint is explicitly enabled, and strictly gated by **IP allowlist + TLS + HTTP Basic Auth**.
+- Backend port `22222/tcp`: **Closed by default** unless `adminer` / `phpmyadmin` / `phpredisadmin` is explicitly installed. The vhost enables TLS (self-signed cert in `/etc/awxops/ssl/backend/`), emits `deny all` until both **IP allowlist + HTTP Basic Auth** are configured, preserves the existing allowlist on `secure --auth`/`--port`, and tracks the configured `tools_port` across vhost, listen port, and htpasswd paths.
 - The exact UFW rules, Fail2Ban jails and sshd drop-in are in [03 §7](03-CONFIGS-1GB.md).
 
 ### Layer 2: Brute-Force & Scanner Mitigation
@@ -73,7 +73,7 @@ The command exits `7` if it finds a problem or can't finish a check, so a failed
 Thresholds and channels live in the `[monitor]` and `[alerts]` sections of `/etc/awxops/config.toml`. [02 §4.5](02-ARCHITECTURE.md) owns the keys and defaults; they aren't repeated here, so the two docs can't drift apart.
 
 - **Thresholds:** RAM warn and critical, disk warn, SSL days left. The PHP-FPM relief action (§2.2) is off by default.
-- **Channels:** Telegram, Slack, a generic JSON webhook (Discord or custom endpoints), and an SMTP relay. Secrets are read from environment variables that the config names, or from a `0600` secrets file.
+- **Channels:** Telegram, Slack, a generic JSON webhook (Discord or custom endpoints), and an SMTP relay. Secrets (`AWXOPS_TG_TOKEN`, `AWXOPS_SLACK_WEBHOOK`, `AWXOPS_SMTP_PASSWORD`) go in `/etc/awxops/monitor.env` (mode `0600`), loaded by both `awxops-monitor.service` (`EnvironmentFile=-/etc/awxops/monitor.env`) and `awxops monitor test-alert`. Enabled channels missing a secret produce a warning.
 - **Storm control:** the same alert isn't repeated within `cooldown_secs`.
 
 ### 2.5 CLI Observability Commands

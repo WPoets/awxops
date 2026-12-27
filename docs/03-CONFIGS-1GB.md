@@ -617,7 +617,7 @@ ufw allow 80/tcp
 ufw allow 443/tcp
 ufw allow 443/udp        # HTTP/3
 ```
-- Port `22222` opens only when a backend tool is installed, and only for the `secure --ip` allowlist (`ufw allow from <cidr> to any port 22222 proto tcp`).
+- Port `22222` (or `[general].tools_port`) uses a self-signed TLS cert under `/etc/awxops/ssl/backend/` and emits `deny all;` until both `secure --auth` and `secure --ip` are configured. UFW allows it only for the `secure --ip` allowlist (`ufw allow from <cidr> to any port <port> proto tcp`). Changing `--port` migrates the vhost filename, listen port, and `/etc/awxops/htpasswd/<port>` together while preserving the IP allowlist.
 - `secure --sshport` adds the new port, reloads `sshd`, checks it is listening, and only then removes the old rule.
 - Fail2Ban bans through its own `nftables` table, separate from UFW's rules, so the two don't interfere.
 

@@ -286,7 +286,7 @@ sudo awxops secure --fix-perms example.com   # or omit domain for all sites
 awxops monitor status --json
 awxops monitor top
 sudo awxops monitor audit                     # The same audit for every WordPress site
-sudo awxops monitor test-alert
+sudo awxops monitor test-alert                # Uses /etc/awxops/monitor.env (mode 0600)
 ```
 
 **Blocked files.** Nginx answers `403` for database dumps (`.sql`, `.sql.gz`) and backup copies (`.bak`, `.old`, `.orig`, `.save`, `.swp`, `~`). On WordPress sites it also blocks copies of `wp-config.php` and `.log`, `.conf`, `.ini`, `.inc`, `.dist` and `.sh` files. To offer one for download, add `location = /path/file.sh { }` to a `.conf` file in `/var/www/<domain>/conf/nginx/`, then run `sudo nginx -t && sudo systemctl reload nginx`.

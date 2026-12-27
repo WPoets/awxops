@@ -5,7 +5,29 @@ All notable changes to `awxops` are documented in this file.
 ## [Unreleased]
 
 ### What Changed
-- **`awxops site delete` now requires confirmation** (breaking change for non-interactive scripts): It lists what will be removed—including `/var/www/<domain>/backups`, files, database, Redis DB, and site user—and prompts `[y/N]`. Pass `--yes` or `--no-prompt` to skip the prompt; running non-interactively (or with `--json`) without either flag now exits `2`.
+- **`awxops site delete` now requires confirmation** (breaking change for non-interactive scripts): It lists what will be removed—including `/var/www/<domain>/backups`, files, database, Redis DB, and site user—and prompts `[y/N]`. Pass `--yes` or `--no-prompt` to skip the prompt; running non-interactively (or with `--json`) without either flag now exits `2`. Post-delete PHP pool rebalance failures are now reported instead of swallowed, and `--force` controls whether an over-budget rebalance proceeds.
+- **WP-Rocket Nginx rules (`--wprocket`)**: Added `/etc/nginx/common/wprocket.conf` serving WP-Rocket's static HTML cache with standard bypasses and `security-headers.conf` on both locations. `--wpce` and `--wpsc` remain accepted with a warning noting plugin-specific rules are planned for a future release.
+- **Backend tools hardening**: The backend vhost (default port `22222`) now uses a self-signed TLS cert under `/etc/awxops/ssl/backend/`, defaults to `deny all` until both HTTP Basic Auth and an IP allowlist are configured, preserves the existing allowlist on `secure --auth` / `--port`, and updates the vhost filename, symlink, listen port, and htpasswd path together when `tools_port` changes.
+- **Pinned and checksum-verified external downloads**: `stack install` now pins and verifies SHA-256 checksums for WP-CLI (`3.0.1`), Adminer (`6.3.4`), phpMyAdmin (`5.2.3`), phpRedisAdmin (`1.29.0`), and predis (`3.8.2`), and verifies Composer's installer against `https://composer.github.io/installer.sig` (SHA-384) before running `php`. Mismatches abort with exit code `6`.
+- **ARM64 MariaDB `O_DIRECT` probe and jemalloc preload**: On ARM/ARM64, `awxops` probes `O_DIRECT` on MariaDB's data directory and falls back to `innodb_flush_method = fsync` with a warning if unsupported. When `libjemalloc.so.2` is installed in standard multiarch paths, `LD_PRELOAD` is added to MariaDB's systemd drop-in.
+- **ACME ARI renewal window**: Native certificate renewal checks the CA's RFC 9773 ARI `suggestedWindow` and falls back to `renew_before_days` when unavailable (`acme.sh` certs continue renewing via `awxops ssl renew` with `--nocron`).
+- **Expanded `awxops info`**: Reports per-service systemd RAM (`--ram`), live PHP limits (`--php`), and FastCGI cache entries/size plus `HIT`/`MISS`/`BYPASS`/`EXPIRED`/`STALE` stats (`--nginx` and `--json`), backed by `log_format awxops_cache` in `/etc/nginx/conf.d/00-awxops-log-format.conf`.
+- **Database diagnostics & safety**: `db optimize` checks leading indexes on `<prefix>options(autoload)` and `<prefix>postmeta(meta_key(191))`; `db slowlog` parses, normalizes, ranks, and schema-filters slow queries; `db tune` reports all listed runtime status variables and refuses `--apply` (`OomRisk`, exit `4`) if worst-case MariaDB memory reaches 85% of physical RAM.
+- **Backups & maintenance**: `backup create` rejects `--dest=s3` ("S3 backups are not implemented") and unknown destinations with exit `2`; `backup restore` now imports `backups/<stem>.sql` (failing if missing) and cleans up the extracted SQL file; `maintenance` snapshots managed configs to `/var/backups/awxops/pre-upgrade-<timestamp>.tar.zst` (`0600`) before upgrading.
+- **Security & reliability fixes**:
+  - `ConfigTransaction` preserves file modes and symlink targets across rollback and runs FastCGI `/fpm-ping` + HTTP request health checks.
+  - Database and WordPress admin passwords are kept off process command lines (`mariadb` reads SQL from stdin; WP-CLI uses a temporary `0600` `WP_CLI_CONFIG_PATH` YAML file).
+  - Monitor daemon and `monitor test-alert` load alert secrets from `/etc/awxops/monitor.env` (`0600`) and warn when an enabled channel is missing its secret.
+  - `secure --ssh` without `--sshport` keeps the existing SSH port and ensures UFW allows it before restarting SSH.
+  - HTTP-01 `.well-known/acme-challenge` directories stay owned by `site_user:site_user` (`02750`/`0640`) with `www-data` in the site group.
+  - Per-domain FastCGI purge matches the exact host (and `www.`) instead of substrings.
+  - `--wpsubdomain` vhosts include `*.domain` in `server_name`.
+  - WordPress `site create` fails on permalink rewrite/flush or Redis object-cache install/enable failures, and sets `object_cache = true` only after both succeed.
+  - `--dry-run` no longer writes PHP pool sizes to SQLite; shared PHP pools are written per PHP version; WooCommerce/PHP-version scaling options and ZRAM probing are shared consistently across commands.
+  - `awxops cron run` passes `TMPDIR=/var/www/<domain>/tmp/wp`.
+  - `site create`/`update` reject per-site `--cache-storage` with exit `2` pointing to `stack tune --cache-storage`.
+  - Invoking the binary as `wo` reports `wo` in clap help and usage output.
+  - `import --from-wordops` preserves `OomRisk` exit code `4`, deduplicates error detail output in `main.rs`, and replaces the unsupported `--pool=shared` hint.
 - **`[general].timezone` is applied on `stack install` and `sync`**: The default is `Asia/Kolkata`. The OS timezone is set with `timedatectl` (or `/etc/localtime` if that command is missing), and PHP gets `date.timezone` for FPM and CLI. Invalid names exit `2`. After editing the timezone in `/etc/awxops/config.toml`, run `sudo awxops sync`. Existing servers keep the timezone already written in `config.toml`.
 - **CLI actions are written to `/var/log/awxops/awxops.log`**: Each command appends one line with the exit code. Passwords from `--pass`, `--dbpass`, `--password`, `--admin_password`, and `secure --auth` are redacted. `awxops log show` with no flags reads this file.
 

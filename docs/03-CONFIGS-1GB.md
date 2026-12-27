@@ -488,7 +488,8 @@ innodb_buffer_pool_size = 128M
 innodb_log_file_size = 32M
 innodb_log_buffer_size = 8M
 innodb_flush_log_at_trx_commit = 2    # Dramatic SSD write speedup, safe for WP (--strict-acid sets 1)
-# innodb_flush_method is not set: O_DIRECT is already the Linux default (MariaDB 10.6+), and the variable is deprecated from 11.0
+# innodb_flush_method is left unset when O_DIRECT is supported (Linux default on MariaDB 10.6+; deprecated from 11.0).
+# On ARM/ARM64 SBC/SD/eMMC storage where O_DIRECT fails the probe, awxops warns and sets `innodb_flush_method = fsync`.
 innodb_io_capacity = 400              # Auto-tuned: 1000 for NVMe, 400 SSD, 200 HDD
 innodb_io_capacity_max = 800
 aria_pagecache_buffer_size = 16M      # MariaDB internal temp-table engine buffer

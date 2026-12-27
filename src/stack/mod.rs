@@ -1158,10 +1158,82 @@ pub fn stage_php_configs(
     Ok(())
 }
 
+pub fn resolve_mariadb_flush_method(is_arm: bool, o_direct_supported: bool) -> Option<&'static str> {
+    if is_arm && !o_direct_supported {
+        Some("fsync")
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_o_direct(dir: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let probe_path = dir.join(".awxops-odirect-probe");
+    let Ok(c_path) = CString::new(probe_path.as_os_str().as_bytes()) else {
+        return true;
+    };
+    unsafe {
+        let fd = libc::open(
+            c_path.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC | libc::O_DIRECT,
+            0o600,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            let _ = libc::unlink(c_path.as_ptr());
+            return !matches!(err, Some(libc::EINVAL) | Some(libc::EOPNOTSUPP));
+        }
+        libc::close(fd);
+        libc::unlink(c_path.as_ptr());
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_o_direct(_dir: &Path) -> bool {
+    true
+}
+
+pub fn detect_jemalloc_path(candidates: &[&str]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|p| Path::new(p).is_file())
+        .map(|p| (*p).to_string())
+}
+
+const JEMALLOC_CANDIDATES: &[&str] = &[
+    "/usr/lib/aarch64-linux-gnu/libjemalloc.so.2",
+    "/usr/lib/x86_64-linux-gnu/libjemalloc.so.2",
+    "/usr/lib/arm-linux-gnueabihf/libjemalloc.so.2",
+    "/usr/lib/libjemalloc.so.2",
+];
+
 pub fn stage_mariadb_config(tx: &mut ConfigTransaction, computed: &ComputedProfile) -> Result<()> {
+    let mut tpl = MariaDbConfTemplate::from_profile(computed);
+    let is_arm = matches!(std::env::consts::ARCH, "aarch64" | "arm");
+    let probe_dir = if Path::new("/var/lib/mysql").is_dir() {
+        Path::new("/var/lib/mysql")
+    } else {
+        Path::new("/var/lib")
+    };
+    let o_direct_ok = if is_arm {
+        probe_o_direct(probe_dir)
+    } else {
+        true
+    };
+    if let Some(method) = resolve_mariadb_flush_method(is_arm, o_direct_ok) {
+        tracing::warn!(
+            dir = %probe_dir.display(),
+            method,
+            "O_DIRECT is unsupported on MariaDB data filesystem; falling back to innodb_flush_method"
+        );
+        tpl.innodb_flush_method = method.to_string();
+    }
     tx.write_file(
         "/etc/mysql/mariadb.conf.d/99-awxops.cnf",
-        MariaDbConfTemplate::from_profile(computed).render()?,
+        tpl.render()?,
         0o644,
     );
     tx.add_validator(ValidationTarget::MariaDb);
@@ -1363,9 +1435,12 @@ fn install_systemd_units_scoped(
         )?;
     }
     if want_mariadb {
+        let jemalloc_path = detect_jemalloc_path(JEMALLOC_CANDIDATES).unwrap_or_default();
         atomic_write_file(
             Path::new("/etc/systemd/system/mariadb.service.d/awxops.conf"),
-            SystemdMariaDbDropInTemplate.render()?.as_bytes(),
+            SystemdMariaDbDropInTemplate { jemalloc_path }
+                .render()?
+                .as_bytes(),
             0o644,
         )?;
     }
@@ -1904,5 +1979,21 @@ mod tests {
         assert_eq!(plan.shared.len(), 2);
         assert_eq!(plan.shared[0].0, "8.3");
         assert_eq!(plan.shared[1].0, "8.5");
+    }
+
+    #[test]
+    fn arm64_flush_method_and_jemalloc_detection() {
+        assert_eq!(resolve_mariadb_flush_method(false, false), None);
+        assert_eq!(resolve_mariadb_flush_method(true, true), None);
+        assert_eq!(resolve_mariadb_flush_method(true, false), Some("fsync"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_so = dir.path().join("libjemalloc.so.2");
+        fs::write(&fake_so, b"so").unwrap();
+        assert_eq!(
+            detect_jemalloc_path(&["/nonexistent/libjemalloc.so.2", fake_so.to_str().unwrap()]),
+            Some(fake_so.to_str().unwrap().to_string())
+        );
+        assert_eq!(detect_jemalloc_path(&["/nonexistent/libjemalloc.so.2"]), None);
     }
 }

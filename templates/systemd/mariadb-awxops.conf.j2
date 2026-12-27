@@ -1,3 +1,6 @@
 [Service]
 # Cap glibc malloc arenas so RSS stays predictable on multi-core servers
 Environment=MALLOC_ARENA_MAX=2
+{%- if !jemalloc_path.is_empty() %}
+Environment=LD_PRELOAD={{ jemalloc_path }}
+{%- endif %}

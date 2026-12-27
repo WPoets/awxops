@@ -429,6 +429,7 @@ pub struct MariaDbConfTemplate {
     pub innodb_log_file_size: String,
     pub innodb_log_buffer_size: String,
     pub innodb_flush_log_at_trx_commit: u8,
+    pub innodb_flush_method: String,
     pub innodb_io_capacity: u32,
     pub innodb_io_capacity_max: u32,
     pub aria_pagecache_buffer_size: String,
@@ -457,6 +458,7 @@ impl MariaDbConfTemplate {
             innodb_log_file_size: format!("{}M", p.innodb_log_file_size_mb),
             innodb_log_buffer_size: format!("{}M", p.innodb_log_buffer_size_mb),
             innodb_flush_log_at_trx_commit: p.innodb_flush_log_at_trx_commit,
+            innodb_flush_method: String::new(),
             innodb_io_capacity: p.innodb_io_capacity,
             innodb_io_capacity_max: p.innodb_io_capacity_max,
             aria_pagecache_buffer_size: format!("{}M", p.aria_pagecache_buffer_size_mb),
@@ -545,7 +547,9 @@ pub struct SystemdZramServiceTemplate {
 
 #[derive(Template)]
 #[template(path = "systemd/mariadb-awxops.conf.j2", escape = "none")]
-pub struct SystemdMariaDbDropInTemplate;
+pub struct SystemdMariaDbDropInTemplate {
+    pub jemalloc_path: String,
+}
 
 #[derive(Template)]
 #[template(path = "systemd/php-fpm-awxops.conf.j2", escape = "none")]
@@ -858,5 +862,33 @@ mod tests {
         assert!(rules.contains("include /etc/nginx/snippets/security-headers.conf;"));
         assert!(rules.contains("add_header X-Cache-Status $rocket_status always;"));
         assert!(!rules.contains("fastcgi_cache WORDPRESS;"));
+    }
+
+    #[test]
+    fn mariadb_templates_render_flush_method_and_jemalloc_when_set() {
+        let p = profile_1gb();
+        let default_mdb = MariaDbConfTemplate::from_profile(&p).render().unwrap();
+        assert!(!default_mdb.contains("innodb_flush_method"));
+
+        let mut fallback = MariaDbConfTemplate::from_profile(&p);
+        fallback.innodb_flush_method = "fsync".to_string();
+        let fallback_mdb = fallback.render().unwrap();
+        assert!(fallback_mdb.contains("innodb_flush_method = fsync"));
+
+        let dropin_plain = SystemdMariaDbDropInTemplate {
+            jemalloc_path: String::new(),
+        }
+        .render()
+        .unwrap();
+        assert!(dropin_plain.contains("MALLOC_ARENA_MAX=2"));
+        assert!(!dropin_plain.contains("LD_PRELOAD"));
+
+        let dropin_jemalloc = SystemdMariaDbDropInTemplate {
+            jemalloc_path: "/usr/lib/aarch64-linux-gnu/libjemalloc.so.2".to_string(),
+        }
+        .render()
+        .unwrap();
+        assert!(dropin_jemalloc
+            .contains("LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2"));
     }
 }

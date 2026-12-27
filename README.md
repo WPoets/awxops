@@ -147,6 +147,7 @@ Read in order. Each doc answers one question.
 | # | Doc | Answers |
 | :-- | :-- | :-- |
 | — | [Quick documentation](docs/USAGE.md) | How do I build, install, and run `awxops`? Quick-start workflows, flags, exit codes, and paths. |
+| — | [FAQ](docs/FAQ.md) | Short answers to common questions: updates, PHP versions, passwords, 403 errors, Cloudflare, WordOps migration. |
 | — | [Changelog](CHANGELOG.md) | What changed in each release? Release notes from `v0.1.0` onward. |
 | 01 | [PRD](docs/01-PRD.md) | What are we building, for whom, and in which phase? Memory budget, WordOps parity matrix, roadmap. |
 | 02 | [Architecture](docs/02-ARCHITECTURE.md) | How is the Rust code organised? Crates, module layout, rollback guard, site isolation, `config.toml` schema, build milestones, test harness. |

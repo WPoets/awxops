@@ -18,9 +18,17 @@ use crate::util::tx::ConfigTransaction;
 
 #[derive(Debug, Serialize)]
 pub struct DbTuneReport {
+    pub uptime_secs: u64,
+    pub innodb_buffer_pool_reads: u64,
+    pub innodb_buffer_pool_read_requests: u64,
     pub buffer_pool_hit_ratio_pct: f64,
+    pub created_tmp_disk_tables: u64,
     pub tmp_disk_table_ratio_pct: f64,
     pub max_used_connections: u64,
+    pub threads_created: u64,
+    pub opened_tables: u64,
+    pub max_possible_ram_mb: f64,
+    pub ram_limit_85pct_mb: f64,
     pub configured_pool_mb: u64,
     pub recommended_pool_mb: u64,
     pub recommended_max_connections: u32,
@@ -68,6 +76,7 @@ fn db_tune(
     }
 
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
+    let physical_ram_mb = detect_hardware(ProfileName::Auto).total_ram_mb;
     let sites = StateDb::open_default()
         .and_then(|db| db.list_sites())
         .unwrap_or_default();
@@ -77,37 +86,33 @@ fn db_tune(
     );
 
     let status = query_mariadb_status().unwrap_or_default();
-    let read_req = status
-        .get("Innodb_buffer_pool_read_requests")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(1.0);
-    let reads = status
-        .get("Innodb_buffer_pool_reads")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.0);
-    let hit_ratio = if read_req > 0.0 {
-        ((read_req - reads) / read_req * 100.0).clamp(0.0, 100.0)
+    let status_u64 = |key: &str| {
+        status
+            .get(key)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let uptime_secs = status_u64("Uptime");
+    let read_req_u64 = status_u64("Innodb_buffer_pool_read_requests");
+    let reads_u64 = status_u64("Innodb_buffer_pool_reads");
+    let hit_ratio = if read_req_u64 > 0 {
+        ((read_req_u64 as f64 - reads_u64 as f64) / read_req_u64 as f64 * 100.0).clamp(0.0, 100.0)
     } else {
         100.0
     };
 
-    let tmp_tables = status
-        .get("Created_tmp_tables")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(1.0);
-    let tmp_disk = status
-        .get("Created_tmp_disk_tables")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.0);
-    let tmp_disk_ratio = if tmp_tables > 0.0 {
-        (tmp_disk / tmp_tables * 100.0).clamp(0.0, 100.0)
+    let tmp_tables = status_u64("Created_tmp_tables");
+    let tmp_disk = status_u64("Created_tmp_disk_tables");
+    let tmp_disk_ratio = if tmp_tables > 0 {
+        (tmp_disk as f64 / tmp_tables as f64 * 100.0).clamp(0.0, 100.0)
     } else {
         0.0
     };
-    let max_used = status
-        .get("Max_used_connections")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
+    let max_used = status_u64("Max_used_connections");
+    let threads_created = status_u64("Threads_created");
+    let opened_tables = status_u64("Opened_tables");
+    let max_possible_ram_mb = estimate_mariadb_max_ram_mb(&computed);
+    let ram_limit_85pct_mb = (physical_ram_mb as f64 * 0.85 * 10.0).round() / 10.0;
 
     let mut tx = ConfigTransaction::default_new();
     stage_mariadb_config(&mut tx, &computed)?;
@@ -118,13 +123,22 @@ fn db_tune(
     }
 
     if apply {
+        check_mariadb_ram_safety(max_possible_ram_mb, physical_ram_mb)?;
         tx.commit()?;
     }
 
     let report = DbTuneReport {
+        uptime_secs,
+        innodb_buffer_pool_reads: reads_u64,
+        innodb_buffer_pool_read_requests: read_req_u64,
         buffer_pool_hit_ratio_pct: (hit_ratio * 100.0).round() / 100.0,
+        created_tmp_disk_tables: tmp_disk,
         tmp_disk_table_ratio_pct: (tmp_disk_ratio * 100.0).round() / 100.0,
         max_used_connections: max_used,
+        threads_created,
+        opened_tables,
+        max_possible_ram_mb,
+        ram_limit_85pct_mb,
         configured_pool_mb: computed.innodb_buffer_pool_size_mb,
         recommended_pool_mb: computed.innodb_buffer_pool_size_mb,
         recommended_max_connections: computed.mariadb_max_connections,
@@ -135,15 +149,46 @@ fn db_tune(
         out.print_json_ok(&report);
     } else {
         out.info(format!(
-            "MariaDB analysis: InnoDB hit ratio {:.2}%, tmp disk ratio {:.2}%, peak connections {}",
+            "MariaDB analysis (uptime {}s): InnoDB hit ratio {:.2}% (reads={}/{}), tmp disk ratio {:.2}% ({}), peak connections {}, threads_created {}, opened_tables {}",
+            report.uptime_secs,
             report.buffer_pool_hit_ratio_pct,
+            report.innodb_buffer_pool_reads,
+            report.innodb_buffer_pool_read_requests,
             report.tmp_disk_table_ratio_pct,
-            report.max_used_connections
+            report.created_tmp_disk_tables,
+            report.max_used_connections,
+            report.threads_created,
+            report.opened_tables
+        ));
+        out.info(format!(
+            "Worst-case MariaDB RAM: {:.1} MB / {:.1} MB safety limit (85% of {} MB)",
+            report.max_possible_ram_mb, report.ram_limit_85pct_mb, physical_ram_mb
         ));
         out.info(format!(
             "Recommended InnoDB buffer pool: {}M, max_connections: {} (applied: {})",
             report.recommended_pool_mb, report.recommended_max_connections, report.applied
         ));
+    }
+    Ok(())
+}
+
+/// Worst-case MariaDB memory using the global and per-thread buffer values rendered in 99-awxops.cnf.
+fn estimate_mariadb_max_ram_mb(p: &crate::config::profile::ComputedProfile) -> f64 {
+    // sort_buffer (512K) + read_buffer (256K) + read_rnd_buffer (512K) + join_buffer (512K)
+    const PER_THREAD_MB: f64 = 1.75;
+    let global_mb = (p.innodb_buffer_pool_size_mb
+        + p.innodb_log_buffer_size_mb
+        + p.aria_pagecache_buffer_size_mb) as f64;
+    let total = global_mb + (p.mariadb_max_connections as f64) * PER_THREAD_MB;
+    (total * 10.0).round() / 10.0
+}
+
+fn check_mariadb_ram_safety(max_possible_ram_mb: f64, physical_ram_mb: u64) -> Result<()> {
+    let limit_mb = physical_ram_mb as f64 * 0.85;
+    if max_possible_ram_mb >= limit_mb {
+        return Err(AwxError::OomRisk(format!(
+            "Refusing to apply MariaDB tuning: worst-case memory ({max_possible_ram_mb:.1} MB) reaches or exceeds 85% of physical RAM ({limit_mb:.1} MB of {physical_ram_mb} MB)."
+        )));
     }
     Ok(())
 }
@@ -767,5 +812,30 @@ SELECT ID FROM wp_posts WHERE post_author = 42;
         let only_a = rank_slowlog_patterns(log, Some("wp_a"), 10);
         assert_eq!(only_a.len(), 1);
         assert_eq!(only_a[0].schemas, vec!["wp_a".to_string()]);
+    }
+
+    #[test]
+    fn enforces_mariadb_85pct_ram_safety_check() {
+        let hw_1gb = crate::config::profile::HardwareInfo {
+            total_ram_mb: 1024,
+            cpu_cores: 1,
+            storage_kind: crate::config::profile::StorageKind::Ssd,
+            page_size_bytes: 4096,
+            arch: "x86_64".to_string(),
+            has_zram: true,
+        };
+        let p_1gb = compute_profile(&hw_1gb, &crate::config::profile::ScalingOptions::default());
+        let est_1gb = estimate_mariadb_max_ram_mb(&p_1gb);
+        assert!(check_mariadb_ram_safety(est_1gb, 1024).is_ok());
+
+        let hw_16gb = crate::config::profile::HardwareInfo {
+            total_ram_mb: 16384,
+            ..hw_1gb
+        };
+        let p_16gb = compute_profile(&hw_16gb, &crate::config::profile::ScalingOptions::default());
+        let est_16gb = estimate_mariadb_max_ram_mb(&p_16gb);
+        let err = check_mariadb_ram_safety(est_16gb, 1024).unwrap_err();
+        assert_eq!(err.exit_code(), 4);
+        assert!(err.to_string().contains("85%"));
     }
 }

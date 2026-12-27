@@ -51,6 +51,8 @@ ssl_warn_days = 14
 auto_relief_php_reload = false
 
 [alerts]
+# Store secret env vars (AWXOPS_TG_TOKEN, AWXOPS_SLACK_WEBHOOK, AWXOPS_SMTP_PASSWORD)
+# in /etc/awxops/monitor.env with mode 0600 (loaded by awxops-monitor.service and test-alert).
 cooldown_secs = 1800
 
 [alerts.telegram]

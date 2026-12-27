@@ -4,6 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
+EnvironmentFile=-/etc/awxops/monitor.env
 ExecStart=/usr/local/bin/awxops monitor daemon
 Restart=always
 RestartSec=10s

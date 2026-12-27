@@ -268,7 +268,7 @@ ssl_warn_days = 14
 auto_relief_php_reload = false  # opt-in: reload PHP-FPM when RAM is critical
 
 [alerts]
-cooldown_secs = 1800
+cooldown_secs = 1800            # secrets go in /etc/awxops/monitor.env (mode 0600)
 
 [alerts.telegram]
 enabled = false

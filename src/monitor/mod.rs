@@ -262,18 +262,93 @@ fn run_daemon(out: &mut OutputContext) -> Result<()> {
     }
 }
 
+pub const MONITOR_ENV_FILE: &str = "/etc/awxops/monitor.env";
+
+fn parse_env_file(content: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((k, v)) = body.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = v.trim();
+        let unquoted = if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        map.insert(key.to_string(), unquoted.to_string());
+    }
+    map
+}
+
+fn load_alert_secrets(path: &Path) -> HashMap<String, String> {
+    fs::read_to_string(path)
+        .map(|s| parse_env_file(&s))
+        .unwrap_or_default()
+}
+
+fn resolve_alert_secret(
+    var_name: &str,
+    channel: &str,
+    file_secrets: &HashMap<String, String>,
+    env_lookup: impl FnOnce(&str) -> Option<String>,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    if var_name.is_empty() {
+        warnings.push(format!(
+            "Alert channel '{channel}' is enabled but its secret env var name is empty"
+        ));
+        return None;
+    }
+    if let Some(val) = file_secrets.get(var_name).filter(|v| !v.is_empty()) {
+        return Some(val.clone());
+    }
+    if let Some(val) = env_lookup(var_name).filter(|v| !v.is_empty()) {
+        warnings.push(format!(
+            "Alert channel '{channel}' uses {var_name} from the current environment, not {MONITOR_ENV_FILE}; awxops-monitor.service will skip it until it is added to {MONITOR_ENV_FILE} (mode 0600)"
+        ));
+        return Some(val);
+    }
+    warnings.push(format!(
+        "Alert channel '{channel}' is enabled but {var_name} is missing from {MONITOR_ENV_FILE} and the environment"
+    ));
+    None
+}
+
 fn test_alert(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     let cfg = AwxConfig::load_default_path()?;
-    let delivered = dispatch_alert_channels(
+    let (delivered, warnings) = dispatch_alert_channels(
         &cfg,
         "info",
         "test",
         "awxops synthetic test alert — notification pipeline verified.",
     );
+    for w in &warnings {
+        out.warn(w.clone());
+    }
     if global.json {
-        out.print_json_ok(&serde_json::json!({ "delivered_channels": delivered }));
+        out.print_json_ok(&serde_json::json!({
+            "delivered_channels": delivered,
+            "warnings": warnings,
+        }));
     } else if delivered.is_empty() {
-        out.info("No alert channels enabled in /etc/awxops/config.toml.");
+        if warnings.is_empty() {
+            out.info("No alert channels enabled in /etc/awxops/config.toml.");
+        } else {
+            out.info("No test alerts were delivered; see warnings above.");
+        }
     } else {
         out.info(format!("Test alert sent to: {}", delivered.join(", ")));
     }
@@ -305,7 +380,17 @@ fn emit_alert(
             use std::io::Write;
             writeln!(f, "[{}] [{severity}] [{category}] {message}", Utc::now().to_rfc3339())
         });
-    let _ = dispatch_alert_channels(cfg, severity, category, message);
+    let (_delivered, warnings) = dispatch_alert_channels(cfg, severity, category, message);
+    for w in warnings {
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/var/log/awxops/monitor.log")
+            .and_then(|mut f| {
+                use std::io::Write;
+                writeln!(f, "[{}] [warn] [alerts] {w}", Utc::now().to_rfc3339())
+            });
+    }
 }
 
 fn dispatch_alert_channels(
@@ -313,21 +398,29 @@ fn dispatch_alert_channels(
     severity: &str,
     category: &str,
     message: &str,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let mut delivered = Vec::new();
+    let mut warnings = Vec::new();
+    let file_secrets = load_alert_secrets(Path::new(MONITOR_ENV_FILE));
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(r) => r,
-        Err(_) => return delivered,
+        Err(_) => return (delivered, warnings),
     };
 
     let client = reqwest::Client::new();
     let text = format!("[awxops][{severity}][{category}] {message}");
 
     if cfg.alerts.telegram.enabled && !cfg.alerts.telegram.chat_id.is_empty() {
-        if let Ok(token) = std::env::var(&cfg.alerts.telegram.bot_token_env) {
+        if let Some(token) = resolve_alert_secret(
+            &cfg.alerts.telegram.bot_token_env,
+            "telegram",
+            &file_secrets,
+            |k| std::env::var(k).ok(),
+            &mut warnings,
+        ) {
             let url = format!("https://api.telegram.org/bot{token}/sendMessage");
             let ok = rt.block_on(async {
                 client
@@ -348,7 +441,13 @@ fn dispatch_alert_channels(
     }
 
     if cfg.alerts.slack.enabled {
-        if let Ok(url) = std::env::var(&cfg.alerts.slack.webhook_url_env) {
+        if let Some(url) = resolve_alert_secret(
+            &cfg.alerts.slack.webhook_url_env,
+            "slack",
+            &file_secrets,
+            |k| std::env::var(k).ok(),
+            &mut warnings,
+        ) {
             let ok = rt.block_on(async {
                 client
                     .post(&url)
@@ -386,7 +485,13 @@ fn dispatch_alert_channels(
     }
 
     if cfg.alerts.smtp.enabled && !cfg.alerts.smtp.host.is_empty() && !cfg.alerts.smtp.to.is_empty() {
-        if let Ok(pass) = std::env::var(&cfg.alerts.smtp.password_env) {
+        if let Some(pass) = resolve_alert_secret(
+            &cfg.alerts.smtp.password_env,
+            "smtp",
+            &file_secrets,
+            |k| std::env::var(k).ok(),
+            &mut warnings,
+        ) {
             let smtp_url = format!("smtp://{}:{}", cfg.alerts.smtp.host, cfg.alerts.smtp.port);
             let payload = format!(
                 "From: {}\r\nTo: {}\r\nSubject: [awxops][{severity}] {category} alert\r\n\r\n{message}\r\n",
@@ -421,5 +526,56 @@ fn dispatch_alert_channels(
         }
     }
 
-    delivered
+    (delivered, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_monitor_env_and_warn_on_missing_secrets() {
+        let parsed = parse_env_file(
+            "# comment\n\nAWXOPS_TG_TOKEN=\"123:abc\"\nexport AWXOPS_SLACK_WEBHOOK='https://hooks.example/x'\nAWXOPS_SMTP_PASSWORD=secret=with=eq\n",
+        );
+        assert_eq!(parsed.get("AWXOPS_TG_TOKEN").map(String::as_str), Some("123:abc"));
+        assert_eq!(
+            parsed.get("AWXOPS_SLACK_WEBHOOK").map(String::as_str),
+            Some("https://hooks.example/x")
+        );
+        assert_eq!(
+            parsed.get("AWXOPS_SMTP_PASSWORD").map(String::as_str),
+            Some("secret=with=eq")
+        );
+
+        let mut warnings = Vec::new();
+        assert_eq!(
+            resolve_alert_secret("AWXOPS_TG_TOKEN", "telegram", &parsed, |_| None, &mut warnings)
+                .as_deref(),
+            Some("123:abc")
+        );
+        assert!(warnings.is_empty());
+
+        assert_eq!(
+            resolve_alert_secret(
+                "MISSING_VAR",
+                "slack",
+                &parsed,
+                |_| Some("from-shell".to_string()),
+                &mut warnings
+            )
+            .as_deref(),
+            Some("from-shell")
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(MONITOR_ENV_FILE));
+
+        warnings.clear();
+        assert_eq!(
+            resolve_alert_secret("MISSING_VAR", "smtp", &parsed, |_| None, &mut warnings),
+            None
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("missing"));
+    }
 }

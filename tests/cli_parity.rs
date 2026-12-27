@@ -75,6 +75,38 @@ fn backup_create_rejects_s3_and_unknown_dest() {
 }
 
 #[test]
+fn dry_run_wp_site_create_lists_permalink_rewrite() {
+    let out = awxops()
+        .args([
+            "site",
+            "create",
+            "rewrite-test.com",
+            "--wpfc",
+            "--user=wpoetsops",
+            "--email=ops@rewrite-test.com",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let plan = v["data"]["plan"].as_array().unwrap();
+    assert!(
+        plan.iter().any(|step| {
+            step["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("wp rewrite structure") && c.contains("wp rewrite flush"))
+        }),
+        "expected permalink rewrite step in plan: {plan:?}"
+    );
+}
+
+#[test]
 fn wildcard_without_dns_exits_2() {
     awxops()
         .args([

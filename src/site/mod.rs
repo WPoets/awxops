@@ -513,6 +513,14 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
 
     if global.dry_run {
         let mut steps = tx.dry_run_steps();
+        let permalink = cfg.wordpress.permalink_structure.trim();
+        if is_wp && !flags.vhostonly && !permalink.is_empty() {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: format!(
+                    "wp rewrite structure '{permalink}' --path={webroot} && wp rewrite flush --path={webroot}"
+                ),
+            });
+        }
         if let Some(ref spec) = collection_spec {
             steps.push(crate::util::output::PlanStep::Run {
                 command: format!("apply WordPress collection '{spec}' to {}", flags.domain),
@@ -693,7 +701,7 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
 
         let permalink = cfg.wordpress.permalink_structure.trim();
         if !permalink.is_empty() {
-            let _ = run_as_user(
+            run_as_user(
                 user_for_wp,
                 &env,
                 "wp",
@@ -703,13 +711,13 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
                     permalink,
                     &format!("--path={webroot}"),
                 ],
-            );
-            let _ = run_as_user(
+            )?;
+            run_as_user(
                 user_for_wp,
                 &env,
                 "wp",
                 &["rewrite", "flush", &format!("--path={webroot}")],
-            );
+            )?;
         }
 
         // Install & activate Redis Object Cache on every WP site

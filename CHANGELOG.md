@@ -2,7 +2,7 @@
 
 All notable changes to `awxops` are documented in this file.
 
-## [Unreleased]
+## [v0.1.24] - 2026-12-27
 
 ### What Changed
 - **`awxops site delete` now requires confirmation** (breaking change for non-interactive scripts): It lists what will be removed—including `/var/www/<domain>/backups`, files, database, Redis DB, and site user—and prompts `[y/N]`. Pass `--yes` or `--no-prompt` to skip the prompt; running non-interactively (or with `--json`) without either flag now exits `2`. Post-delete PHP pool rebalance failures are now reported instead of swallowed, and `--force` controls whether an over-budget rebalance proceeds.

@@ -14,15 +14,14 @@ mod wp;
 
 use std::process::ExitCode;
 
-use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use cli::{normalize_argv, Cli, Commands};
+use cli::{normalize_argv, parse_cli, Cli, Commands};
 use util::output::OutputContext;
 
 fn main() -> ExitCode {
     let norm_args = normalize_argv(std::env::args());
-    let parsed = match Cli::try_parse_from(&norm_args) {
+    let parsed = match parse_cli(&norm_args) {
         Ok(c) => c,
         Err(e) => {
             let code = if e.use_stderr() { 2 } else { 0 };

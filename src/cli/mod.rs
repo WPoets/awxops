@@ -16,7 +16,9 @@ pub mod tune;
 pub mod update;
 pub mod wp;
 
-use clap::{Args, Parser, Subcommand};
+use std::path::Path;
+
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 #[derive(Debug, Clone, Args)]
 pub struct GlobalOpts {
@@ -159,6 +161,31 @@ where
         .collect()
 }
 
+/// Returns true when argv[0] selects WordOps compatibility mode (`wo`).
+pub fn is_wo_argv0(argv0: Option<&str>) -> bool {
+    argv0
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        == Some("wo")
+}
+
+/// Build the clap Command, honoring `argv[0] == wo` for displayed name and usage.
+pub fn cli_command(argv0: Option<&str>) -> clap::Command {
+    let cmd = Cli::command();
+    if is_wo_argv0(argv0) {
+        cmd.name("wo").bin_name("wo")
+    } else {
+        cmd
+    }
+}
+
+/// Parse normalized argv, reporting `wo` in help/usage when invoked as `wo`.
+pub fn parse_cli(args: &[String]) -> std::result::Result<Cli, clap::Error> {
+    let mut cmd = cli_command(args.first().map(String::as_str));
+    let matches = cmd.try_get_matches_from_mut(args)?;
+    Cli::from_arg_matches(&matches)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,7 +204,7 @@ mod tests {
             "--yes",
         ];
         let norm = normalize_argv(raw);
-        let cli = Cli::try_parse_from(norm).unwrap();
+        let cli = parse_cli(&norm).unwrap();
         assert!(cli.global.yes);
         match cli.command {
             Commands::Site(s) => match s.command {
@@ -191,6 +218,16 @@ mod tests {
             },
             _ => panic!("expected site"),
         }
+
+        let err = parse_cli(&normalize_argv(["wo", "site", "create", "--help"])).unwrap_err();
+        let help = err.to_string();
+        assert!(help.contains("Usage: wo site create"), "got: {help}");
+        assert!(!help.contains("Usage: awxops"), "got: {help}");
+
+        let path_err =
+            parse_cli(&normalize_argv(["/usr/local/bin/wo", "--help"])).unwrap_err();
+        let path_help = path_err.to_string();
+        assert!(path_help.contains("Usage: wo "), "got: {path_help}");
     }
 
     #[test]

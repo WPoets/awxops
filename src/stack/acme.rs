@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -299,13 +300,16 @@ async fn issue_native_http01(
             detail: e.to_string(),
         })?;
 
-    let challenge_dir = PathBuf::from(webroot).join(".well-known/acme-challenge");
+    let well_known = PathBuf::from(webroot).join(".well-known");
+    let challenge_dir = well_known.join("acme-challenge");
     fs::create_dir_all(&challenge_dir)?;
-    let _ = crate::os::users::chown_recursive(
-        &PathBuf::from(webroot).join(".well-known"),
-        site_user,
-        "www-data",
-    );
+    let (owner, group) = challenge_owner_and_group(site_user);
+    if owner != "root" && owner != "www-data" {
+        crate::os::users::ensure_nginx_site_access(owner)?;
+    }
+    crate::os::users::chown_recursive(&well_known, owner, group)?;
+    let _ = fs::set_permissions(&well_known, fs::Permissions::from_mode(0o2750));
+    let _ = fs::set_permissions(&challenge_dir, fs::Permissions::from_mode(0o2750));
 
     let mut written_tokens = Vec::new();
     let authorizations = order.authorizations().await.map_err(|e| {
@@ -334,6 +338,7 @@ async fn issue_native_http01(
                     "sh",
                     &["-c", script, "--", &token_path.to_string_lossy(), key_auth.as_str()],
                 )?;
+                let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o640));
             }
             written_tokens.push(token_path);
             order.set_challenge_ready(&ch.url).await.map_err(|e| {
@@ -749,6 +754,10 @@ fn renew_acme_sh(domain: &str) -> Result<()> {
     install_acme_sh_cert(&bin, domain)
 }
 
+fn challenge_owner_and_group(site_user: &str) -> (&str, &str) {
+    (site_user, site_user)
+}
+
 fn install_acme_sh_cert(bin: &Path, domain: &str) -> Result<()> {
     fs::create_dir_all(format!("/etc/awxops/ssl/{domain}"))?;
     let cp = cert_path(domain);
@@ -773,4 +782,21 @@ fn install_acme_sh_cert(bin: &Path, domain: &str) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http01_challenge_keeps_site_user_and_group() {
+        assert_eq!(
+            challenge_owner_and_group("awx_example_com"),
+            ("awx_example_com", "awx_example_com")
+        );
+        assert_eq!(
+            challenge_owner_and_group("www-data"),
+            ("www-data", "www-data")
+        );
+    }
 }

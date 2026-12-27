@@ -46,6 +46,9 @@ pub struct SiteDeleteFlags {
     pub files: bool,
     #[arg(long)]
     pub db: bool,
+    /// Proceed with rebalancing remaining PHP pools even if the worker budget is exceeded
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]

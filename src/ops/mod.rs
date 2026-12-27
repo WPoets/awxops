@@ -13,7 +13,7 @@ use crate::cli::info::InfoArgs;
 use crate::cli::log::{LogArgs, LogSubcommand};
 use crate::cli::maintenance::MaintenanceArgs;
 use crate::cli::{GlobalOpts, SelfUpdateArgs};
-use crate::config::profile::{compute_profile, detect_hardware, ProfileName, ScalingOptions};
+use crate::config::profile::{compute_profile, detect_hardware, ProfileName};
 use crate::config::AwxConfig;
 use crate::db::{SiteRecord, StateDb};
 use crate::error::{AwxError, Result};
@@ -109,7 +109,13 @@ pub fn handle_maintenance(
 pub fn handle_info(args: InfoArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     let cfg = AwxConfig::load_default_path()?;
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
-    let computed = compute_profile(&hw, &ScalingOptions::default());
+    let sites = StateDb::open_default()
+        .and_then(|db| db.list_sites())
+        .unwrap_or_default();
+    let computed = compute_profile(
+        &hw,
+        &crate::config::profile::scaling_options_for_sites(&cfg, &sites, hw.has_zram),
+    );
 
     let mut sys = System::new_all();
     sys.refresh_memory();

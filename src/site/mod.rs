@@ -938,10 +938,13 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     }
     let computed = compute_profile(
         &hw,
-        &ScalingOptions {
-            woo_present: all_sites.iter().any(|s| s.woo_profile),
-            ..Default::default()
-        },
+        &crate::config::profile::scaling_options_for_sites(
+            &cfg,
+            &all_sites,
+            crate::os::swap::resolve_zram_available(hw.has_zram, || {
+                !global.dry_run && crate::os::swap::probe_zram_available()
+            }),
+        ),
     );
     let pool_plan =
         rebalance_php_pools_into_tx(&mut tx, &all_sites, &computed, &cfg, flags.force)?;
@@ -1085,10 +1088,20 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
     // Rebalance remaining PHP pools; the site is already deleted so surface any failure clearly.
     let remaining = db.list_sites()?;
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
-    let computed = compute_profile(&hw, &ScalingOptions::default());
+    let computed = compute_profile(
+        &hw,
+        &crate::config::profile::scaling_options_for_sites(
+            &cfg,
+            &remaining,
+            crate::os::swap::resolve_zram_available(hw.has_zram, || {
+                crate::os::swap::probe_zram_available()
+            }),
+        ),
+    );
     let mut reb_tx = ConfigTransaction::default_new();
-    let pool_plan = rebalance_php_pools_into_tx(&mut reb_tx, &remaining, &computed, &cfg, true)
-        .map_err(|e| annotate_post_delete_rebalance_err(&site.domain, e))?;
+    let pool_plan =
+        rebalance_php_pools_into_tx(&mut reb_tx, &remaining, &computed, &cfg, flags.force)
+            .map_err(|e| annotate_post_delete_rebalance_err(&site.domain, e))?;
     reb_tx
         .commit()
         .map_err(|e| annotate_post_delete_rebalance_err(&site.domain, e))?;
@@ -2099,17 +2112,15 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     let sites = db.list_sites()?;
     let caps = detect_nginx_capabilities();
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
-    let mut active_php_vers: Vec<String> =
-        sites.iter().filter_map(|s| s.php_version.clone()).collect();
-    active_php_vers.sort();
-    active_php_vers.dedup();
     let computed = compute_profile(
         &hw,
-        &ScalingOptions {
-            woo_present: sites.iter().any(|s| s.woo_profile),
-            php_versions: active_php_vers.len().max(1),
-            ..Default::default()
-        },
+        &crate::config::profile::scaling_options_for_sites(
+            &cfg,
+            &sites,
+            crate::os::swap::resolve_zram_available(hw.has_zram, || {
+                !global.dry_run && crate::os::swap::probe_zram_available()
+            }),
+        ),
     );
 
     let mut tx = ConfigTransaction::default_new();

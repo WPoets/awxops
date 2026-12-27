@@ -496,6 +496,31 @@ fn detect_page_size() -> usize {
     4096
 }
 
+/// Build scaling options consistently from config and site records.
+pub fn scaling_options_for_sites(
+    cfg: &crate::config::AwxConfig,
+    sites: &[crate::db::SiteRecord],
+    zram_available: bool,
+) -> ScalingOptions {
+    let woo_present = sites.iter().any(|s| s.woo_profile);
+    let mut php_versions: Vec<&str> = sites
+        .iter()
+        .filter(|s| s.is_enabled)
+        .filter_map(|s| s.php_version.as_deref())
+        .collect();
+    php_versions.sort_unstable();
+    php_versions.dedup();
+    ScalingOptions {
+        db_heavy: cfg.mariadb.db_heavy,
+        strict_acid: cfg.mariadb.strict_acid,
+        woo_present,
+        php_versions: php_versions.len().max(1),
+        zram_available,
+        jit_enabled: cfg.php.jit_enabled,
+        redis_persist: cfg.redis.persist,
+    }
+}
+
 /// Allocate `pm.max_children` per participant from `global_budget` with floor `2`.
 /// Participants: each isolated PHP site + 1 shared pool (if any shared sites exist).
 /// Returns Ok(allocations) or Err(OomRisk) if `budget < participants * 2` (unless `force` is true).
@@ -610,5 +635,62 @@ mod tests {
         assert!(!err.to_string().contains("--pool=shared"));
         assert!(err.to_string().contains("shared pool"));
         assert!(allocate_php_worker_budget(7, 4, true).is_ok());
+    }
+
+    #[test]
+    fn scaling_options_track_woo_and_php_versions() {
+        let mk = |id: i64, ver: &str, woo: bool, enabled: bool| crate::db::SiteRecord {
+            id,
+            domain: format!("s{id}.com"),
+            slug: format!("s{id}_com"),
+            site_type: "wp".to_string(),
+            cache_type: "wpfc".to_string(),
+            cache_valid_200: None,
+            cache_valid_other: None,
+            object_cache: true,
+            redis_db: Some(id - 1),
+            php_version: Some(ver.to_string()),
+            pool_mode: "isolated".to_string(),
+            pm_mode: "ondemand".to_string(),
+            pm_max_children: None,
+            woo_profile: woo,
+            linux_user: Some(format!("awx_s{id}")),
+            webroot: format!("/var/www/s{id}.com/htdocs"),
+            db_name: Some("wp".to_string()),
+            db_user: Some("wp".to_string()),
+            db_host: Some("localhost".to_string()),
+            ssl_enabled: false,
+            ssl_provider: None,
+            ssl_client: None,
+            dns_provider: None,
+            ssl_expires_at: None,
+            hsts_enabled: false,
+            xmlrpc_enabled: false,
+            wp_admin_auth: false,
+            is_enabled: enabled,
+            proxy_target: None,
+            alias_target: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let cfg = crate::config::AwxConfig::default();
+
+        // Two PHP versions + WooCommerce shrink 1 GB budget
+        let sites = vec![mk(1, "8.3", false, true), mk(2, "8.4", true, true)];
+        let opts = scaling_options_for_sites(&cfg, &sites, true);
+        assert!(opts.woo_present);
+        assert_eq!(opts.php_versions, 2);
+
+        // Deleting/removing the 8.3 site restores php_versions to 1
+        let remaining = vec![mk(2, "8.4", true, true)];
+        let opts_after = scaling_options_for_sites(&cfg, &remaining, true);
+        assert!(opts_after.woo_present);
+        assert_eq!(opts_after.php_versions, 1);
+
+        // Disabled second PHP version does not inflate active pool count
+        let with_disabled = vec![mk(1, "8.3", false, false), mk(2, "8.4", false, true)];
+        let opts_disabled = scaling_options_for_sites(&cfg, &with_disabled, true);
+        assert!(!opts_disabled.woo_present);
+        assert_eq!(opts_disabled.php_versions, 1);
     }
 }

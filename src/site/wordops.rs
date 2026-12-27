@@ -487,6 +487,7 @@ fn remove_failed_site(
             no_prompt: true,
             files: false,
             db: false,
+            force: true,
         };
         site_delete(flags, global, out)?;
     } else {

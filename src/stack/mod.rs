@@ -103,24 +103,13 @@ pub fn handle_tune(tune: TuneArgs, global: &GlobalOpts, out: &mut OutputContext)
 
     let profile_name = ProfileName::parse(&global.profile)?;
     let hw = detect_hardware(profile_name);
-    let woo_present = sites.iter().any(|s| s.woo_profile);
-    let mut php_versions: Vec<String> =
-        sites.iter().filter_map(|s| s.php_version.clone()).collect();
-    php_versions.sort();
-    php_versions.dedup();
-    let php_version_count = php_versions.len().max(1);
-
-    let scaling_opts = ScalingOptions {
-        db_heavy: cfg.mariadb.db_heavy,
-        strict_acid: cfg.mariadb.strict_acid,
-        woo_present,
-        php_versions: php_version_count,
-        zram_available: resolve_zram_available(hw.has_zram, || {
+    let scaling_opts = crate::config::profile::scaling_options_for_sites(
+        &cfg,
+        &sites,
+        resolve_zram_available(hw.has_zram, || {
             !global.dry_run && probe_zram_available()
         }),
-        jit_enabled: cfg.php.jit_enabled,
-        redis_persist: cfg.redis.persist,
-    };
+    );
     let computed = compute_profile(&hw, &scaling_opts);
 
     let mut tx = ConfigTransaction::default_new();
@@ -827,7 +816,13 @@ fn upgrade_stack(
 fn stack_status(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     let cfg = AwxConfig::load_default_path()?;
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
-    let computed = compute_profile(&hw, &ScalingOptions::default());
+    let sites = StateDb::open_default()
+        .and_then(|db| db.list_sites())
+        .unwrap_or_default();
+    let computed = compute_profile(
+        &hw,
+        &crate::config::profile::scaling_options_for_sites(&cfg, &sites, hw.has_zram),
+    );
 
     let php_unit = format!("php{}-fpm.service", cfg.php.default_version);
     let candidates = [
@@ -885,19 +880,18 @@ fn reset_stack(
     let cfg = AwxConfig::load_default_path()?;
     let php_ver = selected_php_version(&flags, &cfg);
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
+    let sites = StateDb::open_default()
+        .and_then(|db| db.list_sites())
+        .unwrap_or_default();
     let computed = compute_profile(
         &hw,
-        &ScalingOptions {
-            db_heavy: cfg.mariadb.db_heavy,
-            strict_acid: cfg.mariadb.strict_acid,
-            woo_present: false,
-            php_versions: 1,
-            zram_available: resolve_zram_available(hw.has_zram, || {
+        &crate::config::profile::scaling_options_for_sites(
+            &cfg,
+            &sites,
+            resolve_zram_available(hw.has_zram, || {
                 !global.dry_run && probe_zram_available()
             }),
-            jit_enabled: cfg.php.jit_enabled,
-            redis_persist: cfg.redis.persist,
-        },
+        ),
     );
 
     let all = flags.all || !flags.any_selected();

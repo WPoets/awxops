@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::cli::db::{DbArgs, DbSubcommand};
 use crate::cli::GlobalOpts;
-use crate::config::profile::{compute_profile, detect_hardware, ProfileName, ScalingOptions};
+use crate::config::profile::{compute_profile, detect_hardware, ProfileName};
 use crate::config::AwxConfig;
 use crate::db::StateDb;
 use crate::error::{AwxError, Result};
@@ -67,13 +67,12 @@ fn db_tune(
     }
 
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
+    let sites = StateDb::open_default()
+        .and_then(|db| db.list_sites())
+        .unwrap_or_default();
     let computed = compute_profile(
         &hw,
-        &ScalingOptions {
-            db_heavy: cfg.mariadb.db_heavy,
-            strict_acid: cfg.mariadb.strict_acid,
-            ..Default::default()
-        },
+        &crate::config::profile::scaling_options_for_sites(&cfg, &sites, hw.has_zram),
     );
 
     let status = query_mariadb_status().unwrap_or_default();

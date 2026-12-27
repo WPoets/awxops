@@ -38,25 +38,42 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
     let mut cfg = AwxConfig::load_default_path()?;
     let mut actions: Vec<String> = Vec::new();
 
-    if let Some(ref auth) = args.auth {
-        let line = format_htpasswd_apr1(&auth[0], &auth[1]);
-        if !global.dry_run {
-            atomic_write_file(
-                Path::new("/etc/awxops/htpasswd/22222"),
-                format!("{line}\n").as_bytes(),
-                0o640,
-            )?;
-            give_nginx_htpasswd_access()?;
-        }
-        actions.push("Updated backend tools HTTP Basic Auth (/etc/awxops/htpasswd/22222)".into());
-    }
-
+    let old_tools_port = cfg.general.tools_port;
+    let mut port_changed = false;
     if let Some(port) = args.port {
-        cfg.general.tools_port = port;
-        if !global.dry_run {
-            cfg.save_to(Path::new(CONFIG_PATH))?;
+        if port != old_tools_port {
+            port_changed = true;
+            cfg.general.tools_port = port;
+            if !global.dry_run {
+                let old_htpasswd = backend_htpasswd_path(old_tools_port);
+                let new_htpasswd = backend_htpasswd_path(port);
+                if old_htpasswd.exists() && !new_htpasswd.exists() {
+                    if let Some(parent) = new_htpasswd.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::rename(&old_htpasswd, &new_htpasswd)?;
+                    let _ = fs::set_permissions(
+                        &new_htpasswd,
+                        std::os::unix::fs::PermissionsExt::from_mode(0o640),
+                    );
+                }
+                cfg.save_to(Path::new(CONFIG_PATH))?;
+            }
         }
         actions.push(format!("Configured backend tools port {port}"));
+    }
+
+    if let Some(ref auth) = args.auth {
+        let htpasswd = backend_htpasswd_path(cfg.general.tools_port);
+        let line = format_htpasswd_apr1(&auth[0], &auth[1]);
+        if !global.dry_run {
+            atomic_write_file(&htpasswd, format!("{line}\n").as_bytes(), 0o640)?;
+            give_nginx_htpasswd_access()?;
+        }
+        actions.push(format!(
+            "Updated backend tools HTTP Basic Auth ({})",
+            htpasswd.display()
+        ));
     }
 
     if let Some(ref ip_csv) = args.ip {
@@ -68,10 +85,39 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
         if !global.dry_run {
             allow_backend_port_for_cidrs(cfg.general.tools_port, &cidrs)?;
         }
-        update_backend_vhost(&cfg, &cidrs, global.dry_run)?;
-        actions.push(format!("Restricted backend port {} to {:?}", cfg.general.tools_port, cidrs));
+        update_backend_vhost(
+            &cfg,
+            if port_changed {
+                Some(old_tools_port)
+            } else {
+                None
+            },
+            &cidrs,
+            global.dry_run,
+        )?;
+        actions.push(format!(
+            "Restricted backend port {} to {:?}",
+            cfg.general.tools_port, cidrs
+        ));
     } else if args.auth.is_some() || args.port.is_some() {
-        update_backend_vhost(&cfg, &[], global.dry_run)?;
+        let read_port = if port_changed {
+            old_tools_port
+        } else {
+            cfg.general.tools_port
+        };
+        let preserved = fs::read_to_string(backend_vhost_available(read_port))
+            .map(|t| parse_backend_allow_ips(&t))
+            .unwrap_or_default();
+        update_backend_vhost(
+            &cfg,
+            if port_changed {
+                Some(old_tools_port)
+            } else {
+                None
+            },
+            &preserved,
+            global.dry_run,
+        )?;
     }
 
     if args.ssh || args.sshport.is_some() {
@@ -282,21 +328,86 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
     Ok(())
 }
 
-fn update_backend_vhost(cfg: &AwxConfig, allow_ips: &[String], dry_run: bool) -> Result<()> {
-    let available = Path::new("/etc/nginx/sites-available/22222");
-    if !available.exists() && !dry_run {
+pub fn backend_htpasswd_path(port: u16) -> PathBuf {
+    PathBuf::from(format!("/etc/awxops/htpasswd/{port}"))
+}
+
+pub fn backend_vhost_available(port: u16) -> PathBuf {
+    PathBuf::from(format!("/etc/nginx/sites-available/{port}"))
+}
+
+pub fn backend_vhost_enabled(port: u16) -> PathBuf {
+    PathBuf::from(format!("/etc/nginx/sites-enabled/{port}"))
+}
+
+pub fn backend_ssl_cert_path() -> PathBuf {
+    PathBuf::from("/etc/awxops/ssl/backend/fullchain.pem")
+}
+
+pub fn backend_ssl_key_path() -> PathBuf {
+    PathBuf::from("/etc/awxops/ssl/backend/key.pem")
+}
+
+pub fn ensure_backend_self_signed_cert(cert_path: &Path, key_path: &Path) -> Result<()> {
+    if cert_path.is_file() && key_path.is_file() {
         return Ok(());
     }
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .map_err(|e| AwxError::Runtime(format!("Failed generating backend TLS certificate: {e}")))?;
+    atomic_write_file(cert_path, cert.cert.pem().as_bytes(), 0o644)?;
+    atomic_write_file(key_path, cert.key_pair.serialize_pem().as_bytes(), 0o600)?;
+    Ok(())
+}
+
+pub fn parse_backend_allow_ips(vhost: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    for line in vhost.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("allow ") {
+            let cidr = rest.trim().trim_end_matches(';').trim();
+            if !cidr.is_empty() && cidr != "all" {
+                ips.push(cidr.to_string());
+            }
+        }
+    }
+    ips
+}
+
+fn update_backend_vhost(
+    cfg: &AwxConfig,
+    old_port: Option<u16>,
+    allow_ips: &[String],
+    dry_run: bool,
+) -> Result<()> {
+    let port = cfg.general.tools_port;
+    let available = backend_vhost_available(port);
+    let enabled = backend_vhost_enabled(port);
+    let old_available = old_port.map(backend_vhost_available);
+    let old_enabled = old_port.map(backend_vhost_enabled);
+
+    let exists = available.exists() || old_available.as_ref().is_some_and(|p| p.exists());
+    if !exists && !dry_run {
+        return Ok(());
+    }
+    let cert_path = backend_ssl_cert_path();
+    let key_path = backend_ssl_key_path();
+    if !dry_run {
+        ensure_backend_self_signed_cert(&cert_path, &key_path)?;
+    }
+
+    let htpasswd = backend_htpasswd_path(port);
+    let auth_enabled = htpasswd.exists();
     let caps = detect_nginx_capabilities();
     let rendered = VhostBackendTemplate {
-        tools_port: cfg.general.tools_port,
+        tools_port: port,
         php_version: cfg.php.default_version.clone(),
-        has_ssl: false,
+        has_ssl: true,
         http2_modern: caps.http2_modern,
-        ssl_cert_path: String::new(),
-        ssl_key_path: String::new(),
+        ssl_cert_path: cert_path.display().to_string(),
+        ssl_key_path: key_path.display().to_string(),
         allow_ips: allow_ips.to_vec(),
-        auth_enabled: Path::new("/etc/awxops/htpasswd/22222").exists(),
+        auth_enabled,
+        htpasswd_path: htpasswd.display().to_string(),
     }
     .render()?;
 
@@ -304,7 +415,18 @@ fn update_backend_vhost(cfg: &AwxConfig, allow_ips: &[String], dry_run: bool) ->
         return Ok(());
     }
     let mut tx = ConfigTransaction::default_new();
-    tx.write_file(available, rendered, 0o644);
+    tx.write_file(&available, rendered, 0o644);
+    tx.symlink(&available, &enabled);
+    if let Some(oe) = old_enabled {
+        if oe != enabled {
+            tx.remove_file(oe);
+        }
+    }
+    if let Some(oa) = old_available {
+        if oa != available {
+            tx.remove_file(oa);
+        }
+    }
     tx.add_validator(ValidationTarget::Nginx);
     tx.add_reload("nginx.service", false);
     tx.commit()
@@ -470,5 +592,29 @@ LISTEN   0        4096                [::]:2222              [::]:*
         // 00-awxops.conf written by `secure --ssh --sshport=2222` takes precedence
         fs::write(&dropin, "Port 2222\nPasswordAuthentication no\n").unwrap();
         assert_eq!(detect_ssh_port_in(&dropin, &socket, &main_cfg), 2222);
+    }
+
+    #[test]
+    fn test_parse_backend_allow_ips_and_self_signed_cert() {
+        let vhost = "\
+server {
+    listen 22222 ssl;
+    allow 203.0.113.10/32;
+    allow 198.51.100.0/24;
+    deny all;
+}
+";
+        assert_eq!(
+            parse_backend_allow_ips(vhost),
+            vec!["203.0.113.10/32".to_string(), "198.51.100.0/24".to_string()]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("fullchain.pem");
+        let key = dir.path().join("key.pem");
+        ensure_backend_self_signed_cert(&cert, &key).unwrap();
+        assert!(cert.is_file());
+        assert!(key.is_file());
+        assert!(fs::read_to_string(&cert).unwrap().contains("BEGIN CERTIFICATE"));
     }
 }

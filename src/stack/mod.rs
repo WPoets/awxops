@@ -1625,24 +1625,35 @@ fn install_backend_tools(
          php_admin_value[upload_tmp_dir] = /var/lib/awxops/shared-tmp\n"
     );
 
-    let auth_enabled = Path::new("/etc/awxops/htpasswd/22222").exists();
-    if !auth_enabled {
+    let port = cfg.general.tools_port;
+    let htpasswd = crate::security::backend_htpasswd_path(port);
+    let cert_path = crate::security::backend_ssl_cert_path();
+    let key_path = crate::security::backend_ssl_key_path();
+    crate::security::ensure_backend_self_signed_cert(&cert_path, &key_path)?;
+
+    let auth_enabled = htpasswd.exists();
+    let available = crate::security::backend_vhost_available(port);
+    let enabled = crate::security::backend_vhost_enabled(port);
+    let allow_ips = fs::read_to_string(&available)
+        .map(|t| crate::security::parse_backend_allow_ips(&t))
+        .unwrap_or_default();
+    if !auth_enabled || allow_ips.is_empty() {
         out.warn(format!(
-            "Backend port {} has no HTTP Basic Auth yet; run `sudo awxops secure --auth <user> <pass>` and `sudo awxops secure --ip <cidr>` before exposing it.",
-            cfg.general.tools_port
+            "Backend port {port} is locked down (deny all) until both auth and IP allowlist are set; run `sudo awxops secure --auth <user> <pass>` and `sudo awxops secure --ip <cidr>`."
         ));
     }
 
     let caps = detect_nginx_capabilities();
     let vhost = VhostBackendTemplate {
-        tools_port: cfg.general.tools_port,
+        tools_port: port,
         php_version: php_ver.to_string(),
-        has_ssl: false,
+        has_ssl: true,
         http2_modern: caps.http2_modern,
-        ssl_cert_path: String::new(),
-        ssl_key_path: String::new(),
-        allow_ips: Vec::new(),
+        ssl_cert_path: cert_path.display().to_string(),
+        ssl_key_path: key_path.display().to_string(),
+        allow_ips,
         auth_enabled,
+        htpasswd_path: htpasswd.display().to_string(),
     }
     .render()?;
 
@@ -1654,11 +1665,8 @@ fn install_backend_tools(
     );
     tx.add_validator(ValidationTarget::PhpFpm(php_ver.to_string()));
     tx.add_reload(format!("php{php_ver}-fpm.service"), false);
-    tx.write_file("/etc/nginx/sites-available/22222", vhost, 0o644);
-    tx.symlink(
-        "/etc/nginx/sites-available/22222",
-        "/etc/nginx/sites-enabled/22222",
-    );
+    tx.write_file(&available, vhost, 0o644);
+    tx.symlink(&available, &enabled);
     tx.add_validator(ValidationTarget::Nginx);
     tx.add_reload("nginx.service", false);
     tx.commit()?;

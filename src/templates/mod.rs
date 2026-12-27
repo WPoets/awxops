@@ -340,6 +340,7 @@ pub struct VhostBackendTemplate {
     pub ssl_key_path: String,
     pub allow_ips: Vec<String>,
     pub auth_enabled: bool,
+    pub htpasswd_path: String,
 }
 
 #[derive(Template)]
@@ -890,5 +891,43 @@ mod tests {
         .unwrap();
         assert!(dropin_jemalloc
             .contains("LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2"));
+    }
+
+    #[test]
+    fn backend_vhost_denies_all_until_auth_and_allowlist_and_uses_dynamic_htpasswd() {
+        let base = VhostBackendTemplate {
+            tools_port: 22223,
+            php_version: "8.4".to_string(),
+            has_ssl: true,
+            http2_modern: true,
+            ssl_cert_path: "/etc/awxops/ssl/backend/fullchain.pem".to_string(),
+            ssl_key_path: "/etc/awxops/ssl/backend/key.pem".to_string(),
+            allow_ips: Vec::new(),
+            auth_enabled: false,
+            htpasswd_path: "/etc/awxops/htpasswd/22223".to_string(),
+        };
+        let closed = base.render().unwrap();
+        assert!(closed.contains("listen 22223 ssl;"));
+        assert!(closed.contains("deny all;"));
+        assert!(!closed.contains("allow "));
+
+        let auth_only = VhostBackendTemplate {
+            auth_enabled: true,
+            ..base
+        };
+        let auth_only_rendered = auth_only.render().unwrap();
+        assert!(auth_only_rendered.contains("deny all;"));
+        assert!(auth_only_rendered.contains("auth_basic_user_file /etc/awxops/htpasswd/22223;"));
+
+        let open = VhostBackendTemplate {
+            allow_ips: vec!["203.0.113.10/32".to_string()],
+            ..auth_only
+        }
+        .render()
+        .unwrap();
+        assert!(open.contains("allow 203.0.113.10/32;"));
+        assert!(open.contains("deny all;"));
+        assert!(open.contains("auth_basic_user_file /etc/awxops/htpasswd/22223;"));
+        assert!(!open.contains("/etc/awxops/htpasswd/22222"));
     }
 }

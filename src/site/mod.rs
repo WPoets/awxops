@@ -504,6 +504,13 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     all_sites_for_budget.push(new_site.clone());
 
     let mut tx = ConfigTransaction::default_new();
+    if is_wp && !Path::new(crate::stack::AWXOPS_LOG_FORMAT_CONF).exists() {
+        tx.write_file(
+            crate::stack::AWXOPS_LOG_FORMAT_CONF,
+            crate::stack::AWXOPS_LOG_FORMAT_CONTENT,
+            0o644,
+        );
+    }
     tx.write_file(
         format!("/etc/nginx/sites-available/{}", flags.domain),
         vhost_http,

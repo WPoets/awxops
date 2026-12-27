@@ -30,8 +30,43 @@ pub struct InfoReport {
     pub ram_total_mb: u64,
     pub ram_used_mb: u64,
     pub tmpfs_tmp_used_mb: Option<f64>,
+    pub service_memory: Vec<ServiceMemory>,
+    pub php_limits: Option<PhpLimits>,
+    pub cache_stats: CacheStats,
     pub profile: crate::config::profile::ComputedProfile,
     pub versions: ComponentVersions,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServiceMemory {
+    pub unit: String,
+    pub active: bool,
+    pub memory_mb: Option<f64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct PhpLimits {
+    pub memory_limit: Option<String>,
+    pub max_execution_time: Option<String>,
+    pub max_input_time: Option<String>,
+    pub max_input_vars: Option<String>,
+    pub upload_max_filesize: Option<String>,
+    pub post_max_size: Option<String>,
+    pub opcache_memory_consumption: Option<String>,
+    pub opcache_jit: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct CacheStats {
+    pub cache_dir: String,
+    pub entries: u64,
+    pub size_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub bypasses: u64,
+    pub expired: u64,
+    pub stale: u64,
+    pub hit_ratio_pct: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -146,12 +181,29 @@ pub fn handle_info(args: InfoArgs, global: &GlobalOpts, out: &mut OutputContext)
     };
 
     let tmpfs_tmp_used_mb = detect_tmp_usage_mb();
+    let service_memory = collect_service_memory(&cfg, &sites);
+    let php_limits = collect_php_limits(&cfg.php.default_version);
+    let cache_dir = if cfg.nginx.cache_storage == "tmpfs" {
+        "/var/cache/nginx-tmpfs"
+    } else {
+        "/var/cache/nginx"
+    };
+    let mut log_paths: Vec<PathBuf> = sites
+        .iter()
+        .map(|s| PathBuf::from(format!("/var/www/{}/logs/access.log", s.domain)))
+        .collect();
+    log_paths.push(PathBuf::from("/var/log/nginx/access.log"));
+    let cache_stats = collect_cache_stats(Path::new(cache_dir), &log_paths);
+
     let report = InfoReport {
         arch: hw.arch.clone(),
         page_size_bytes: hw.page_size_bytes,
         ram_total_mb: hw.total_ram_mb,
         ram_used_mb,
         tmpfs_tmp_used_mb,
+        service_memory,
+        php_limits,
+        cache_stats,
         profile: computed,
         versions,
     };
@@ -179,11 +231,38 @@ pub fn handle_info(args: InfoArgs, global: &GlobalOpts, out: &mut OutputContext)
                 .map(|m| format!("{m:.1} MB"))
                 .unwrap_or_else(|| "-".into())
         ));
+        let svc_parts: Vec<String> = report
+            .service_memory
+            .iter()
+            .filter_map(|s| s.memory_mb.map(|m| format!("{}={m:.1}MB", s.unit)))
+            .collect();
+        if svc_parts.is_empty() {
+            out.info("Services RAM: unavailable");
+        } else {
+            out.info(format!("Services RAM: {}", svc_parts.join(", ")));
+        }
     }
     if show_all || args.nginx {
         out.info(format!(
             "Nginx: {}",
             report.versions.nginx.as_deref().unwrap_or("not installed")
+        ));
+        let ratio = report
+            .cache_stats
+            .hit_ratio_pct
+            .map(|r| format!("{r:.1}%"))
+            .unwrap_or_else(|| "-".to_string());
+        out.info(format!(
+            "Cache: {} ({} files, {:.1} MB) | HIT={} MISS={} BYPASS={} EXPIRED={} STALE={} (hit ratio {})",
+            report.cache_stats.cache_dir,
+            report.cache_stats.entries,
+            report.cache_stats.size_bytes as f64 / (1024.0 * 1024.0),
+            report.cache_stats.hits,
+            report.cache_stats.misses,
+            report.cache_stats.bypasses,
+            report.cache_stats.expired,
+            report.cache_stats.stale,
+            ratio
         ));
     }
     if show_all || args.php {
@@ -192,6 +271,17 @@ pub fn handle_info(args: InfoArgs, global: &GlobalOpts, out: &mut OutputContext)
             report.versions.php.as_deref().unwrap_or("not installed"),
             report.profile.php_global_max_children
         ));
+        if let Some(ref lim) = report.php_limits {
+            out.info(format!(
+                "PHP limits: memory_limit={} upload_max_filesize={} post_max_size={} max_execution_time={} opcache={}M jit={}",
+                lim.memory_limit.as_deref().unwrap_or("-"),
+                lim.upload_max_filesize.as_deref().unwrap_or("-"),
+                lim.post_max_size.as_deref().unwrap_or("-"),
+                lim.max_execution_time.as_deref().unwrap_or("-"),
+                lim.opcache_memory_consumption.as_deref().unwrap_or("-"),
+                lim.opcache_jit.as_deref().unwrap_or("-"),
+            ));
+        }
     }
     if show_all || args.mysql {
         out.info(format!(
@@ -900,6 +990,182 @@ fn cmd_version(bin: &str, args: &[&str]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn collect_service_memory(cfg: &AwxConfig, sites: &[SiteRecord]) -> Vec<ServiceMemory> {
+    let mut php_versions: Vec<String> = vec![cfg.php.default_version.clone()];
+    for s in sites {
+        if let Some(ref pv) = s.php_version {
+            if !php_versions.contains(pv) {
+                php_versions.push(pv.clone());
+            }
+        }
+    }
+    php_versions.sort();
+
+    let mut units: Vec<String> = vec!["nginx.service".to_string()];
+    for pv in php_versions {
+        units.push(format!("php{pv}-fpm.service"));
+    }
+    units.extend(
+        [
+            "mariadb.service",
+            "redis-server.service",
+            "fail2ban.service",
+            "awxops-monitor.service",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+
+    units
+        .into_iter()
+        .map(|unit| {
+            let active = crate::os::systemd::is_active(&unit);
+            let memory_mb = crate::os::systemd::unit_memory_bytes(&unit)
+                .map(|b| ((b as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0);
+            ServiceMemory {
+                unit,
+                active,
+                memory_mb,
+            }
+        })
+        .collect()
+}
+
+fn parse_php_limits_ini(content: &str) -> PhpLimits {
+    let mut lim = PhpLimits::default();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().to_string();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "memory_limit" => lim.memory_limit = Some(val),
+            "max_execution_time" => lim.max_execution_time = Some(val),
+            "max_input_time" => lim.max_input_time = Some(val),
+            "max_input_vars" => lim.max_input_vars = Some(val),
+            "upload_max_filesize" => lim.upload_max_filesize = Some(val),
+            "post_max_size" => lim.post_max_size = Some(val),
+            "opcache.memory_consumption" => lim.opcache_memory_consumption = Some(val),
+            "opcache.jit" => lim.opcache_jit = Some(val),
+            _ => {}
+        }
+    }
+    lim
+}
+
+fn parse_php_info_output(content: &str) -> PhpLimits {
+    let mut lim = PhpLimits::default();
+    for line in content.lines() {
+        let Some((k, rest)) = line.split_once("=>") else {
+            continue;
+        };
+        let key = k.trim();
+        let val = rest.split("=>").next().unwrap_or("").trim().to_string();
+        if val.is_empty() || val == "no value" {
+            continue;
+        }
+        match key {
+            "memory_limit" => lim.memory_limit = Some(val),
+            "max_execution_time" => lim.max_execution_time = Some(val),
+            "max_input_time" => lim.max_input_time = Some(val),
+            "max_input_vars" => lim.max_input_vars = Some(val),
+            "upload_max_filesize" => lim.upload_max_filesize = Some(val),
+            "post_max_size" => lim.post_max_size = Some(val),
+            "opcache.memory_consumption" => lim.opcache_memory_consumption = Some(val),
+            "opcache.jit" => lim.opcache_jit = Some(val),
+            _ => {}
+        }
+    }
+    lim
+}
+
+fn collect_php_limits(php_ver: &str) -> Option<PhpLimits> {
+    let ini_path = format!("/etc/php/{php_ver}/fpm/conf.d/99-awxops.ini");
+    if let Ok(raw) = fs::read_to_string(&ini_path) {
+        let lim = parse_php_limits_ini(&raw);
+        if lim.memory_limit.is_some() || lim.upload_max_filesize.is_some() {
+            return Some(lim);
+        }
+    }
+    for bin in [format!("php-fpm{php_ver}"), format!("php{php_ver}"), "php".to_string()] {
+        if let Ok(out) = Command::new(&bin).arg("-i").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let lim = parse_php_info_output(&text);
+                if lim.memory_limit.is_some() || lim.upload_max_filesize.is_some() {
+                    return Some(lim);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn walk_cache_dir(dir: &Path, entries: &mut u64, size_bytes: &mut u64) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            walk_cache_dir(&path, entries, size_bytes);
+        } else if ft.is_file() {
+            *entries += 1;
+            *size_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+}
+
+fn tally_cache_statuses(log_text: &str, stats: &mut CacheStats) {
+    for line in log_text.lines() {
+        if let Some(pos) = line.rfind("cache=") {
+            let status = line[pos + "cache=".len()..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            match status {
+                "HIT" => stats.hits += 1,
+                "MISS" => stats.misses += 1,
+                "BYPASS" => stats.bypasses += 1,
+                "EXPIRED" => stats.expired += 1,
+                "STALE" => stats.stale += 1,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_cache_stats(cache_dir: &Path, log_paths: &[PathBuf]) -> CacheStats {
+    let mut stats = CacheStats {
+        cache_dir: cache_dir.display().to_string(),
+        ..Default::default()
+    };
+    if cache_dir.is_dir() {
+        walk_cache_dir(cache_dir, &mut stats.entries, &mut stats.size_bytes);
+    }
+    for lp in log_paths {
+        if let Ok(text) = fs::read_to_string(lp) {
+            tally_cache_statuses(&text, &mut stats);
+        }
+    }
+    let denom = stats.hits + stats.misses;
+    if denom > 0 {
+        stats.hit_ratio_pct = Some((stats.hits as f64 / denom as f64 * 1000.0).round() / 10.0);
+    }
+    stats
+}
+
 fn detect_tmp_usage_mb() -> Option<f64> {
     let out = Command::new("df").args(["-k", "/tmp"]).output().ok()?;
     if !out.status.success() {
@@ -1025,5 +1291,54 @@ mod tests {
         assert!(archive.is_file());
         let mode = fs::metadata(&archive).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn test_parse_php_limits_and_cache_stats() {
+        let ini = "\
+[PHP]
+memory_limit = 256M
+max_execution_time = 120
+max_input_time = 60
+max_input_vars = 3000
+upload_max_filesize = 64M
+post_max_size = 64M
+
+[opcache]
+opcache.memory_consumption = 128
+opcache.jit = disable
+";
+        let lim = parse_php_limits_ini(ini);
+        assert_eq!(lim.memory_limit.as_deref(), Some("256M"));
+        assert_eq!(lim.upload_max_filesize.as_deref(), Some("64M"));
+        assert_eq!(lim.opcache_memory_consumption.as_deref(), Some("128"));
+        assert_eq!(lim.opcache_jit.as_deref(), Some("disable"));
+
+        let php_i = "memory_limit => 128M => 128M\nupload_max_filesize => 32M => 32M\n";
+        let lim_i = parse_php_info_output(php_i);
+        assert_eq!(lim_i.memory_limit.as_deref(), Some("128M"));
+        assert_eq!(lim_i.upload_max_filesize.as_deref(), Some("32M"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(cache.join("a/bc")).unwrap();
+        fs::write(cache.join("a/bc/entry1"), "hello").unwrap();
+        let log = dir.path().join("access.log");
+        fs::write(
+            &log,
+            "1.2.3.4 - - [27/Dec/2026:10:00:00 +0000] \"GET / HTTP/2.0\" 200 100 \"-\" \"curl\" cache=HIT\n\
+             1.2.3.4 - - [27/Dec/2026:10:00:01 +0000] \"GET /a HTTP/2.0\" 200 100 \"-\" \"curl\" cache=HIT\n\
+             1.2.3.4 - - [27/Dec/2026:10:00:02 +0000] \"GET /b HTTP/2.0\" 200 100 \"-\" \"curl\" cache=HIT\n\
+             1.2.3.4 - - [27/Dec/2026:10:00:03 +0000] \"GET /c HTTP/2.0\" 200 100 \"-\" \"curl\" cache=MISS\n\
+             1.2.3.4 - - [27/Dec/2026:10:00:04 +0000] \"POST /wp-login.php HTTP/2.0\" 200 100 \"-\" \"curl\" cache=BYPASS\n",
+        )
+        .unwrap();
+        let stats = collect_cache_stats(&cache, &[log]);
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.size_bytes, 5);
+        assert_eq!(stats.hits, 3);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.bypasses, 1);
+        assert_eq!(stats.hit_ratio_pct, Some(75.0));
     }
 }

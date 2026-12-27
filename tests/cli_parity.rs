@@ -94,6 +94,32 @@ fn site_create_and_update_reject_cache_storage_flag() {
 }
 
 #[test]
+fn info_reports_service_memory_php_limits_and_cache_stats() {
+    let out = awxops()
+        .args(["info", "--json", "--profile", "1gb"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert!(v["data"]["service_memory"].is_array());
+    assert!(v["data"].get("php_limits").is_some());
+    assert!(v["data"]["cache_stats"]["cache_dir"].is_string());
+    assert!(v["data"]["cache_stats"]["hits"].is_number());
+    assert!(v["data"]["cache_stats"]["misses"].is_number());
+
+    awxops()
+        .args(["info", "--ram", "--profile", "1gb"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Services RAM:"));
+}
+
+#[test]
 fn dry_run_maintenance_lists_config_backup_before_upgrade() {
     let out = awxops()
         .args(["maintenance", "--dry-run", "--json"])

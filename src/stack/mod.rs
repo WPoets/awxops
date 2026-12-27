@@ -984,6 +984,13 @@ fn fail2ban_ssh_port(jail_conf: &str) -> Option<u16> {
 }
 
 const CLOUDFLARE_REALIP_CONF: &str = "/etc/nginx/conf.d/01-cloudflare-realip.conf";
+pub const AWXOPS_LOG_FORMAT_CONF: &str = "/etc/nginx/conf.d/00-awxops-log-format.conf";
+pub const AWXOPS_LOG_FORMAT_CONTENT: &str = "\
+# Managed by awxops: combined format plus FastCGI cache status for `awxops info`.
+log_format awxops_cache '$remote_addr - $remote_user [$time_local] \"$request\" '
+                        '$status $body_bytes_sent \"$http_referer\" '
+                        '\"$http_user_agent\" cache=$upstream_cache_status';
+";
 
 /// Whether an admin's own config already sets `real_ip_header` for the whole server.
 fn has_own_real_ip_setup(nginx_dir: &Path, check_nginx_conf: bool) -> bool {
@@ -1044,6 +1051,11 @@ pub fn stage_nginx_shared_configs(
             has_quic: caps.has_quic,
         }
         .render()?,
+        0o644,
+    );
+    tx.write_file(
+        AWXOPS_LOG_FORMAT_CONF,
+        AWXOPS_LOG_FORMAT_CONTENT,
         0o644,
     );
     tx.write_file(

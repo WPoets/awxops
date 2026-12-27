@@ -162,6 +162,7 @@ pub(super) fn migrate(
 
     let mut migrated = Vec::new();
     let mut failed: Vec<SkippedSite> = Vec::new();
+    let mut all_oom_risk = true;
     for plan in planned {
         out.info(describe_plan(&plan, target));
         let domain = plan.wo.domain.clone();
@@ -174,6 +175,9 @@ pub(super) fn migrate(
                 migrated.push(site);
             }
             Err(e) => {
+                if !matches!(e, AwxError::OomRisk(_)) {
+                    all_oom_risk = false;
+                }
                 let reason = match e.detail() {
                     Some(d) if !d.is_empty() && !e.to_string().contains(d) => format!("{e}: {d}"),
                     _ => e.to_string(),
@@ -188,16 +192,11 @@ pub(super) fn migrate(
         print_next_steps(&migrated, target, out);
     }
     if !failed.is_empty() {
-        let domains: Vec<&str> = failed.iter().map(|f| f.domain.as_str()).collect();
-        return Err(AwxError::ExternalCommandFailed {
-            cmd: "awxops import --from-wordops".to_string(),
-            detail: format!(
-                "{} migrated, {} failed: {}",
-                migrated.len(),
-                failed.len(),
-                domains.join(", ")
-            ),
-        });
+        return Err(summarize_import_failures(
+            migrated.len(),
+            &failed,
+            all_oom_risk,
+        ));
     }
     if global.json {
         out.print_json_ok(&serde_json::json!({
@@ -212,6 +211,27 @@ pub(super) fn migrate(
         ));
     }
     Ok(())
+}
+
+fn summarize_import_failures(
+    migrated_count: usize,
+    failed: &[SkippedSite],
+    all_oom_risk: bool,
+) -> AwxError {
+    let domains: Vec<&str> = failed.iter().map(|f| f.domain.as_str()).collect();
+    let summary = format!(
+        "{migrated_count} migrated, {} failed: {}",
+        failed.len(),
+        domains.join(", ")
+    );
+    if all_oom_risk {
+        AwxError::OomRisk(summary)
+    } else {
+        AwxError::ExternalCommandFailed {
+            cmd: "awxops import --from-wordops".to_string(),
+            detail: summary,
+        }
+    }
 }
 
 fn print_next_steps(migrated: &[MigratedSite], target: &str, out: &OutputContext) {
@@ -1209,5 +1229,22 @@ mod tests {
         };
         assert!(pipe_commands(cmd("echo x; exit 3"), "a", cmd("cat"), "b").is_err());
         assert!(pipe_commands(cmd("yes"), "a", cmd("exit 1"), "b").is_err());
+    }
+
+    #[test]
+    fn import_failures_preserve_oom_risk_exit_code() {
+        let failed = vec![SkippedSite {
+            domain: "awxdocs.com".to_string(),
+            reason: "budget too small".to_string(),
+        }];
+        let oom = summarize_import_failures(0, &failed, true);
+        assert_eq!(oom.exit_code(), 4);
+        assert_eq!(oom.to_string(), "0 migrated, 1 failed: awxdocs.com");
+
+        let other = summarize_import_failures(0, &failed, false);
+        assert_eq!(other.exit_code(), 6);
+        assert!(other
+            .to_string()
+            .contains(other.detail().expect("detail present")));
     }
 }

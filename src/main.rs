@@ -62,9 +62,10 @@ fn main() -> ExitCode {
             if out.json {
                 out.print_json_err(&e);
             } else {
-                eprintln!("Error (code {}): {e}", e.exit_code());
+                let msg = e.to_string();
+                eprintln!("Error (code {}): {msg}", e.exit_code());
                 if let Some(detail) = e.detail() {
-                    if !detail.is_empty() {
+                    if !detail.is_empty() && !msg.contains(detail) {
                         eprintln!("{detail}");
                     }
                 }

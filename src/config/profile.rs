@@ -510,7 +510,7 @@ pub fn allocate_php_worker_budget(
     let min_required = (participant_count as u32) * 2;
     if global_budget < min_required && !force {
         return Err(AwxError::OomRisk(format!(
-            "Global PHP worker budget ({global_budget}) cannot guarantee the floor of 2 workers across {participant_count} PHP pools. Use --pool=shared, upgrade server RAM, or pass --force."
+            "Global PHP worker budget ({global_budget}) cannot guarantee the floor of 2 workers across {participant_count} PHP pools. Consolidate sites onto one shared pool (and a single PHP version), upgrade server RAM, or pass --force."
         )));
     }
     let effective_budget = global_budget.max(participant_count as u32);
@@ -605,7 +605,10 @@ mod tests {
         assert_eq!(allocate_php_worker_budget(7, 1, false).unwrap(), vec![7]);
         assert_eq!(allocate_php_worker_budget(7, 2, false).unwrap(), vec![4, 3]);
         assert_eq!(allocate_php_worker_budget(7, 3, false).unwrap(), vec![3, 2, 2]);
-        assert!(allocate_php_worker_budget(7, 4, false).is_err());
+        let err = allocate_php_worker_budget(7, 4, false).unwrap_err();
+        assert_eq!(err.exit_code(), 4);
+        assert!(!err.to_string().contains("--pool=shared"));
+        assert!(err.to_string().contains("shared pool"));
         assert!(allocate_php_worker_budget(7, 4, true).is_ok());
     }
 }

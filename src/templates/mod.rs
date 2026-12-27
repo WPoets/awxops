@@ -71,6 +71,10 @@ pub struct WpSecurityAuthConfTemplate;
 pub struct WpCommonPhpConfTemplate;
 
 #[derive(Template)]
+#[template(path = "nginx/common/wprocket.conf.j2", escape = "none")]
+pub struct WpRocketConfTemplate;
+
+#[derive(Template)]
 #[template(path = "nginx/common/locations.conf.j2", escape = "none")]
 pub struct LocationsConfTemplate;
 
@@ -93,6 +97,7 @@ pub struct VhostWpTemplate {
     pub php_admin_value: String,
     pub wp_admin_auth: bool,
     pub use_wpfc: bool,
+    pub use_wprocket: bool,
     pub custom_cache_valid: bool,
     pub custom_cache_200: String,
     pub custom_cache_other: String,
@@ -151,6 +156,7 @@ impl VhostWpTemplate {
             php_admin_value,
             wp_admin_auth: site.wp_admin_auth,
             use_wpfc: matches!(site.cache_type.as_str(), "wpfc" | "wpredis"),
+            use_wprocket: site.cache_type == "wprocket",
             custom_cache_valid,
             custom_cache_200: site
                 .cache_valid_200
@@ -793,5 +799,64 @@ mod tests {
             .unwrap();
         assert!(rendered_subdir.contains("server_name example.com www.example.com;"));
         assert!(!rendered_subdir.contains("*.example.com"));
+    }
+
+    #[test]
+    fn wprocket_vhost_and_common_rules_differ_from_plain_wp() {
+        let mut site = SiteRecord {
+            id: 1,
+            domain: "rocket.com".to_string(),
+            slug: "rocket_com".to_string(),
+            site_type: "wp".to_string(),
+            cache_type: "wprocket".to_string(),
+            cache_valid_200: None,
+            cache_valid_other: None,
+            object_cache: true,
+            redis_db: Some(1),
+            php_version: Some("8.4".to_string()),
+            pool_mode: "isolated".to_string(),
+            pm_mode: "ondemand".to_string(),
+            pm_max_children: Some(2),
+            woo_profile: false,
+            linux_user: Some("awx_rocket_com".to_string()),
+            webroot: "/var/www/rocket.com/htdocs".to_string(),
+            db_name: Some("wp_rocket".to_string()),
+            db_user: Some("wp_rocket".to_string()),
+            db_host: Some("localhost".to_string()),
+            ssl_enabled: true,
+            ssl_provider: Some("letsencrypt".to_string()),
+            ssl_client: Some("native".to_string()),
+            dns_provider: None,
+            ssl_expires_at: None,
+            hsts_enabled: false,
+            xmlrpc_enabled: false,
+            wp_admin_auth: false,
+            is_enabled: true,
+            proxy_target: None,
+            alias_target: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let rocket_ssl = render_site_vhost(&site, true, false).unwrap();
+        assert!(rocket_ssl.contains("include /etc/nginx/common/wprocket.conf;"));
+        assert!(!rocket_ssl.contains("include /etc/nginx/common/wpcommon-php.conf;"));
+
+        site.ssl_enabled = false;
+        let rocket_http = render_site_vhost(&site, true, false).unwrap();
+        assert!(rocket_http.contains("include /etc/nginx/common/wprocket.conf;"));
+        assert!(!rocket_http.contains("include /etc/nginx/common/wpcommon-php.conf;"));
+
+        site.cache_type = "none".to_string();
+        let plain_wp = render_site_vhost(&site, true, false).unwrap();
+        assert!(plain_wp.contains("include /etc/nginx/common/wpcommon-php.conf;"));
+        assert!(!plain_wp.contains("include /etc/nginx/common/wprocket.conf;"));
+
+        let rules = WpRocketConfTemplate.render().unwrap();
+        assert!(rules.contains("/wp-content/cache/wp-rocket/$http_host$request_path/index$rocket_https.html"));
+        assert!(rules.contains("wp_rocket_bypass"));
+        assert!(rules.contains("try_files $rocket_uri $uri $uri/ /index.php?$args;"));
+        assert!(rules.contains("include /etc/nginx/snippets/security-headers.conf;"));
+        assert!(rules.contains("add_header X-Cache-Status $rocket_status always;"));
+        assert!(!rules.contains("fastcgi_cache WORDPRESS;"));
     }
 }

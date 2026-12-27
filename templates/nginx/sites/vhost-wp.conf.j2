@@ -92,6 +92,8 @@ server {
 {%- else %}
     include /etc/nginx/common/wpfc.conf;
 {%- endif %}
+{%- else if use_wprocket %}
+    include /etc/nginx/common/wprocket.conf;
 {%- else %}
     include /etc/nginx/common/wpcommon-php.conf;
 {%- endif %}
@@ -166,6 +168,8 @@ server {
 {%- else %}
     include /etc/nginx/common/wpfc.conf;
 {%- endif %}
+{%- else if use_wprocket %}
+    include /etc/nginx/common/wprocket.conf;
 {%- else %}
     include /etc/nginx/common/wpcommon-php.conf;
 {%- endif %}

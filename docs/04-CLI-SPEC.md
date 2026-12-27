@@ -107,9 +107,9 @@ If no site-type flag is given, `site create` provisions `--html`.
 - `--wp` : Standard WordPress (no page cache; OPcache + Redis object cache).
 - `--wpfc` : WordPress + **Nginx FastCGI Page Cache** + **Redis Object Cache**. Edited content is purged automatically through the awxops purge queue (03 §2.6); `awxops clean --fastcgi` purges by hand.
 - `--wpredis` : WordOps compatibility flag. On default upstream `nginx.org` builds (which omit `srcache`/`redis2`), maps to `--wpfc` with a notice; uses Nginx `srcache`+`redis2` only when a module-enabled Nginx repo is explicitly configured.
-- `--wprocket` : WordPress + WP-Rocket compatible Nginx rules.
-- `--wpce` : WordPress + Cache Enabler compatible Nginx rules.
-- `--wpsc` : WordPress + WP Super Cache compatible Nginx rules.
+- `--wprocket` : WordPress + WP-Rocket compatible Nginx rules (`/etc/nginx/common/wprocket.conf`).
+- `--wpce` : WordPress + Cache Enabler (*plugin-specific Nginx rules planned for a future release*; currently uses `wpcommon-php.conf` + Redis object cache).
+- `--wpsc` : WordPress + WP Super Cache (*plugin-specific Nginx rules planned for a future release*; currently uses `wpcommon-php.conf` + Redis object cache).
 - `--wpsubdir` / `--wpsubdomain` : WordPress Multisite (subdirectory or subdomain).
 - `--proxy=<host:port>` : Reverse proxy vhost (e.g., Node/Rust/Go app on `127.0.0.1:3000`).
 - `--alias=<target_domain>` : 301 redirect alias to an existing site.

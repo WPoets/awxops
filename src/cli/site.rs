@@ -74,10 +74,13 @@ pub struct SiteMutateFlags {
     pub wpfc: bool,
     #[arg(long)]
     pub wpredis: bool,
+    /// WordPress with WP-Rocket compatible Nginx rules
     #[arg(long)]
     pub wprocket: bool,
+    /// WordPress with Cache Enabler (plugin-specific Nginx rules planned for a future release)
     #[arg(long)]
     pub wpce: bool,
+    /// WordPress with WP Super Cache (plugin-specific Nginx rules planned for a future release)
     #[arg(long)]
     pub wpsc: bool,
     #[arg(long)]

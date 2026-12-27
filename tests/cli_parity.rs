@@ -94,6 +94,91 @@ fn site_create_and_update_reject_cache_storage_flag() {
 }
 
 #[test]
+fn dry_run_wprocket_renders_rules_and_wpce_wpsc_warn() {
+    let out = awxops()
+        .args([
+            "site",
+            "create",
+            "rocket-test.com",
+            "--wprocket",
+            "--user=wpoetsops",
+            "--email=ops@rocket-test.com",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let plan = v["data"]["plan"].as_array().unwrap();
+    assert!(
+        plan.iter().any(|step| {
+            step["path"]
+                .as_str()
+                .is_some_and(|p| p == "/etc/nginx/common/wprocket.conf")
+        }),
+        "expected /etc/nginx/common/wprocket.conf write step in plan: {plan:?}"
+    );
+
+    // Plain --wp does not stage wprocket.conf
+    let wp_out = awxops()
+        .args([
+            "site",
+            "create",
+            "plain-wp-test.com",
+            "--wp",
+            "--user=wpoetsops",
+            "--email=ops@plain-wp-test.com",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(wp_out.status.success());
+    let wp_v: serde_json::Value = serde_json::from_slice(&wp_out.stdout).unwrap();
+    let wp_plan = wp_v["data"]["plan"].as_array().unwrap();
+    assert!(!wp_plan.iter().any(|step| {
+        step["path"]
+            .as_str()
+            .is_some_and(|p| p == "/etc/nginx/common/wprocket.conf")
+    }));
+
+    for flag in ["--wpce", "--wpsc"] {
+        let out = awxops()
+            .args([
+                "site",
+                "create",
+                "future-cache.com",
+                flag,
+                "--user=wpoetsops",
+                "--email=ops@future-cache.com",
+                "--dry-run",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let warnings = v["warnings"].as_array().unwrap();
+        assert!(
+            warnings.iter().any(|w| {
+                w.as_str()
+                    .is_some_and(|s| s.contains("future release") && s.contains(flag))
+            }),
+            "expected future-release warning for {flag}, got: {warnings:?}"
+        );
+    }
+}
+
+#[test]
 fn info_reports_service_memory_php_limits_and_cache_stats() {
     let out = awxops()
         .args(["info", "--json", "--profile", "1gb"])

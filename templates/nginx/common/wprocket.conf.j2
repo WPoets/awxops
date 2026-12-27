@@ -1,0 +1,56 @@
+# Managed by awxops: WP-Rocket compatible static page cache rules.
+# Serves pre-rendered HTML from /wp-content/cache/wp-rocket/ without hitting PHP-FPM.
+set $rocket_https "";
+if ($scheme = "https") {
+    set $rocket_https "-https";
+}
+
+set $rocket_uri "/wp-content/cache/wp-rocket/$http_host$request_path/index$rocket_https.html";
+set $rocket_status "MISS";
+if (-f "$document_root$rocket_uri") {
+    set $rocket_status "HIT";
+}
+
+set $rocket_skip 0;
+
+# Never serve cached HTML for non-GET/HEAD or real query strings (tracking-only args ignored via $clean_args)
+if ($request_method !~ ^(GET|HEAD)$) { set $rocket_skip 1; }
+if ($clean_args != "") { set $rocket_skip 1; }
+
+# Never cache admin, login, API, feeds, sitemaps, or WooCommerce dynamic routes
+if ($request_uri ~* "/wp-admin/|/wp-json/|/xmlrpc.php|wp-.*\.php|^/feed/|/index\.php|sitemap(_index)?\.xml|/cart/|/checkout/|/my-account/|/addons/") {
+    set $rocket_skip 1;
+}
+
+# Never cache logged-in WordPress users, commenters, active WooCommerce carts, or WP-Rocket bypass cookie
+if ($http_cookie ~* "comment_author|wordpress_[a-f0-9]+|wp-postpass|wordpress_no_cache|wordpress_logged_in|woocommerce_items_in_cart|woocommerce_cart_hash|wp_woocommerce_session_|wp_rocket_bypass") {
+    set $rocket_skip 1;
+}
+
+if ($rocket_skip = 1) {
+    set $rocket_uri "/.awxops-rocket-bypass";
+    set $rocket_status "BYPASS";
+}
+
+location / {
+    try_files $rocket_uri $uri $uri/ /index.php?$args;
+    include /etc/nginx/snippets/security-headers.conf;
+    add_header X-Cache-Status $rocket_status always;
+}
+
+location ~ \.php$ {
+    try_files $uri =404;
+    include fastcgi_params;
+    fastcgi_index index.php;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass $awx_php_sock;
+    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
+
+    # Keep buffers lean for 1GB RAM (WP-Rocket handles page caching on disk)
+    fastcgi_buffers 16 16k;
+    fastcgi_buffer_size 32k;
+    fastcgi_read_timeout 120s;
+
+    include /etc/nginx/snippets/security-headers.conf;
+    add_header X-Cache-Status $rocket_status always;
+}

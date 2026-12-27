@@ -114,9 +114,11 @@ fn resolve_site_type_and_cache(
         selected.push(("wp", "wprocket"));
     }
     if flags.wpce {
+        out.warn("--wpce plugin-specific Nginx cache rules are planned for a future release; using standard WordPress PHP rules with Redis object cache");
         selected.push(("wp", "wpce"));
     }
     if flags.wpsc {
+        out.warn("--wpsc plugin-specific Nginx cache rules are planned for a future release; using standard WordPress PHP rules with Redis object cache");
         selected.push(("wp", "wpsc"));
     }
     if flags.wpsubdir {
@@ -511,6 +513,14 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             0o644,
         );
     }
+    if cache_type == "wprocket" && !Path::new(crate::stack::WPROCKET_COMMON_CONF).exists() {
+        use askama::Template;
+        tx.write_file(
+            crate::stack::WPROCKET_COMMON_CONF,
+            crate::templates::WpRocketConfTemplate.render()?,
+            0o644,
+        );
+    }
     tx.write_file(
         format!("/etc/nginx/sites-available/{}", flags.domain),
         vhost_http,
@@ -862,6 +872,14 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
 
     if flags.wpfc || flags.cache.as_deref() == Some("on") {
         site.cache_type = "wpfc".to_string();
+    } else if flags.wprocket {
+        site.cache_type = "wprocket".to_string();
+    } else if flags.wpce {
+        out.warn("--wpce plugin-specific Nginx cache rules are planned for a future release; using standard WordPress PHP rules with Redis object cache");
+        site.cache_type = "wpce".to_string();
+    } else if flags.wpsc {
+        out.warn("--wpsc plugin-specific Nginx cache rules are planned for a future release; using standard WordPress PHP rules with Redis object cache");
+        site.cache_type = "wpsc".to_string();
     } else if flags.wp || flags.cache.as_deref() == Some("off") {
         site.cache_type = "none".to_string();
     }
@@ -938,6 +956,14 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     let caps = detect_nginx_capabilities();
     let vhost = render_site_vhost(&site, caps.http2_modern, caps.has_quic)?;
     let mut tx = ConfigTransaction::default_new();
+    if site.cache_type == "wprocket" && !Path::new(crate::stack::WPROCKET_COMMON_CONF).exists() {
+        use askama::Template;
+        tx.write_file(
+            crate::stack::WPROCKET_COMMON_CONF,
+            crate::templates::WpRocketConfTemplate.render()?,
+            0o644,
+        );
+    }
     tx.write_file(
         format!("/etc/nginx/sites-available/{}", site.domain),
         vhost,

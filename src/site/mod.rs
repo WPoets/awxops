@@ -293,8 +293,18 @@ fn resolve_wp_credentials(
     Ok((user, email))
 }
 
+fn reject_per_site_cache_storage(flags: &SiteMutateFlags) -> Result<()> {
+    if flags.cache_storage.is_some() {
+        return Err(AwxError::InvalidArgs(
+            "--cache-storage is server-wide (shared FastCGI cache zone); use `awxops stack tune --cache-storage=disk|tmpfs --apply` (or `awxops tune --cache-storage=disk|tmpfs --apply`)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     check_eol_php_site(&flags)?;
+    reject_per_site_cache_storage(&flags)?;
     validate_domain(&flags.domain)?;
 
     if let Some(Some(ref le_mode)) = flags.letsencrypt {
@@ -817,6 +827,7 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
 
 fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     check_eol_php_site(&flags)?;
+    reject_per_site_cache_storage(&flags)?;
     if flags.with_imports && flags.collection.is_none() {
         return Err(AwxError::InvalidArgs(
             "--with-imports requires --collection=<name|path|url>".to_string(),

@@ -75,6 +75,25 @@ fn backup_create_rejects_s3_and_unknown_dest() {
 }
 
 #[test]
+fn site_create_and_update_reject_cache_storage_flag() {
+    for sub in ["create", "update"] {
+        awxops()
+            .args([
+                "site",
+                sub,
+                "example.com",
+                "--wpfc",
+                "--cache-storage=tmpfs",
+                "--dry-run",
+                "--json",
+            ])
+            .assert()
+            .code(2)
+            .stdout(predicate::str::contains("stack tune --cache-storage"));
+    }
+}
+
+#[test]
 fn dry_run_wp_site_create_lists_permalink_rewrite() {
     let out = awxops()
         .args([

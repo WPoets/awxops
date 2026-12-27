@@ -1906,6 +1906,32 @@ fn purge_fastcgi_walk(dir: &Path, domain_filter: Option<&str>, removed: &mut usi
     Ok(())
 }
 
+fn cache_key_matches_domain(key: &str, domain: &str) -> bool {
+    let k = key.trim();
+    let after_scheme = k
+        .strip_prefix("https")
+        .or_else(|| k.strip_prefix("http"))
+        .unwrap_or("");
+    let after_method = after_scheme
+        .strip_prefix("GET")
+        .or_else(|| after_scheme.strip_prefix("HEAD"))
+        .unwrap_or("");
+    if after_method.is_empty() {
+        return false;
+    }
+    let host = after_method
+        .split(['/', '?', ':'])
+        .next()
+        .unwrap_or("");
+    if host.is_empty() {
+        return false;
+    }
+    let target = domain.trim().to_ascii_lowercase();
+    let target_bare = target.strip_prefix("www.").unwrap_or(&target);
+    let host_lc = host.to_ascii_lowercase();
+    host_lc == target_bare || host_lc == format!("www.{target_bare}")
+}
+
 fn cache_file_matches_domain(path: &Path, domain: &str) -> bool {
     let Ok(f) = fs::File::open(path) else {
         return false;
@@ -1919,8 +1945,7 @@ fn cache_file_matches_domain(path: &Path, domain: &str) -> bool {
         }
         let line = String::from_utf8_lossy(&buf);
         if let Some(key) = line.strip_prefix("KEY:") {
-            let k = key.trim();
-            return k.contains(domain);
+            return cache_key_matches_domain(key, domain);
         }
     }
     false
@@ -3922,5 +3947,49 @@ mod tests {
         );
         assert_eq!(oom.exit_code(), 4);
         assert!(oom.to_string().contains("budget exceeded"));
+    }
+
+    #[test]
+    fn test_cache_key_matches_exact_domain_and_www() {
+        assert!(cache_key_matches_domain("httpsGETshop.com/", "shop.com"));
+        assert!(cache_key_matches_domain("httpGETshop.com/cart", "shop.com"));
+        assert!(cache_key_matches_domain(
+            "httpsGETwww.shop.com/about",
+            "shop.com"
+        ));
+        assert!(cache_key_matches_domain(
+            "httpsHEADshop.com/feed",
+            "shop.com"
+        ));
+        assert!(cache_key_matches_domain("httpsGETSHOP.COM/", "shop.com"));
+        assert!(cache_key_matches_domain("httpsGETshop.com:443/", "shop.com"));
+        assert!(!cache_key_matches_domain("httpsGETmyshop.com/", "shop.com"));
+        assert!(!cache_key_matches_domain(
+            "httpsGETshop.com.evil.com/",
+            "shop.com"
+        ));
+        assert!(!cache_key_matches_domain(
+            "httpsGETblog.shop.com/",
+            "shop.com"
+        ));
+        assert!(!cache_key_matches_domain(
+            "httpsGETother.com/?ref=shop.com",
+            "shop.com"
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let f_shop = tmp.path().join("1");
+        let f_www = tmp.path().join("2");
+        let f_myshop = tmp.path().join("3");
+        fs::write(&f_shop, "KEY: httpsGETshop.com/\n").unwrap();
+        fs::write(&f_www, "KEY: httpGETwww.shop.com/page\n").unwrap();
+        fs::write(&f_myshop, "KEY: httpsGETmyshop.com/\n").unwrap();
+
+        let mut removed = 0;
+        purge_fastcgi_walk(tmp.path(), Some("shop.com"), &mut removed).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!f_shop.exists());
+        assert!(!f_www.exists());
+        assert!(f_myshop.exists());
     }
 }

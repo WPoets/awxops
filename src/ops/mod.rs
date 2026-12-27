@@ -328,6 +328,72 @@ fn write_backup(
     Ok(())
 }
 
+fn backup_sql_rel_path(archive: &Path) -> Option<String> {
+    let fname = archive.file_name()?.to_str()?;
+    let stem = fname.strip_suffix(".tar.zst")?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(format!("backups/{stem}.sql"))
+}
+
+fn import_mariadb_dump(db_name: &str, sql_path: &Path) -> Result<()> {
+    let file = fs::File::open(sql_path)?;
+    let out = Command::new("mariadb")
+        .arg(db_name)
+        .stdin(file)
+        .output()?;
+    if !out.status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: format!("mariadb {db_name}"),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn restore_backup_archive(
+    archive: &Path,
+    site_base: &Path,
+    db_name: Option<&str>,
+    import_sql: impl FnOnce(&str, &Path) -> Result<()>,
+) -> Result<bool> {
+    let status = Command::new("tar")
+        .args(["--zstd", "-xf"])
+        .arg(archive)
+        .arg("-C")
+        .arg(site_base)
+        .status()?;
+    if !status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: "tar --zstd -xf".to_string(),
+            detail: "Restore extraction failed".to_string(),
+        });
+    }
+
+    let Some(db_name) = db_name else {
+        return Ok(false);
+    };
+
+    let sql_rel = backup_sql_rel_path(archive).ok_or_else(|| {
+        AwxError::NotFound(format!(
+            "Cannot determine SQL dump name from archive {}",
+            archive.display()
+        ))
+    })?;
+    let sql_path = site_base.join(&sql_rel);
+    if !sql_path.is_file() {
+        return Err(AwxError::NotFound(format!(
+            "SQL dump missing from backup archive: expected {}",
+            sql_path.display()
+        )));
+    }
+    let res = import_sql(db_name, &sql_path);
+    let _ = fs::remove_file(&sql_path);
+    res?;
+    Ok(true)
+}
+
 pub fn validate_backup_dest(dest: &str) -> Result<()> {
     match dest.to_ascii_lowercase().as_str() {
         "local" => Ok(()),
@@ -420,27 +486,43 @@ pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputCont
                 )
             };
 
+            let site_base = PathBuf::from(format!("/var/www/{domain}"));
+            let sql_rel = backup_sql_rel_path(&archive);
             if global.dry_run {
-                out.print_dry_run(&[crate::util::output::PlanStep::Run {
-                    command: format!("tar --zstd -xf {} -C /var/www/{domain}", archive.display()),
-                }]);
+                let mut steps = vec![crate::util::output::PlanStep::Run {
+                    command: format!("tar --zstd -xf {} -C {}", archive.display(), site_base.display()),
+                }];
+                if let Some(ref db_name) = site.db_name {
+                    let sql_disp = sql_rel
+                        .as_deref()
+                        .map(|r| site_base.join(r).display().to_string())
+                        .unwrap_or_else(|| format!("{}/backups/<dump>.sql", site_base.display()));
+                    steps.push(crate::util::output::PlanStep::Run {
+                        command: format!("mariadb {db_name} < {sql_disp}"),
+                    });
+                }
+                out.print_dry_run(&steps);
                 return Ok(());
             }
 
-            let status = Command::new("tar")
-                .args(["--zstd", "-xf"])
-                .arg(&archive)
-                .args(["-C", &format!("/var/www/{domain}")])
-                .status()?;
-            if !status.success() {
-                return Err(AwxError::ExternalCommandFailed {
-                    cmd: "tar --zstd -xf".to_string(),
-                    detail: "Restore extraction failed".to_string(),
-                });
-            }
+            let imported_db = restore_backup_archive(
+                &archive,
+                &site_base,
+                site.db_name.as_deref(),
+                import_mariadb_dump,
+            )?;
 
             if global.json {
-                out.print_json_ok(&serde_json::json!({ "restored": domain, "archive": archive.display().to_string() }));
+                out.print_json_ok(&serde_json::json!({
+                    "restored": domain,
+                    "archive": archive.display().to_string(),
+                    "database_restored": imported_db,
+                }));
+            } else if imported_db {
+                out.info(format!(
+                    "Restored {domain} (files and database) from {}",
+                    archive.display()
+                ));
             } else {
                 out.info(format!("Restored {domain} from {}", archive.display()));
             }
@@ -792,5 +874,82 @@ mod tests {
             "ab2e0c74f486a1cd08e55c72639694b2cf4cdfeba4ed72deb5d3367dfb5d1229"
         );
         assert!(parse_sha256sums_for_asset(sums, "missing-asset").is_err());
+    }
+
+    #[test]
+    fn test_backup_sql_rel_path_and_restore_archive() {
+        assert_eq!(
+            backup_sql_rel_path(Path::new("/var/www/ex.com/backups/ex_com-20261227-120000.tar.zst"))
+                .as_deref(),
+            Some("backups/ex_com-20261227-120000.sql")
+        );
+        assert_eq!(
+            backup_sql_rel_path(Path::new(
+                "/var/www/ex.com/backups/ex_com-20261227-120000-pre-update.tar.zst"
+            ))
+            .as_deref(),
+            Some("backups/ex_com-20261227-120000-pre-update.sql")
+        );
+        assert_eq!(
+            backup_sql_rel_path(Path::new("/tmp/not-zstd.tar.gz")),
+            None
+        );
+
+        let zstd_ok = Command::new("zstd").arg("--version").output().is_ok();
+        if !zstd_ok {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src_base = dir.path().join("src");
+        let dst_base = dir.path().join("dst");
+        fs::create_dir_all(src_base.join("htdocs")).unwrap();
+        fs::create_dir_all(src_base.join("backups")).unwrap();
+        fs::create_dir_all(&dst_base).unwrap();
+        fs::write(src_base.join("htdocs/index.php"), "<?php echo 'ok';").unwrap();
+        let stem = "ex_com-20261227-120000";
+        let sql_rel = format!("backups/{stem}.sql");
+        fs::write(src_base.join(&sql_rel), "CREATE TABLE t (id INT);").unwrap();
+        let archive = dir.path().join(format!("{stem}.tar.zst"));
+        let tar_status = Command::new("tar")
+            .args(["--zstd", "-cf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src_base)
+            .args(["htdocs", &sql_rel])
+            .status()
+            .unwrap();
+        assert!(tar_status.success());
+
+        let mut seen = None;
+        let imported = restore_backup_archive(&archive, &dst_base, Some("wp_ex"), |db, sql| {
+            seen = Some((db.to_string(), fs::read_to_string(sql).unwrap()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(imported);
+        assert_eq!(
+            fs::read_to_string(dst_base.join("htdocs/index.php")).unwrap(),
+            "<?php echo 'ok';"
+        );
+        assert_eq!(
+            seen,
+            Some(("wp_ex".to_string(), "CREATE TABLE t (id INT);".to_string()))
+        );
+        assert!(!dst_base.join(&sql_rel).exists());
+
+        // Archive without SQL dump fails for a DB site
+        let archive_no_sql = dir.path().join(format!("{stem}-nosql.tar.zst"));
+        let tar_no_sql = Command::new("tar")
+            .args(["--zstd", "-cf"])
+            .arg(&archive_no_sql)
+            .arg("-C")
+            .arg(&src_base)
+            .arg("htdocs")
+            .status()
+            .unwrap();
+        assert!(tar_no_sql.success());
+        let err = restore_backup_archive(&archive_no_sql, &dst_base, Some("wp_ex"), |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.to_string().contains("SQL dump missing"));
     }
 }

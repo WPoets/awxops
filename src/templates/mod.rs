@@ -332,6 +332,7 @@ pub struct VhostBackendTemplate {
 #[derive(Template)]
 #[template(path = "php/php.ini.j2", escape = "none")]
 pub struct PhpIniTemplate {
+    pub timezone: String,
     pub memory_limit: String,
     pub opcache_memory_consumption: u32,
     pub opcache_max_accelerated_files: u32,
@@ -340,8 +341,9 @@ pub struct PhpIniTemplate {
 }
 
 impl PhpIniTemplate {
-    pub fn from_profile(profile: &ComputedProfile, jit_enabled: bool) -> Self {
+    pub fn from_profile(profile: &ComputedProfile, jit_enabled: bool, timezone: &str) -> Self {
         Self {
+            timezone: timezone.to_string(),
             memory_limit: profile.php_memory_limit_wp.clone(),
             opcache_memory_consumption: profile.opcache_memory_consumption,
             opcache_max_accelerated_files: profile.opcache_max_accelerated_files,
@@ -623,7 +625,8 @@ mod tests {
         assert!(red.contains("save \"\""));
         assert!(red.contains("databases 64"));
 
-        let php = PhpIniTemplate::from_profile(&p, true).render().unwrap();
+        let php = PhpIniTemplate::from_profile(&p, true, "UTC").render().unwrap();
+        assert!(php.contains("date.timezone = UTC"));
         assert!(php.contains("memory_limit = 128M"));
         assert!(php.contains("opcache.memory_consumption = 96"));
         assert!(php.contains("opcache.validate_permission = 1"));

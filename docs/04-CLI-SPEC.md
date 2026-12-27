@@ -73,6 +73,7 @@ awxops stack tune [FLAGS]
 - `--monitor` : Enable `awxops-monitor.service` (<10 MB RSS telemetry & watchdog).
 - `--adminer` : Install Adminer behind protected backend port `22222` (IP/BasicAuth gated).
 - `--phpmyadmin` : Install phpMyAdmin behind protected backend port `22222`.
+- `--phpredisadmin` : Install phpRedisAdmin behind protected backend port `22222`, pointed at the Redis Unix socket.
 - `--all` : Full stack including Composer + Adminer (on `reset`, regenerates clean configs for Nginx, PHP, MariaDB, and Redis).
 
 **Tuning Flags (`awxops stack tune`, also aliased as `awxops tune`):**
@@ -99,6 +100,7 @@ awxops site clone <source_domain> <target_domain> [--staging]
 ```
 
 **Site Type Flags (Mutually Exclusive):**
+If no site-type flag is given, `site create` provisions `--html`.
 - `--html` : Static HTML site (no PHP, no DB).
 - `--php` : Pure PHP site (no DB).
 - `--mysql` : PHP + MariaDB database + user.
@@ -122,7 +124,7 @@ Every WordPress type (`--wp`, `--wpfc`, `--wpredis`, `--wprocket`, `--wpce`, `--
 - `--redis` : Accepted for WordOps scripts. It changes nothing, because every WordPress site already gets the Redis object cache.
 - `--cache=<on|off>` : Convenience alias on `site update` for switching between `--wpfc` (`on`) and `--wp` (`off`), while keeping WordOps's `site update <domain> --wpfc` / `--wp` as the primary syntax.
 - `--cache-valid=<200_ttl,301_404_ttl>` : Override per-site FastCGI cache TTLs (e.g., `1h,10m`); global `inactive` is set via `awxops stack tune --cache-valid=...`.
-- `--cache-storage=<disk|tmpfs>` : FastCGI cache backend override (default: `disk` at `/var/cache/nginx`).
+- `--cache-storage=<disk|tmpfs>` : WordOps compatibility flag. FastCGI cache files live in one shared Nginx zone, so the backend is server-wide. Set it with `awxops tune --cache-storage=disk|tmpfs --apply` (`disk` `/var/cache/nginx`, `tmpfs` `/var/cache/nginx-tmpfs`).
 
 **SSL & Security Flags:**
 - `-le` / `--letsencrypt` : Issue Let's Encrypt TLS cert (`www` + apex SANs) via HTTP-01 with the native client (`--force` forces reissue).
@@ -132,9 +134,9 @@ Every WordPress type (`--wp`, `--wpfc`, `--wpredis`, `--wprocket`, `--wpce`, `--
 - `--xmlrpc=<on|off>` : Default `off` (blocked in Nginx).
 
 **WordPress Provisioning Flags:**
-- `--user=<username>` (default: random or `admin`)
-- `--pass=<password>` (default: cryptographically random 20-char password, stored in `info`)
-- `--email=<email>`
+- `--user=<username>` : WordPress administrator login. Required on a non-interactive create, unless `[wordpress].default_user` is set. Usernames equal to, starting with, or ending with `admin` are refused. On an interactive TTY, `awxops` prompts.
+- `--pass=<password>` (default: cryptographically random 20-char password, printed at create time)
+- `--email=<email>` : Required on a non-interactive create, unless `[wordpress].default_email` is set. On an interactive TTY, `awxops` prompts.
 - `--title=<site_title>`
 - `--prefix=<wp_prefix>` (default: randomized 5-char prefix `wp_<rand>_` or `wp_` when `--wo-compat`)
 - `--vhostonly` : Provision Nginx vhost + DB without installing WP files (for migrations).
@@ -180,8 +182,8 @@ awxops secure [FLAGS]
 All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` convention:
 - `awxops maintenance [--security-only] [--sync-repos]`: Safe non-interactive `apt update && apt dist-upgrade` (`--force-confold`), `autoremove`, `autoclean`, plus auto-purge old logs; `--sync-repos` refreshes upstream Nginx/PHP/MariaDB/Redis APT GPG keys and source lists (`amd64` & `arm64`).
 - `awxops info [--nginx] [--php] [--mysql] [--redis] [--ram] [--arch] [--json]`: Snapshot of architecture (`amd64`/`arm64`), page size, versions, RAM usage per service, PHP limits, InnoDB pool, cache hit stats.
-- `awxops log show [<domain>] [--nginx] [--php] [--mysql] [--error] [--access] [--lines=100] [--follow]`: Tail or inspect logs cleanly.
-- `awxops sync`: Synchronize SQLite site/SSL state with Nginx vhosts and issued certificates (WordOps `wo sync` parity), and refresh the shared Nginx files (`common/`, `snippets/`, `conf.d/`) after a self-update.
+- `awxops log show [<domain>] [--nginx] [--php] [--mysql] [--error] [--access] [--lines=100] [--follow]`: Tail or inspect logs cleanly. With no domain or service flags, shows `/var/log/awxops/awxops.log` (CLI action audit log; passwords are redacted).
+- `awxops sync`: Synchronize SQLite site/SSL state with Nginx vhosts and issued certificates (WordOps `wo sync` parity), refresh the shared Nginx files (`common/`, `snippets/`, `conf.d/`) after a self-update, and apply `[general].timezone` to the OS and PHP.
 - `awxops db tune [--apply] [--strict-acid] [--json]`: Analyzes live MariaDB runtime metrics (InnoDB buffer-pool hit rate, tmp disk tables, max connections) and applies hardware-scaled best-practice tuning.
 - `awxops db optimize [<domain>] [--convert-innodb] [--clean-transients] [--json]`: Audits `wp_options` autoload bloat, checks indexes, converts MyISAM -> InnoDB, and runs `mariadb-check --optimize`.
 - `awxops db slowlog [<domain>] [--lines=50]`: Summarizes slowest queries from MariaDB slow query log.

@@ -66,7 +66,7 @@ For detected RAM `R` (MB):
 
 ## 2. MariaDB Optimization & Best-Practice Engine (`awxops db`)
 
-MariaDB is the **first-class preferred database** in `awxops` (MariaDB 11.8 LTS by default, 12.3 LTS supported; 10.11 and 11.4 are accepted on imported servers). Every installation and `awxops db tune` run follows production MariaDB + WordPress best practices:
+MariaDB is the **first-class preferred database** in `awxops` (MariaDB 12.3 LTS by default, 11.8 LTS supported; 10.11 and 11.4 are accepted on imported servers). Every installation and `awxops db tune` run follows production MariaDB + WordPress best practices:
 
 ### 2.1 Version-Aware & Hardware-Aware Server Config (`/etc/mysql/mariadb.conf.d/99-awxops.cnf`)
 

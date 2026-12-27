@@ -27,7 +27,10 @@ fn main() -> ExitCode {
         Err(e) => {
             let code = if e.use_stderr() { 2 } else { 0 };
             let _ = e.print();
-            return ExitCode::from(code);
+            if code != 0 {
+                util::auditlog::log_cli_action(&norm_args, code, Some(&e.to_string()));
+            }
+            return ExitCode::from(code as u8);
         }
     };
 
@@ -52,7 +55,10 @@ fn main() -> ExitCode {
 
     let res = dispatch(parsed, &mut out);
     match res {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            util::auditlog::log_cli_action(&norm_args, 0, None);
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             if out.json {
                 out.print_json_err(&e);
@@ -64,7 +70,9 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            ExitCode::from(e.exit_code() as u8)
+            let code = e.exit_code();
+            util::auditlog::log_cli_action(&norm_args, code, Some(&e.to_string()));
+            ExitCode::from(code as u8)
         }
     }
 }

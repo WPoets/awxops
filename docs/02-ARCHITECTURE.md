@@ -33,7 +33,7 @@ This document defines the software architecture, crate selections, execution saf
 | System Telemetry | `sysinfo`, `nix` | Native `/proc` and `statvfs` inspection, Linux user/group creation, `chmod`/`chown`, `rlimit` |
 | Process Execution | `tokio::process` or `std::process::Command` | Safe `apt-get`, `systemctl`, `wp`, `nginx`, `acme.sh` (DNS fallback only) invocations with captured stdout/stderr & timeouts |
 | Crypto / Secrets | `rand`, `argon2` / `sha2` | Cryptographically secure DB passwords, WP salts, HTTP Basic Auth (`htpasswd` APR1/bcrypt) |
-| Logging | `tracing`, `tracing-subscriber` | Structured file logs (`/var/log/awxops/awxops.log`) + human-readable stderr |
+| Logging | `tracing`, `tracing-subscriber` | CLI action audit lines in `/var/log/awxops/awxops.log`; human-readable tracing on stderr |
 | Error Handling | `thiserror`, `anyhow` | Typed domain errors (`ConfigValidationFailed`, `OomRiskWarning`, `AptLockTimeout`) + rich context |
 | HTTP Client (Alerts/ACME) | `reqwest` (`rustls-tls`) | Webhook/Telegram alerts, ACME and Cloudflare API calls without OpenSSL dependency pain |
 | ACME Client | `instant-acme` | Native RFC 8555 client (HTTP-01, DNS-01) on the same `rustls` stack; see §4.7 |
@@ -193,7 +193,7 @@ MariaDB and Redis have no config syntax check. Their changes skip step 3, restar
 └── monitor.log                 # Telemetry & security alerts
 /var/www/<domain>/
 ├── htdocs/                     # Webroot (WordPress / PHP / HTML)
-├── tmp/                        # Per-site PHP session/temp dir (inside open_basedir)
+├── tmp/                        # Per-site PHP sessions (`0700`); `tmp/wp` is WP_TEMP_DIR / upload temp; `tmp/wp-cli` is the WP-CLI cache
 ├── conf/nginx/                 # User-preserved custom Nginx includes (*.conf)
 ├── logs/                       # Per-site access.log & error.log (logrotated)
 └── backups/                    # Local archives, including pre-update backups (S3 backups are streamed, not staged here)
@@ -211,7 +211,7 @@ Pre-seedable before `stack install` (Webinoly-style) and consumed by `tune`, `mo
 ```toml
 [general]
 profile = "auto"                # auto | 1gb | 2gb | 4gb | 8gb | 16gb
-timezone = "UTC"
+timezone = "Asia/Kolkata"       # IANA zone; applied on stack install and sync
 tools_port = 22222
 
 [nginx]
@@ -228,6 +228,7 @@ pool_mode = "isolated"          # isolated | shared
 jit_enabled = true
 
 [mariadb]
+version = "12.3"                # 12.3 LTS default; 11.8 LTS also accepted
 strict_acid = false             # false -> trx_commit=2; true -> trx_commit=1
 db_heavy = false
 
@@ -290,6 +291,12 @@ username = ""
 password_env = "AWXOPS_SMTP_PASSWORD"
 from = ""
 to = ""
+
+[wordpress]
+default_user = ""               # required with default_email for non-interactive WP create, unless --user/--email are passed
+default_email = ""
+permalink_structure = "/%postname%/"
+default_collection = ""         # opt-in; empty means `site create` does not apply a collection
 ```
 
 ### 4.6 Supported Releases
@@ -305,7 +312,7 @@ to = ""
 - **Release check:** `awxops` reads `ID`, `VERSION_ID` and `VERSION_CODENAME` from `/etc/os-release`. Any other release fails preflight with exit `4`.
 - **Behaviour comes from detection, not the release name.** Nginx features come from `nginx -v` / `nginx -V` (1.25+ gets `http2 on`; QUIC lines only when `http_v3_module` is built in), PHP and MariaDB features from their reported versions. A new release then mostly needs a CI entry, not code.
 - **APT sources:** upstream repos (`nginx.org`, Ondřej PPA on Ubuntu 22.04/24.04 or `packages.sury.org` on Ubuntu 26.04 and Debian, `deb.mariadb.org`, `packages.redis.io`) are written as deb822 `/etc/apt/sources.list.d/awxops-<name>.sources` files with `Signed-By:` keyrings in `/etc/apt/keyrings/`, on every release. `apt-key` is never used. The suite is the detected codename.
-- **Debian 13 `/tmp`:** files in `/tmp` use RAM, which matters on 1 GB. PHP already uses each site's on-disk `tmp/` (03 §3.2), and `awxops` keeps its own temporary work (staging, backups, downloads) under `/var/lib/awxops` and `/var/tmp`. It leaves the `/tmp` mount alone, but `awxops info --ram` reports `/tmp` usage so it isn't invisible.
+- **Debian 13 `/tmp`:** files in `/tmp` use RAM, which matters on 1 GB. PHP already uses each site's on-disk `tmp/` and `tmp/wp` (03 §3.2), and `awxops` keeps its own temporary work (staging, backups, downloads) under `/var/lib/awxops` and `/var/tmp`. It leaves the `/tmp` mount alone, but `awxops info --ram` reports `/tmp` usage so it isn't invisible.
 - **Release upgrades:** after an in-place upgrade (for example Debian 12 → 13), `awxops maintenance --sync-repos` rewrites the upstream sources for the new codename, and `awxops sync` re-renders configs that depend on detected versions.
 
 ### 4.7 Certificates (ACME)

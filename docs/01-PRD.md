@@ -4,7 +4,7 @@
 **Target Implementation Language:** Rust  
 **Baseline Benchmark:** 1 GB RAM Linux VPS (auto-scales dynamically for 2 GB, 4 GB, 8 GB, 16 GB+ servers)  
 **Target OS:** Ubuntu 22.04/24.04/26.04 LTS, Debian 12/13 (`x86_64` & `aarch64`)  
-**Preferred Database & Cache:** MariaDB (11.8 LTS default; 12.3 LTS supported) + Redis (Mandatory Core Stack)  
+**Preferred Database & Cache:** MariaDB (12.3 LTS default; 11.8 LTS supported) + Redis (Mandatory Core Stack)  
 **Compatibility Baseline:** WordOps (`wo`) CLI grammar and workflows  
 
 ---
@@ -60,7 +60,7 @@ Target server: **1 vCPU / 1024 MiB RAM / 20+ GB SSD** running 1–3 WordPress si
 | Linux Kernel + systemd + sshd + journald | ~120 MB | ~150 MB | `SystemMaxUse=100M` journal cap |
 | `awxops` monitor daemon (optional) | ~6 MB | ~12 MB | Native Rust binary, zero GC |
 | Nginx (1–2 workers, HTTP/2/3, Gzip) | ~18 MB | ~45 MB | SSD `/var/cache/nginx` + Linux Page Cache |
-| MariaDB 11.8 / 12.3 LTS | ~110 MB | ~190 MB | `performance_schema=OFF`, `128M` InnoDB pool |
+| MariaDB 12.3 / 11.8 LTS | ~110 MB | ~190 MB | `performance_schema=OFF`, `128M` InnoDB pool |
 | Redis (Unix socket) | ~12 MB | ~70 MB | `maxmemory 64mb`, `save ""` (no fork spikes) |
 | PHP-FPM 8.4/8.5 (`ondemand` / tuned) | ~35 MB | ~280 MB | 7 workers × ~40 MB PSS (includes each worker's share of OPcache `96M`) |
 | Fail2Ban / `nftables` security layer | ~25 MB | ~35 MB | Minimal jails (`sshd`, `wp-login`, scanners) |

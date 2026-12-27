@@ -377,6 +377,7 @@ Cached pages always have an empty `$clean_args` (pages with real query args aren
 ### 3.1 `php.ini` Overrides (`/etc/php/<ver>/fpm/conf.d/99-awxops.ini`)
 ```ini
 [PHP]
+date.timezone = Asia/Kolkata          ; From [general].timezone; also written to conf.d/99-awxops-timezone.ini
 memory_limit = 128M                   ; Per-request cap. --woo sites get 256M in their pool (§3.2)
 max_execution_time = 120
 max_input_time = 60
@@ -427,13 +428,14 @@ request_terminate_timeout = 120s
 request_slowlog_timeout = 10s
 slowlog = /var/www/{{ domain }}/logs/php-slow.log
 
-; Security sandboxing. Each site gets its own temp dir (0750, owned by the site user).
+; Security sandboxing. Each site gets its own temp dir (`0700`, owned by the site user).
+; Sessions stay in `tmp/`. Uploads and PHP temp files use `tmp/wp` (`WP_TEMP_DIR`).
 ; Shared /tmp is deliberately excluded: it would let one site read another's sessions and in-progress uploads.
 php_admin_value[open_basedir] = /var/www/{{ domain }}/htdocs:/var/www/{{ domain }}/tmp:/usr/share/php
 php_admin_value[session.save_path] = /var/www/{{ domain }}/tmp
-php_admin_value[upload_tmp_dir] = /var/www/{{ domain }}/tmp
-php_admin_value[sys_temp_dir] = /var/www/{{ domain }}/tmp
-env[TMPDIR] = /var/www/{{ domain }}/tmp
+php_admin_value[upload_tmp_dir] = /var/www/{{ domain }}/tmp/wp
+php_admin_value[sys_temp_dir] = /var/www/{{ domain }}/tmp/wp
+env[TMPDIR] = /var/www/{{ domain }}/tmp/wp
 
 ; Block common shell-execution functions. A speed bump, not a sandbox: the per-site Linux user is the real boundary.
 ; WP-CLI is unaffected (it reads the CLI php.ini). A site that needs shell access gets a pool without this line.

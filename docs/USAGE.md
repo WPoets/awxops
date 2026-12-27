@@ -98,6 +98,8 @@ sudo awxops stack tune --profile=auto --apply
 sudo awxops tune --cache-valid=1h,20m,10m --cache-storage=disk --apply
 ```
 
+`[general].timezone` in `/etc/awxops/config.toml` defaults to `Asia/Kolkata` and is applied on `stack install` and `sync`: the OS timezone plus PHP `date.timezone`. Use an IANA name such as `Asia/Kolkata` or `UTC`. After you change it, run `sudo awxops sync`.
+
 > **Note:** Redis is a mandatory core component. `stack remove --redis` and `stack purge --redis` exit with code `2`; Redis is only removed when removing `--all`.
 
 ### 3.2 Create & Manage Sites
@@ -355,7 +357,7 @@ sudo awxops self-update                       # Update awxops binary to latest r
 sudo awxops ssl renew                         # Renew native & acme.sh certs (also run by timer)
 sudo awxops cron run                          # Run due WP-Cron events as each site's Linux user
 sudo awxops backup create example.com         # Low-I/O MariaDB dump + tar.zst archive
-sudo awxops sync                              # Re-render Nginx rules, vhosts and pools (run after self-update)
+sudo awxops sync                              # Re-render Nginx rules, vhosts and pools, and apply [general].timezone (run after self-update)
 sudo awxops cron resume example.com           # Start WP-Cron on a migrated site
 ```
 
@@ -469,4 +471,4 @@ It is removed again from the new server and the others continue. Sites already o
 | `/var/lib/awxops/awxops.db` | SQLite inventory (`meta`, `sites`, `backups`, `alerts_log`) |
 | `/var/www/<domain>/htdocs/` | Site webroot, owned by the site user (`2750` dirs, `0640` files, `0600` `wp-config.php`); Nginx reads it through the site's group |
 | `/var/www/<domain>/conf/nginx/*.conf` | User-preserved custom Nginx includes |
-| `/var/log/awxops/` | `awxops.log` and `monitor.log` |
+| `/var/log/awxops/` | `awxops.log` (CLI actions; `awxops log show`) and `monitor.log` |

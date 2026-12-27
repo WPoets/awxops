@@ -77,7 +77,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             profile: "auto".to_string(),
-            timezone: "UTC".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
             tools_port: 22222,
         }
     }
@@ -404,6 +404,8 @@ REDIS_PORT = 0
         let parsed: AwxConfig = toml::from_str(raw).unwrap();
         let def = AwxConfig::default();
         assert_eq!(parsed.general.profile, def.general.profile);
+        assert_eq!(parsed.general.timezone, def.general.timezone);
+        assert_eq!(parsed.general.timezone, "Asia/Kolkata");
         assert_eq!(parsed.general.tools_port, def.general.tools_port);
         assert_eq!(parsed.nginx.repo, def.nginx.repo);
         assert_eq!(parsed.nginx.cache_storage, def.nginx.cache_storage);

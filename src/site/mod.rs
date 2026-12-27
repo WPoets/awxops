@@ -2032,6 +2032,7 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
         require_root()?;
     }
     let cfg = AwxConfig::load_default_path()?;
+    let timezone = crate::os::timezone::validate_timezone(&cfg.general.timezone)?;
     let db = StateDb::open_default()?;
     let sites = db.list_sites()?;
     let caps = detect_nginx_capabilities();
@@ -2077,10 +2078,21 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     rebalance_php_pools_into_tx(&mut tx, &db, &sites, &computed, &cfg, true)?;
 
     if global.dry_run {
-        out.print_dry_run(&tx.dry_run_steps());
+        let mut steps = tx.dry_run_steps();
+        steps.push(crate::util::output::PlanStep::Run {
+            command: crate::os::timezone::timezone_plan_command(&timezone),
+        });
+        for path in crate::os::timezone::php_timezone_paths() {
+            steps.push(crate::util::output::PlanStep::Write {
+                path: path.display().to_string(),
+                diff: None,
+            });
+        }
+        out.print_dry_run(&steps);
         return Ok(());
     }
     tx.commit()?;
+    crate::os::timezone::apply_timezone(&timezone)?;
     give_nginx_htpasswd_access()?;
     if manages_fail2ban && is_active("fail2ban.service") {
         let reload = Command::new("fail2ban-client").arg("reload").output()?;

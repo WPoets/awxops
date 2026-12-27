@@ -198,6 +198,7 @@ fn install_stack(
     }
 
     let mut cfg = AwxConfig::load_default_path()?;
+    let timezone = crate::os::timezone::validate_timezone(&cfg.general.timezone)?;
     if let Some(ref repo) = flags.nginx_repo {
         match repo.as_str() {
             "nginx_org" | "distro" => cfg.nginx.repo = repo.clone(),
@@ -356,6 +357,9 @@ fn install_stack(
                 ),
             });
         }
+        steps.push(crate::util::output::PlanStep::Run {
+            command: crate::os::timezone::timezone_plan_command(&timezone),
+        });
         out.print_dry_run(&steps);
         return Ok(());
     }
@@ -515,6 +519,8 @@ fn install_stack(
         }
         live_tx.commit()?;
     }
+
+    crate::os::timezone::apply_timezone(&timezone)?;
 
     // 9. WP-CLI & Composer
     if want_wpcli {
@@ -1079,9 +1085,21 @@ pub fn stage_php_configs(
     cfg: &AwxConfig,
     php_ver: &str,
 ) -> Result<()> {
+    let timezone = crate::os::timezone::validate_timezone(&cfg.general.timezone)?;
+    let timezone_dropin = crate::os::timezone::timezone_dropin(&timezone);
     tx.write_file(
         format!("/etc/php/{php_ver}/fpm/conf.d/99-awxops.ini"),
-        PhpIniTemplate::from_profile(computed, cfg.php.jit_enabled).render()?,
+        PhpIniTemplate::from_profile(computed, cfg.php.jit_enabled, &timezone).render()?,
+        0o644,
+    );
+    tx.write_file(
+        format!("/etc/php/{php_ver}/fpm/conf.d/99-awxops-timezone.ini"),
+        timezone_dropin.clone(),
+        0o644,
+    );
+    tx.write_file(
+        format!("/etc/php/{php_ver}/cli/conf.d/99-awxops-timezone.ini"),
+        timezone_dropin,
         0o644,
     );
     tx.write_file(

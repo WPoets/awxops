@@ -208,7 +208,7 @@ pub fn handle_log(args: LogArgs, global: &GlobalOpts, out: &mut OutputContext) -
     } else if show.access || show.nginx {
         "/var/log/nginx/access.log".to_string()
     } else {
-        "/var/log/awxops/awxops.log".to_string()
+        crate::util::auditlog::AWXOPS_LOG.to_string()
     };
 
     if show.follow {

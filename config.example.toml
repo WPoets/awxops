@@ -4,7 +4,8 @@
 [general]
 # Hardware profile: auto, 1gb, 2gb, 4gb, 8gb, 16gb
 profile = "auto"
-timezone = "UTC"
+# IANA timezone applied on stack install and sync (OS + PHP date.timezone)
+timezone = "Asia/Kolkata"
 tools_port = 22222
 
 [nginx]

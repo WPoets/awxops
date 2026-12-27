@@ -90,7 +90,13 @@ fn dry_run_stack_install_outputs_valid_json_plan() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["status"], "ok");
     assert_eq!(v["data"]["dry_run"], true);
-    assert!(v["data"]["plan"].as_array().unwrap().len() >= 5);
+    let plan = v["data"]["plan"].as_array().unwrap();
+    assert!(plan.len() >= 5);
+    assert!(plan.iter().any(|step| {
+        step["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("timedatectl set-timezone Asia/Kolkata"))
+    }));
 }
 
 #[test]

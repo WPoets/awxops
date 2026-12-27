@@ -78,6 +78,7 @@ pub struct LocationsConfTemplate;
 #[template(path = "nginx/sites/vhost-wp.conf.j2", escape = "none")]
 pub struct VhostWpTemplate {
     pub domain: String,
+    pub server_name: String,
     pub site_slug: String,
     pub pool_slug: String,
     pub php_version: String,
@@ -124,9 +125,15 @@ impl VhostWpTemplate {
         };
         let custom_cache_valid =
             site.cache_valid_200.is_some() || site.cache_valid_other.is_some();
+        let server_name = if site.site_type == "wpsubdomain" {
+            format!("{} www.{} *.{}", site.domain, site.domain, site.domain)
+        } else {
+            format!("{} www.{}", site.domain, site.domain)
+        };
 
         Self {
             domain: site.domain.clone(),
+            server_name,
             site_slug: site.slug.clone(),
             pool_slug,
             php_version: site
@@ -726,5 +733,65 @@ mod tests {
         assert!(pool_conf.contains("upload_tmp_dir] = /var/www/example.com/tmp/wp\n"));
         assert!(pool_conf.contains("sys_temp_dir] = /var/www/example.com/tmp/wp\n"));
         assert!(pool_conf.contains("env[TMPDIR] = /var/www/example.com/tmp/wp\n"));
+    }
+
+    #[test]
+    fn wpsubdomain_vhost_includes_wildcard_server_name() {
+        let mut site = SiteRecord {
+            id: 1,
+            domain: "example.com".to_string(),
+            slug: "example_com".to_string(),
+            site_type: "wpsubdomain".to_string(),
+            cache_type: "wpfc".to_string(),
+            cache_valid_200: None,
+            cache_valid_other: None,
+            object_cache: true,
+            redis_db: Some(0),
+            php_version: Some("8.4".to_string()),
+            pool_mode: "isolated".to_string(),
+            pm_mode: "ondemand".to_string(),
+            pm_max_children: Some(2),
+            woo_profile: false,
+            linux_user: Some("awx_example_com".to_string()),
+            webroot: "/var/www/example.com/htdocs".to_string(),
+            db_name: Some("wp_ex".to_string()),
+            db_user: Some("wp_ex".to_string()),
+            db_host: Some("localhost".to_string()),
+            ssl_enabled: true,
+            ssl_provider: Some("le_native".to_string()),
+            ssl_client: Some("native".to_string()),
+            dns_provider: None,
+            ssl_expires_at: None,
+            hsts_enabled: false,
+            xmlrpc_enabled: false,
+            wp_admin_auth: false,
+            is_enabled: true,
+            proxy_target: None,
+            alias_target: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let rendered_ssl = VhostWpTemplate::from_site(&site, true, false)
+            .render()
+            .unwrap();
+        assert_eq!(
+            rendered_ssl
+                .matches("server_name example.com www.example.com *.example.com;")
+                .count(),
+            2
+        );
+
+        site.ssl_enabled = false;
+        let rendered_http = VhostWpTemplate::from_site(&site, true, false)
+            .render()
+            .unwrap();
+        assert!(rendered_http.contains("server_name example.com www.example.com *.example.com;"));
+
+        site.site_type = "wpsubdir".to_string();
+        let rendered_subdir = VhostWpTemplate::from_site(&site, true, false)
+            .render()
+            .unwrap();
+        assert!(rendered_subdir.contains("server_name example.com www.example.com;"));
+        assert!(!rendered_subdir.contains("*.example.com"));
     }
 }

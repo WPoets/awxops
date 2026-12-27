@@ -75,7 +75,7 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
     }
 
     if args.ssh || args.sshport.is_some() {
-        let ssh_port = args.sshport.unwrap_or(22);
+        let ssh_port = args.sshport.unwrap_or_else(detect_current_ssh_port);
         if !args.allowpassword && !has_nonempty_authorized_keys() && !global.dry_run {
             return Err(AwxError::PreflightFailed(
                 "Refusing to disable SSH password login: no non-empty authorized_keys found for root or sudo users. Pass --allowpassword to keep password auth.".to_string(),
@@ -89,9 +89,7 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
         .render()?;
 
         if !global.dry_run {
-            if args.sshport.is_some() {
-                run_ufw(&["allow", &format!("{ssh_port}/tcp")])?;
-            }
+            run_ufw(&["allow", &format!("{ssh_port}/tcp")])?;
             let mut tx = ConfigTransaction::default_new();
             tx.write_file("/etc/ssh/sshd_config.d/00-awxops.conf", ssh_conf, 0o644);
             tx.add_validator(ValidationTarget::Sshd);
@@ -326,6 +324,77 @@ pub fn has_nonempty_authorized_keys() -> bool {
     })
 }
 
+fn parse_sshd_port(content: &str) -> Option<u16> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
+            if key.eq_ignore_ascii_case("port") {
+                if let Ok(port) = val.parse::<u16>() {
+                    if port > 0 {
+                        return Some(port);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_ssh_socket_port(content: &str) -> Option<u16> {
+    let mut found = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("ListenStream=") {
+            let val = val.trim();
+            if val.is_empty() {
+                found = None;
+                continue;
+            }
+            let port_str = val.rsplit(':').next().unwrap_or(val);
+            if let Ok(port) = port_str.parse::<u16>() {
+                if port > 0 {
+                    found = Some(port);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn detect_ssh_port_in(sshd_dropin: &Path, socket_dropin: &Path, sshd_config: &Path) -> u16 {
+    if let Ok(text) = fs::read_to_string(sshd_dropin) {
+        if let Some(port) = parse_sshd_port(&text) {
+            return port;
+        }
+    }
+    if let Ok(text) = fs::read_to_string(socket_dropin) {
+        if let Some(port) = parse_ssh_socket_port(&text) {
+            return port;
+        }
+    }
+    if let Ok(text) = fs::read_to_string(sshd_config) {
+        if let Some(port) = parse_sshd_port(&text) {
+            return port;
+        }
+    }
+    22
+}
+
+fn detect_current_ssh_port() -> u16 {
+    detect_ssh_port_in(
+        Path::new("/etc/ssh/sshd_config.d/00-awxops.conf"),
+        Path::new("/etc/systemd/system/ssh.socket.d/00-awxops-listen.conf"),
+        Path::new("/etc/ssh/sshd_config"),
+    )
+}
+
 fn render_ssh_socket_dropin(ssh_port: u16) -> String {
     format!("[Socket]\nListenStream=\nListenStream={ssh_port}\n")
 }
@@ -378,5 +447,28 @@ LISTEN   0        4096                [::]:2222              [::]:*
 ";
         assert!(is_port_listening_in_ss_output(sample, 2222));
         assert!(!is_port_listening_in_ss_output(sample, 22));
+    }
+
+    #[test]
+    fn test_detect_ssh_port_preserves_custom_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let dropin = dir.path().join("00-awxops.conf");
+        let socket = dir.path().join("00-awxops-listen.conf");
+        let main_cfg = dir.path().join("sshd_config");
+
+        // Nothing present -> defaults to 22
+        assert_eq!(detect_ssh_port_in(&dropin, &socket, &main_cfg), 22);
+
+        // Commented port in main sshd_config is ignored; uncommented is used
+        fs::write(&main_cfg, "# Port 2200\nPort 2220\n").unwrap();
+        assert_eq!(detect_ssh_port_in(&dropin, &socket, &main_cfg), 2220);
+
+        // systemd ssh.socket drop-in takes precedence over main sshd_config
+        fs::write(&socket, render_ssh_socket_dropin(2221)).unwrap();
+        assert_eq!(detect_ssh_port_in(&dropin, &socket, &main_cfg), 2221);
+
+        // 00-awxops.conf written by `secure --ssh --sshport=2222` takes precedence
+        fs::write(&dropin, "Port 2222\nPasswordAuthentication no\n").unwrap();
+        assert_eq!(detect_ssh_port_in(&dropin, &socket, &main_cfg), 2222);
     }
 }

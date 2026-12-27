@@ -37,6 +37,7 @@ pub struct DbOptimizeSiteReport {
     pub myisam_tables: Vec<String>,
     pub converted_tables: Vec<String>,
     pub expired_transients_cleaned: u64,
+    pub missing_indexes: Vec<String>,
 }
 
 pub fn handle_db(args: DbArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
@@ -192,6 +193,7 @@ fn db_optimize(
         let db_name = s.db_name.as_deref().unwrap_or("");
         let prefix = detect_wp_table_prefix(Path::new(&s.webroot)).unwrap_or_else(|| "wp_".into());
         let opts_table = format!("{prefix}options");
+        let postmeta_table = format!("{prefix}postmeta");
 
         let autoload_bytes = query_scalar_u64(
             db_name,
@@ -227,6 +229,14 @@ fn db_optimize(
             }
         }
 
+        let options_idx_cols = query_leading_index_columns(db_name, &opts_table);
+        let postmeta_idx_cols = query_leading_index_columns(db_name, &postmeta_table);
+        let missing_indexes = find_missing_wp_indexes(
+            &prefix,
+            options_idx_cols.as_deref(),
+            postmeta_idx_cols.as_deref(),
+        );
+
         let _ = Command::new("mariadb-check")
             .args(["--optimize", db_name])
             .output();
@@ -240,6 +250,7 @@ fn db_optimize(
             myisam_tables,
             converted_tables,
             expired_transients_cleaned,
+            missing_indexes,
         });
     }
 
@@ -247,8 +258,13 @@ fn db_optimize(
         out.print_json_ok(&reports);
     } else {
         for r in &reports {
+            let idx_note = if r.missing_indexes.is_empty() {
+                String::new()
+            } else {
+                format!(" | missing indexes: {}", r.missing_indexes.join(", "))
+            };
             out.info(format!(
-                "{} ({}): autoload={} KB{} | MyISAM tables={} (converted={})",
+                "{} ({}): autoload={} KB{} | MyISAM tables={} (converted={}){idx_note}",
                 r.domain,
                 r.db_name,
                 r.autoload_bytes / 1024,
@@ -374,6 +390,45 @@ fn query_myisam_tables(db: &str) -> Vec<String> {
         .collect()
 }
 
+fn query_leading_index_columns(db: &str, table: &str) -> Option<Vec<String>> {
+    let exists_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '{db}' AND table_name = '{table}'"
+    );
+    if query_scalar_u64(db, &exists_sql).unwrap_or(0) == 0 {
+        return None;
+    }
+    let sql = format!(
+        "SELECT DISTINCT column_name FROM information_schema.statistics \
+         WHERE table_schema = '{db}' AND table_name = '{table}' AND seq_in_index = 1"
+    );
+    let raw = run_mariadb_exec(db, &sql).ok()?;
+    Some(
+        raw.lines()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
+}
+
+fn find_missing_wp_indexes(
+    prefix: &str,
+    options_cols: Option<&[String]>,
+    postmeta_cols: Option<&[String]>,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    if let Some(cols) = options_cols {
+        if !cols.iter().any(|c| c.eq_ignore_ascii_case("autoload")) {
+            missing.push(format!("{prefix}options(autoload)"));
+        }
+    }
+    if let Some(cols) = postmeta_cols {
+        if !cols.iter().any(|c| c.eq_ignore_ascii_case("meta_key")) {
+            missing.push(format!("{prefix}postmeta(meta_key(191))"));
+        }
+    }
+    missing
+}
+
 fn detect_wp_table_prefix(webroot: &Path) -> Option<String> {
     let wp_cfg = fs::read_to_string(webroot.join("wp-config.php")).ok()?;
     for line in wp_cfg.lines() {
@@ -393,4 +448,31 @@ fn detect_wp_table_prefix(webroot: &Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_missing_wordpress_indexes() {
+        let opts_missing = vec!["option_id".to_string(), "option_name".to_string()];
+        let postmeta_ok = vec!["meta_id".to_string(), "meta_key".to_string()];
+        let missing = find_missing_wp_indexes("wp_", Some(&opts_missing), Some(&postmeta_ok));
+        assert_eq!(missing, vec!["wp_options(autoload)".to_string()]);
+
+        let opts_ok = vec!["option_id".to_string(), "autoload".to_string()];
+        assert!(find_missing_wp_indexes("wp_", Some(&opts_ok), Some(&postmeta_ok)).is_empty());
+
+        let both_missing = find_missing_wp_indexes("awx_", Some(&[]), Some(&[]));
+        assert_eq!(
+            both_missing,
+            vec![
+                "awx_options(autoload)".to_string(),
+                "awx_postmeta(meta_key(191))".to_string()
+            ]
+        );
+
+        assert!(find_missing_wp_indexes("wp_", None, None).is_empty());
+    }
 }

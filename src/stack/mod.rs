@@ -1495,29 +1495,144 @@ fn install_systemd_units_scoped(
     Ok(())
 }
 
+pub const WP_CLI_VERSION: &str = "3.0.1";
+pub const WP_CLI_URL: &str =
+    "https://github.com/wp-cli/wp-cli/releases/download/v3.0.1/wp-cli-3.0.1.phar";
+pub const WP_CLI_SHA256: &str =
+    "9fa301a5a49818abc77f5a0c70656978487cefc53150c1abc3ac2562d733a161";
+
+pub const ADMINER_VERSION: &str = "6.3.4";
+pub const ADMINER_URL: &str =
+    "https://github.com/vrana/adminer/releases/download/v6.3.4/adminer-6.3.4.php";
+pub const ADMINER_SHA256: &str =
+    "97c850d110c9b3207ccdea5f83c6314f2e4faacff2607e9d9d143ac89a826b70";
+
+pub const PHPMYADMIN_VERSION: &str = "5.2.3";
+pub const PHPMYADMIN_URL: &str =
+    "https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.tar.gz";
+pub const PHPMYADMIN_SHA256: &str =
+    "12ba1c425fa4071abbd4e7668c9ebdeac0b0755a467a6d6d5026122bb47c102b";
+
+pub const PHPREDISADMIN_VERSION: &str = "1.29.0";
+pub const PHPREDISADMIN_URL: &str =
+    "https://github.com/erikdubbelboer/phpRedisAdmin/archive/refs/tags/v1.29.0.tar.gz";
+pub const PHPREDISADMIN_SHA256: &str =
+    "a3a0d51ddfd617261d09974b5173304108fea1f8ec89f54f0d90cbfb8d97a5cc";
+
+pub const PREDIS_VERSION: &str = "3.8.2";
+pub const PREDIS_URL: &str =
+    "https://github.com/predis/predis/archive/refs/tags/v3.8.2.tar.gz";
+pub const PREDIS_SHA256: &str =
+    "c1632ec2d55651c1e343b76759f5b8d76d18496403832119620f71876471eaac";
+
+pub const COMPOSER_INSTALLER_URL: &str = "https://getcomposer.org/installer";
+pub const COMPOSER_SIG_URL: &str = "https://composer.github.io/installer.sig";
+
+fn verify_sha256_bytes(label: &str, bytes: &[u8], expected_hex: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let actual = hex::encode(Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(AwxError::ChecksumMismatch(format!(
+            "{label}: expected SHA-256 {expected_hex}, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_sha384_bytes(label: &str, bytes: &[u8], expected_hex: &str) -> Result<()> {
+    use sha2::{Digest, Sha384};
+    let expected = expected_hex.trim();
+    if expected.len() != 96 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AwxError::ChecksumMismatch(format!(
+            "{label}: invalid SHA-384 signature '{expected}'"
+        )));
+    }
+    let actual = hex::encode(Sha384::digest(bytes));
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(AwxError::ChecksumMismatch(format!(
+            "{label}: expected SHA-384 {expected}, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+fn download_url_to_file(label: &str, url: &str, dest: &Path) -> Result<()> {
+    let out = Command::new("curl")
+        .args(["-fsSL", url, "-o"])
+        .arg(dest)
+        .output()
+        .map_err(|e| AwxError::ExternalCommandFailed {
+            cmd: format!("curl {label}"),
+            detail: e.to_string(),
+        })?;
+    if !out.status.success() {
+        let _ = fs::remove_file(dest);
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: format!("curl {label}"),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn download_verified_sha256(
+    label: &str,
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+) -> Result<()> {
+    download_url_to_file(label, url, dest)?;
+    let bytes = fs::read(dest)?;
+    if let Err(e) = verify_sha256_bytes(label, &bytes, expected_sha256) {
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn download_and_extract_verified_tarball(
+    label: &str,
+    url: &str,
+    expected_sha256: &str,
+    dest_dir: &Path,
+) -> Result<()> {
+    let tmp = PathBuf::from(format!(
+        "/var/tmp/awxops-{}.tar.gz",
+        label.to_ascii_lowercase().replace(' ', "-")
+    ));
+    download_verified_sha256(label, url, expected_sha256, &tmp)?;
+    fs::create_dir_all(dest_dir)?;
+    let out = Command::new("tar")
+        .args(["xzf"])
+        .arg(&tmp)
+        .args(["--strip-components=1", "-C"])
+        .arg(dest_dir)
+        .output()
+        .map_err(|e| AwxError::ExternalCommandFailed {
+            cmd: format!("extract {label}"),
+            detail: e.to_string(),
+        })?;
+    let _ = fs::remove_file(&tmp);
+    if !out.status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: format!("extract {label}"),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn install_wpcli() -> Result<()> {
     let dest = Path::new("/usr/local/bin/wp");
     if dest.exists() {
         return Ok(());
     }
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
-            "-o",
-            "/usr/local/bin/wp",
-        ])
-        .output()
-        .map_err(|e| AwxError::ExternalCommandFailed {
-            cmd: "curl wp-cli.phar".to_string(),
-            detail: e.to_string(),
-        })?;
-    if !out.status.success() {
-        return Err(AwxError::ExternalCommandFailed {
-            cmd: "curl wp-cli.phar".to_string(),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
+    download_verified_sha256(
+        &format!("WP-CLI v{WP_CLI_VERSION}"),
+        WP_CLI_URL,
+        WP_CLI_SHA256,
+        dest,
+    )?;
     let _ = Command::new("chmod")
         .args(["0755", "/usr/local/bin/wp"])
         .status();
@@ -1529,16 +1644,38 @@ fn install_composer() -> Result<()> {
     if dest.exists() {
         return Ok(());
     }
-    let status = Command::new("sh")
-        .args([
-            "-c",
-            "curl -fsSL https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer",
-        ])
+    let sig_out = Command::new("curl")
+        .args(["-fsSL", COMPOSER_SIG_URL])
+        .output()
+        .map_err(|e| AwxError::ExternalCommandFailed {
+            cmd: "curl composer installer.sig".to_string(),
+            detail: e.to_string(),
+        })?;
+    if !sig_out.status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: "curl composer installer.sig".to_string(),
+            detail: String::from_utf8_lossy(&sig_out.stderr).trim().to_string(),
+        });
+    }
+    let expected_sig = String::from_utf8_lossy(&sig_out.stdout).trim().to_string();
+
+    let setup_path = Path::new("/var/tmp/awxops-composer-setup.php");
+    download_url_to_file("composer installer", COMPOSER_INSTALLER_URL, setup_path)?;
+    let bytes = fs::read(setup_path)?;
+    if let Err(e) = verify_sha384_bytes("Composer installer", &bytes, &expected_sig) {
+        let _ = fs::remove_file(setup_path);
+        return Err(e);
+    }
+
+    let status = Command::new("php")
+        .arg(setup_path)
+        .args(["--install-dir=/usr/local/bin", "--filename=composer"])
         .status()
         .map_err(|e| AwxError::ExternalCommandFailed {
             cmd: "install composer".to_string(),
             detail: e.to_string(),
         })?;
+    let _ = fs::remove_file(setup_path);
     if !status.success() {
         return Err(AwxError::ExternalCommandFailed {
             cmd: "install composer".to_string(),
@@ -1559,43 +1696,20 @@ fn install_backend_tools(
     fs::create_dir_all("/var/www/22222/htdocs")?;
     if adminer {
         fs::create_dir_all("/var/www/22222/htdocs/db/adminer")?;
-        let status = Command::new("curl")
-            .args([
-                "-fsSL",
-                "https://www.adminer.org/latest.php",
-                "-o",
-                "/var/www/22222/htdocs/db/adminer/index.php",
-            ])
-            .status()
-            .map_err(|e| AwxError::ExternalCommandFailed {
-                cmd: "curl adminer".to_string(),
-                detail: e.to_string(),
-            })?;
-        if !status.success() {
-            return Err(AwxError::ExternalCommandFailed {
-                cmd: "curl adminer".to_string(),
-                detail: "Failed to download Adminer".to_string(),
-            });
-        }
+        download_verified_sha256(
+            &format!("Adminer v{ADMINER_VERSION}"),
+            ADMINER_URL,
+            ADMINER_SHA256,
+            Path::new("/var/www/22222/htdocs/db/adminer/index.php"),
+        )?;
     }
     if phpmyadmin {
-        fs::create_dir_all("/var/www/22222/htdocs/db/pma")?;
-        let status = Command::new("sh")
-            .args([
-                "-c",
-                "curl -fsSL https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-all-languages.tar.gz | tar xz --strip-components=1 -C /var/www/22222/htdocs/db/pma",
-            ])
-            .status()
-            .map_err(|e| AwxError::ExternalCommandFailed {
-                cmd: "install phpmyadmin".to_string(),
-                detail: e.to_string(),
-            })?;
-        if !status.success() {
-            return Err(AwxError::ExternalCommandFailed {
-                cmd: "install phpmyadmin".to_string(),
-                detail: "Failed to download/extract phpMyAdmin".to_string(),
-            });
-        }
+        download_and_extract_verified_tarball(
+            &format!("phpMyAdmin {PHPMYADMIN_VERSION}"),
+            PHPMYADMIN_URL,
+            PHPMYADMIN_SHA256,
+            Path::new("/var/www/22222/htdocs/db/pma"),
+        )?;
     }
     if phpredisadmin {
         install_phpredisadmin()?;
@@ -1674,49 +1788,23 @@ fn install_backend_tools(
 }
 
 fn install_phpredisadmin() -> Result<()> {
-    let dir = "/var/www/22222/htdocs/cache/redis/phpRedisAdmin";
-    fs::create_dir_all(format!("{dir}/vendor/predis"))?;
-    let pra_status = Command::new("sh")
-        .args([
-            "-c",
-            &format!(
-                "curl -fsSL https://github.com/erikdubbelboer/phpRedisAdmin/archive/refs/tags/v1.29.0.tar.gz | tar xz --strip-components=1 -C {dir}"
-            ),
-        ])
-        .status()
-        .map_err(|e| AwxError::ExternalCommandFailed {
-            cmd: "install phpRedisAdmin".to_string(),
-            detail: e.to_string(),
-        })?;
-    if !pra_status.success() {
-        return Err(AwxError::ExternalCommandFailed {
-            cmd: "install phpRedisAdmin".to_string(),
-            detail: "Failed to download/extract phpRedisAdmin".to_string(),
-        });
-    }
-
-    let predis_status = Command::new("sh")
-        .args([
-            "-c",
-            &format!(
-                "curl -fsSL https://github.com/predis/predis/archive/refs/tags/v3.8.2.tar.gz | tar xz --strip-components=1 -C {dir}/vendor/predis"
-            ),
-        ])
-        .status()
-        .map_err(|e| AwxError::ExternalCommandFailed {
-            cmd: "install predis".to_string(),
-            detail: e.to_string(),
-        })?;
-    if !predis_status.success() {
-        return Err(AwxError::ExternalCommandFailed {
-            cmd: "install predis".to_string(),
-            detail: "Failed to download/extract predis".to_string(),
-        });
-    }
+    let dir = Path::new("/var/www/22222/htdocs/cache/redis/phpRedisAdmin");
+    download_and_extract_verified_tarball(
+        &format!("phpRedisAdmin v{PHPREDISADMIN_VERSION}"),
+        PHPREDISADMIN_URL,
+        PHPREDISADMIN_SHA256,
+        dir,
+    )?;
+    download_and_extract_verified_tarball(
+        &format!("predis v{PREDIS_VERSION}"),
+        PREDIS_URL,
+        PREDIS_SHA256,
+        &dir.join("vendor/predis"),
+    )?;
 
     let autoload = "<?php\nrequire_once __DIR__ . '/predis/src/Autoloader.php';\nPredis\\Autoloader::register();\n";
     atomic_write_file(
-        Path::new(&format!("{dir}/vendor/autoload.php")),
+        &dir.join("vendor/autoload.php"),
         autoload.as_bytes(),
         0o644,
     )?;
@@ -1741,7 +1829,7 @@ $config = array(
 );
 "#;
     atomic_write_file(
-        Path::new(&format!("{dir}/includes/config.inc.php")),
+        &dir.join("includes/config.inc.php"),
         config_inc.as_bytes(),
         0o640,
     )?;
@@ -2003,5 +2091,26 @@ mod tests {
             Some(fake_so.to_str().unwrap().to_string())
         );
         assert_eq!(detect_jemalloc_path(&["/nonexistent/libjemalloc.so.2"]), None);
+    }
+
+    #[test]
+    fn checksum_verifiers_reject_mismatch_with_exit_6() {
+        // SHA-256("abc")
+        let sha256_abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_sha256_bytes("test", b"abc", sha256_abc).is_ok());
+        let err = verify_sha256_bytes("test", b"xyz", sha256_abc).unwrap_err();
+        assert_eq!(err.exit_code(), 6);
+
+        // SHA-384("abc")
+        let sha384_abc = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7";
+        assert!(verify_sha384_bytes("composer", b"abc", sha384_abc).is_ok());
+        let err384 = verify_sha384_bytes("composer", b"xyz", sha384_abc).unwrap_err();
+        assert_eq!(err384.exit_code(), 6);
+        assert_eq!(
+            verify_sha384_bytes("composer", b"abc", "not-a-hash")
+                .unwrap_err()
+                .exit_code(),
+            6
+        );
     }
 }

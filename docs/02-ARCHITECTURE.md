@@ -331,6 +331,19 @@ default_collection = ""         # opt-in; empty means `site create` does not app
 - **Every renewal reloads Nginx through the transaction guard (§4.2)**, and a failed renewal raises an `ssl` alert.
 - **WordOps migration:** the certificate and key named in the site's `ssl.conf` are copied into `/etc/awxops/ssl/<domain>/`. Those from `/etc/letsencrypt/` are renewed by the native client over HTTP-01; any other certificate is recorded as `custom` and never renewed.
 
+### 4.8 Pinned External Tool Downloads
+Every binary/archive downloaded by `awxops` outside APT is pinned in source and verified before installation; any mismatch aborts with exit `6`:
+
+| Tool | Version | Verification |
+| :--- | :--- | :--- |
+| `acme.sh` (non-Cloudflare DNS fallback) | `3.1.0` | SHA-256 `d3f5e4222845d05a7d79f2e1f1c5f0b6137f8c3a5cb0a0db4c8309a3c4dc43c3` |
+| WP-CLI | `3.0.1` | SHA-256 `9fa301a5a49818abc77f5a0c70656978487cefc53150c1abc3ac2562d733a161` |
+| Adminer | `6.3.4` | SHA-256 `97c850d110c9b3207ccdea5f83c6314f2e4faacff2607e9d9d143ac89a826b70` |
+| phpMyAdmin | `5.2.3` | SHA-256 `12ba1c425fa4071abbd4e7668c9ebdeac0b0755a467a6d6d5026122bb47c102b` |
+| phpRedisAdmin | `1.29.0` | SHA-256 `a3a0d51ddfd617261d09974b5173304108fea1f8ec89f54f0d90cbfb8d97a5cc` |
+| predis | `3.8.2` | SHA-256 `c1632ec2d55651c1e343b76759f5b8d76d18496403832119620f71876471eaac` |
+| Composer installer | Official | Verified against `https://composer.github.io/installer.sig` (SHA-384) before invoking `php` |
+
 ---
 
 ## 5. Agent Implementation & Testing Strategy

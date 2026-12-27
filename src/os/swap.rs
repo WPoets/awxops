@@ -19,6 +19,10 @@ pub fn probe_zram_available() -> bool {
         .unwrap_or(false)
 }
 
+pub fn resolve_zram_available(has_zram: bool, probe: impl FnOnce() -> bool) -> bool {
+    has_zram || probe()
+}
+
 pub fn setup_zram_and_swap(zram_mb: u64, swapfile_mb: u64) -> Result<bool> {
     let zram_ok = if zram_mb > 0 {
         probe_zram_available()
@@ -90,4 +94,21 @@ pub fn setup_zram_and_swap(zram_mb: u64, swapfile_mb: u64) -> Result<bool> {
     }
 
     Ok(zram_ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_zram_uses_probe_when_device_absent() {
+        assert!(resolve_zram_available(false, || true));
+        assert!(!resolve_zram_available(false, || false));
+        let mut called = false;
+        assert!(resolve_zram_available(true, || {
+            called = true;
+            false
+        }));
+        assert!(!called);
+    }
 }

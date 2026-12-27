@@ -411,7 +411,9 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             strict_acid: cfg.mariadb.strict_acid,
             woo_present,
             php_versions: active_php_vers.len().max(1),
-            zram_available: hw.has_zram,
+            zram_available: crate::os::swap::resolve_zram_available(hw.has_zram, || {
+                !global.dry_run && crate::os::swap::probe_zram_available()
+            }),
             jit_enabled: cfg.php.jit_enabled,
             redis_persist: cfg.redis.persist,
         },

@@ -23,7 +23,7 @@ use crate::os::apt::{
 };
 use crate::os::firewall::configure_default_ufw;
 use crate::os::release::{detect_nginx_capabilities, detect_os_release};
-use crate::os::swap::{probe_zram_available, setup_zram_and_swap};
+use crate::os::swap::{probe_zram_available, resolve_zram_available, setup_zram_and_swap};
 use crate::os::systemd::{
     apply_kernel_configs, daemon_reload, enable_now, is_active, restart, unit_memory_bytes,
 };
@@ -115,7 +115,9 @@ pub fn handle_tune(tune: TuneArgs, global: &GlobalOpts, out: &mut OutputContext)
         strict_acid: cfg.mariadb.strict_acid,
         woo_present,
         php_versions: php_version_count,
-        zram_available: hw.has_zram || probe_zram_available(),
+        zram_available: resolve_zram_available(hw.has_zram, || {
+            !global.dry_run && probe_zram_available()
+        }),
         jit_enabled: cfg.php.jit_enabled,
         redis_persist: cfg.redis.persist,
     };
@@ -256,7 +258,7 @@ fn install_stack(
     let zram_ok = if global.dry_run {
         true
     } else {
-        probe_zram_available()
+        resolve_zram_available(hw.has_zram, probe_zram_available)
     };
     if !zram_ok {
         out.warn("zram kernel module unavailable; expanding /swapfile to 2G fallback");
@@ -890,7 +892,9 @@ fn reset_stack(
             strict_acid: cfg.mariadb.strict_acid,
             woo_present: false,
             php_versions: 1,
-            zram_available: hw.has_zram,
+            zram_available: resolve_zram_available(hw.has_zram, || {
+                !global.dry_run && probe_zram_available()
+            }),
             jit_enabled: cfg.php.jit_enabled,
             redis_persist: cfg.redis.persist,
         },

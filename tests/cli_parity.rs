@@ -54,6 +54,27 @@ fn stack_remove_redis_exits_2() {
 }
 
 #[test]
+fn backup_create_rejects_s3_and_unknown_dest() {
+    awxops()
+        .args(["backup", "create", "--dest=s3", "--json"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("S3 backups are not implemented"));
+
+    awxops()
+        .args(["backup", "create", "--dest=s3", "--dry-run", "--json"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("S3 backups are not implemented"));
+
+    awxops()
+        .args(["backup", "create", "--dest=gcs", "--dry-run", "--json"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("Unknown backup destination 'gcs'"));
+}
+
+#[test]
 fn wildcard_without_dns_exits_2() {
     awxops()
         .args([

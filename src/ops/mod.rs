@@ -322,9 +322,22 @@ fn write_backup(
     Ok(())
 }
 
+pub fn validate_backup_dest(dest: &str) -> Result<()> {
+    match dest.to_ascii_lowercase().as_str() {
+        "local" => Ok(()),
+        "s3" => Err(AwxError::InvalidArgs(
+            "S3 backups are not implemented".to_string(),
+        )),
+        _ => Err(AwxError::InvalidArgs(format!(
+            "Unknown backup destination '{dest}'; supported values: local"
+        ))),
+    }
+}
+
 pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     match args.command {
         BackupSubcommand::Create { domain, dest } => {
+            validate_backup_dest(&dest)?;
             if !global.dry_run {
                 require_root()?;
             }

@@ -455,7 +455,7 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         cache_type: cache_type.clone(),
         cache_valid_200,
         cache_valid_other,
-        object_cache: is_wp,
+        object_cache: false,
         redis_db,
         php_version: php_version.clone(),
         pool_mode: pool_mode.clone(),
@@ -721,24 +721,7 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         }
 
         // Install & activate Redis Object Cache on every WP site
-        let _ = run_as_user(
-            user_for_wp,
-            &env,
-            "wp",
-            &[
-                "plugin",
-                "install",
-                "redis-cache",
-                "--activate",
-                &format!("--path={webroot}"),
-            ],
-        );
-        let _ = run_as_user(
-            user_for_wp,
-            &env,
-            "wp",
-            &["redis", "enable", &format!("--path={webroot}")],
-        );
+        install_and_enable_redis_cache(&db, &mut inserted, user_for_wp, &env)?;
 
         if cache_type == "wpfc" {
             install_purge_worker(&flags.domain, &webroot, user_for_wp)?;
@@ -2896,6 +2879,27 @@ fn flush_redis_db(site: &SiteRecord) {
             ])
             .output();
     }
+}
+
+fn install_and_enable_redis_cache(
+    db: &StateDb,
+    site: &mut SiteRecord,
+    user: &str,
+    env: &[(&str, &str)],
+) -> Result<()> {
+    let path_flag = format!("--path={}", site.webroot);
+    retry_on_transient(|| {
+        run_as_user(
+            user,
+            env,
+            "wp",
+            &["plugin", "install", "redis-cache", "--activate", &path_flag],
+        )
+    })?;
+    run_as_user(user, env, "wp", &["redis", "enable", &path_flag])?;
+    site.object_cache = true;
+    db.update_site(site)?;
+    Ok(())
 }
 
 fn flush_site_object_cache(

@@ -5,6 +5,7 @@ All notable changes to `awxops` are documented in this file.
 ## [Unreleased]
 
 ### What Changed
+- **`awxops site delete` now requires confirmation** (breaking change for non-interactive scripts): It lists what will be removed—including `/var/www/<domain>/backups`, files, database, Redis DB, and site user—and prompts `[y/N]`. Pass `--yes` or `--no-prompt` to skip the prompt; running non-interactively (or with `--json`) without either flag now exits `2`.
 - **`[general].timezone` is applied on `stack install` and `sync`**: The default is `Asia/Kolkata`. The OS timezone is set with `timedatectl` (or `/etc/localtime` if that command is missing), and PHP gets `date.timezone` for FPM and CLI. Invalid names exit `2`. After editing the timezone in `/etc/awxops/config.toml`, run `sudo awxops sync`. Existing servers keep the timezone already written in `config.toml`.
 - **CLI actions are written to `/var/log/awxops/awxops.log`**: Each command appends one line with the exit code. Passwords from `--pass`, `--dbpass`, `--password`, `--admin_password`, and `secure --auth` are redacted. `awxops log show` with no flags reads this file.
 

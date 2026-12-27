@@ -1016,6 +1016,76 @@ fn annotate_post_delete_rebalance_err(domain: &str, err: AwxError) -> AwxError {
     }
 }
 
+fn format_delete_summary(site: &SiteRecord, remove_files: bool, remove_db: bool) -> Vec<String> {
+    let mut items = vec![format!(
+        "Nginx vhost (/etc/nginx/sites-available/{}, sites-enabled/{})",
+        site.domain, site.domain
+    )];
+    if let Some(ref pv) = site.php_version {
+        if site.pool_mode == "isolated" {
+            items.push(format!(
+                "PHP-FPM pool (/etc/php/{pv}/fpm/pool.d/{}.conf)",
+                site.slug
+            ));
+        }
+    }
+    if remove_files {
+        items.push(format!(
+            "Site files and local backups (/var/www/{}, including /var/www/{}/backups)",
+            site.domain, site.domain
+        ));
+    }
+    if remove_db {
+        if let (Some(ref dn), Some(ref du)) = (&site.db_name, &site.db_user) {
+            items.push(format!("Database '{dn}' and DB user '{du}'"));
+        }
+        items.push(format!(
+            "DB credentials (/etc/awxops/secrets/{}.toml)",
+            site.slug
+        ));
+    }
+    if let Some(rdb) = site.redis_db {
+        items.push(format!("Redis DB {rdb} (FLUSHDB)"));
+    }
+    if site.pool_mode == "isolated" {
+        if let Some(ref user) = site.linux_user {
+            if user != "www-data" {
+                items.push(format!("Linux user '{user}'"));
+            }
+        }
+    }
+    items
+}
+
+fn check_delete_confirmation(
+    site: &SiteRecord,
+    remove_files: bool,
+    remove_db: bool,
+    skip_prompt: bool,
+    is_tty: bool,
+    read_answer: impl FnOnce() -> Result<String>,
+) -> Result<bool> {
+    if skip_prompt {
+        return Ok(true);
+    }
+    if !is_tty {
+        return Err(AwxError::InvalidArgs(format!(
+            "Refusing to delete '{}' non-interactively without --yes or --no-prompt.",
+            site.domain
+        )));
+    }
+    let items = format_delete_summary(site, remove_files, remove_db);
+    eprintln!("This will permanently delete site '{}':", site.domain);
+    for item in items {
+        eprintln!("  - {item}");
+    }
+    eprint!("Proceed? [y/N]: ");
+    let _ = io::stderr().flush();
+    let answer = read_answer()?;
+    let trimmed = answer.trim().to_ascii_lowercase();
+    Ok(matches!(trimmed.as_str(), "y" | "yes"))
+}
+
 fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     if !global.dry_run {
         require_root()?;
@@ -1042,6 +1112,27 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
 
     if global.dry_run {
         out.print_dry_run(&tx.dry_run_steps());
+        return Ok(());
+    }
+
+    let skip_prompt = flags.no_prompt || global.yes;
+    let is_tty = !global.json && io::stdin().is_terminal();
+    let confirmed = check_delete_confirmation(
+        &site,
+        remove_files,
+        remove_db,
+        skip_prompt,
+        is_tty,
+        || {
+            let mut line = String::new();
+            io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| AwxError::Runtime(format!("Failed reading stdin: {e}")))?;
+            Ok(line)
+        },
+    )?;
+    if !confirmed {
+        out.info(format!("Aborted deleting site {}.", site.domain));
         return Ok(());
     }
 
@@ -4036,5 +4127,60 @@ mod tests {
         assert!(!f_shop.exists());
         assert!(!f_www.exists());
         assert!(f_myshop.exists());
+    }
+
+    #[test]
+    fn test_site_delete_confirmation_and_summary() {
+        let site = SiteRecord {
+            id: 1,
+            domain: "victim.com".to_string(),
+            slug: "victim_com".to_string(),
+            site_type: "wp".to_string(),
+            cache_type: "wpfc".to_string(),
+            cache_valid_200: None,
+            cache_valid_other: None,
+            object_cache: true,
+            redis_db: Some(2),
+            php_version: Some("8.4".to_string()),
+            pool_mode: "isolated".to_string(),
+            pm_mode: "ondemand".to_string(),
+            pm_max_children: Some(4),
+            woo_profile: false,
+            linux_user: Some("awx_victim_com".to_string()),
+            webroot: "/var/www/victim.com/htdocs".to_string(),
+            db_name: Some("wp_victim".to_string()),
+            db_user: Some("wp_victim".to_string()),
+            db_host: Some("localhost".to_string()),
+            ssl_enabled: false,
+            ssl_provider: None,
+            ssl_client: None,
+            dns_provider: None,
+            ssl_expires_at: None,
+            hsts_enabled: false,
+            xmlrpc_enabled: false,
+            wp_admin_auth: false,
+            is_enabled: true,
+            proxy_target: None,
+            alias_target: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let summary = format_delete_summary(&site, true, true);
+        assert!(summary.iter().any(|s| s.contains("/var/www/victim.com/backups")));
+        assert!(summary.iter().any(|s| s.contains("Database 'wp_victim'")));
+
+        // --yes / --no-prompt skips prompt even without a TTY
+        assert!(check_delete_confirmation(&site, true, true, true, false, || Ok("n".into())).unwrap());
+
+        // Non-TTY without --yes/--no-prompt returns exit code 2
+        let err = check_delete_confirmation(&site, true, true, false, false, || Ok("y".into()))
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("--no-prompt"));
+
+        // TTY honors y/yes and aborts on anything else
+        assert!(check_delete_confirmation(&site, true, true, false, true, || Ok("y\n".into())).unwrap());
+        assert!(!check_delete_confirmation(&site, true, true, false, true, || Ok("\n".into())).unwrap());
     }
 }

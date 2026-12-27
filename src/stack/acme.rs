@@ -120,7 +120,20 @@ pub fn renew_certificates(
             continue;
         }
         let cp = cert_path(&site.domain);
-        let should_renew = force || needs_renewal(&cp, cfg.ssl.renew_before_days);
+        let is_native = site.ssl_client.as_deref() != Some("acme_sh");
+        let (should_renew, reason) = if force {
+            (true, "force")
+        } else {
+            let ari = if is_native && !global.dry_run {
+                run_async(async { Ok(fetch_ari_window(&cp, &cfg).await) })
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            decide_renewal(&cp, cfg.ssl.renew_before_days, Utc::now(), ari.as_ref())
+        };
+        tracing::debug!(domain = %site.domain, is_native, should_renew, reason, "SSL renewal decision");
         if !should_renew {
             continue;
         }
@@ -207,16 +220,130 @@ fn key_path(domain: &str) -> PathBuf {
     PathBuf::from(format!("/etc/awxops/ssl/{domain}/key.pem"))
 }
 
-fn needs_renewal(cert: &Path, renew_before_days: u32) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AriWindow {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+}
+
+fn base64url_encode_nopad(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Build the RFC 9773 ARI CertID (`base64url(AKI).base64url(serial)`) from a PEM certificate chain.
+fn build_ari_cert_id(pem_bytes: &[u8]) -> Option<String> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(pem_bytes).ok()?;
+    let (_, parsed) = X509Certificate::from_der(&pem.contents).ok()?;
+    let aki = parsed.iter_extensions().find_map(|ext| match ext.parsed_extension() {
+        ParsedExtension::AuthorityKeyIdentifier(aki) => {
+            aki.key_identifier.as_ref().map(|ki| ki.0)
+        }
+        _ => None,
+    })?;
+    if aki.is_empty() {
+        return None;
+    }
+    let serial = parsed.raw_serial();
+    if serial.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}.{}",
+        base64url_encode_nopad(aki),
+        base64url_encode_nopad(serial)
+    ))
+}
+
+fn parse_ari_window(json_body: &str) -> Option<AriWindow> {
+    let v: serde_json::Value = serde_json::from_str(json_body).ok()?;
+    let window = v.get("suggestedWindow")?;
+    let start_s = window.get("start")?.as_str()?;
+    let end_s = window.get("end")?.as_str()?;
+    let start = DateTime::parse_from_rfc3339(start_s)
+        .ok()?
+        .with_timezone(&Utc);
+    let end = DateTime::parse_from_rfc3339(end_s)
+        .ok()?
+        .with_timezone(&Utc);
+    if end < start {
+        return None;
+    }
+    Some(AriWindow { start, end })
+}
+
+async fn fetch_ari_window(cert: &Path, cfg: &AwxConfig) -> Option<AriWindow> {
+    let pem_bytes = fs::read(cert).ok()?;
+    let cert_id = build_ari_cert_id(&pem_bytes)?;
+    let directory_url = if cfg.ssl.ca == "letsencrypt_staging" {
+        LetsEncrypt::Staging.url()
+    } else {
+        LetsEncrypt::Production.url()
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let dir_resp = client.get(directory_url).send().await.ok()?;
+    if !dir_resp.status().is_success() {
+        return None;
+    }
+    let dir_json: serde_json::Value = dir_resp.json().await.ok()?;
+    let renewal_info_url = dir_json
+        .get("renewalInfo")?
+        .as_str()?
+        .trim_end_matches('/');
+    let ari_url = format!("{renewal_info_url}/{cert_id}");
+    let ari_resp = client.get(&ari_url).send().await.ok()?;
+    if !ari_resp.status().is_success() {
+        return None;
+    }
+    let body = ari_resp.text().await.ok()?;
+    parse_ari_window(&body)
+}
+
+fn needs_renewal_by_days(cert: &Path, renew_before_days: u32, now: DateTime<Utc>) -> bool {
     let Some(exp_str) = read_cert_expiry(cert) else {
         return true;
     };
     let Ok(exp) = DateTime::parse_from_rfc3339(&exp_str) else {
         return true;
     };
-    let now = Utc::now();
     let remaining = exp.with_timezone(&Utc) - now;
     remaining.num_days() <= (renew_before_days as i64)
+}
+
+fn decide_renewal(
+    cert: &Path,
+    renew_before_days: u32,
+    now: DateTime<Utc>,
+    ari_window: Option<&AriWindow>,
+) -> (bool, &'static str) {
+    if let Some(win) = ari_window {
+        if now >= win.start {
+            (true, "ari_window")
+        } else {
+            (false, "outside_ari_window")
+        }
+    } else {
+        (needs_renewal_by_days(cert, renew_before_days, now), "expiry_fallback")
+    }
 }
 
 pub fn read_cert_expiry(cert: &Path) -> Option<String> {
@@ -798,5 +925,85 @@ mod tests {
             challenge_owner_and_group("www-data"),
             ("www-data", "www-data")
         );
+    }
+
+    #[test]
+    fn ari_base64url_and_window_parsing() {
+        assert_eq!(base64url_encode_nopad(b""), "");
+        assert_eq!(base64url_encode_nopad(b"f"), "Zg");
+        assert_eq!(base64url_encode_nopad(b"fo"), "Zm8");
+        assert_eq!(base64url_encode_nopad(b"foo"), "Zm9v");
+        assert_eq!(base64url_encode_nopad(&[0xfb, 0xff, 0xfe]), "-__-");
+
+        let valid = r#"{
+            "suggestedWindow": {
+                "start": "2026-12-27T10:00:00Z",
+                "end": "2026-12-29T10:00:00Z"
+            }
+        }"#;
+        let win = parse_ari_window(valid).unwrap();
+        assert_eq!(win.start.to_rfc3339(), "2026-12-27T10:00:00+00:00");
+        assert_eq!(win.end.to_rfc3339(), "2026-12-29T10:00:00+00:00");
+
+        let inverted = r#"{
+            "suggestedWindow": {
+                "start": "2026-12-29T10:00:00Z",
+                "end": "2026-12-27T10:00:00Z"
+            }
+        }"#;
+        assert!(parse_ari_window(inverted).is_none());
+        assert!(parse_ari_window("{}").is_none());
+    }
+
+    #[test]
+    fn ari_cert_id_and_renewal_decisions() {
+        // Generate a CA + leaf cert so the leaf carries an Authority Key Identifier.
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(vec!["Test CA".to_string()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut leaf_params = CertificateParams::new(vec!["example.com".to_string()]).unwrap();
+        leaf_params.use_authority_key_identifier_extension = true;
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+        let leaf_pem = leaf_cert.pem();
+
+        let cert_id = build_ari_cert_id(leaf_pem.as_bytes()).unwrap();
+        let (aki_b64, serial_b64) = cert_id.split_once('.').unwrap();
+        assert!(!aki_b64.is_empty());
+        assert!(!serial_b64.is_empty());
+        assert!(!cert_id.contains('='));
+        assert!(!cert_id.contains('+'));
+        assert!(!cert_id.contains('/'));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cp = dir.path().join("fullchain.pem");
+        fs::write(&cp, &leaf_pem).unwrap();
+
+        let win = AriWindow {
+            start: DateTime::parse_from_rfc3339("2026-12-27T10:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            end: DateTime::parse_from_rfc3339("2026-12-29T10:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        };
+        let before = DateTime::parse_from_rfc3339("2026-12-27T09:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let inside = DateTime::parse_from_rfc3339("2026-12-28T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let after = DateTime::parse_from_rfc3339("2026-12-30T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        assert_eq!(decide_renewal(&cp, 30, before, Some(&win)), (false, "outside_ari_window"));
+        assert_eq!(decide_renewal(&cp, 30, inside, Some(&win)), (true, "ari_window"));
+        assert_eq!(decide_renewal(&cp, 30, after, Some(&win)), (true, "ari_window"));
+        // Without ARI, falls back to renew_before_days check
+        let (_, reason) = decide_renewal(&cp, 30, inside, None);
+        assert_eq!(reason, "expiry_fallback");
     }
 }

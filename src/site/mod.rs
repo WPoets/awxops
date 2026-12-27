@@ -1906,6 +1906,32 @@ fn cache_file_matches_domain(path: &Path, domain: &str) -> bool {
     false
 }
 
+fn cron_wp_args(user: &str, domain: &str, webroot: &str) -> Vec<String> {
+    let tmp_dir = format!("/var/www/{domain}/tmp");
+    let wp_tmp_dir = format!("{tmp_dir}/wp");
+    let cache_dir = format!("{tmp_dir}/wp-cli");
+    vec![
+        "-u".to_string(),
+        user.to_string(),
+        "--".to_string(),
+        "env".to_string(),
+        format!("HOME={tmp_dir}"),
+        format!("TMPDIR={wp_tmp_dir}"),
+        format!("WP_CLI_CACHE_DIR={cache_dir}"),
+        "timeout".to_string(),
+        "300".to_string(),
+        "nice".to_string(),
+        "-n".to_string(),
+        "15".to_string(),
+        "wp".to_string(),
+        "cron".to_string(),
+        "event".to_string(),
+        "run".to_string(),
+        "--due-now".to_string(),
+        format!("--path={webroot}"),
+    ]
+}
+
 pub fn handle_cron(args: CronArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     match args.command {
         CronSubcommand::Run { domain } => {
@@ -1939,29 +1965,8 @@ pub fn handle_cron(args: CronArgs, global: &GlobalOpts, out: &mut OutputContext)
                     ran.push(site.domain.clone());
                     continue;
                 }
-                let tmp_dir = format!("/var/www/{}/tmp", site.domain);
-                let cache_dir = format!("{tmp_dir}/wp-cli");
-                let res = Command::new("runuser")
-                    .args([
-                        "-u",
-                        user,
-                        "--",
-                        "env",
-                        &format!("HOME={tmp_dir}"),
-                        &format!("WP_CLI_CACHE_DIR={cache_dir}"),
-                        "timeout",
-                        "300",
-                        "nice",
-                        "-n",
-                        "15",
-                        "wp",
-                        "cron",
-                        "event",
-                        "run",
-                        "--due-now",
-                        &format!("--path={}", site.webroot),
-                    ])
-                    .output();
+                let args = cron_wp_args(user, &site.domain, &site.webroot);
+                let res = Command::new("runuser").args(&args).output();
                 match res {
                     Ok(o) if o.status.success() => ran.push(site.domain.clone()),
                     Ok(o) => {
@@ -3866,5 +3871,14 @@ mod tests {
         .unwrap_err();
         assert_eq!(perm_attempts, 1);
         assert!(err.to_string().contains("plugin not found"));
+    }
+
+    #[test]
+    fn test_cron_wp_args_sets_tmpdir() {
+        let args = cron_wp_args("awx_ex", "example.com", "/var/www/example.com/htdocs");
+        assert!(args.contains(&"HOME=/var/www/example.com/tmp".to_string()));
+        assert!(args.contains(&"TMPDIR=/var/www/example.com/tmp/wp".to_string()));
+        assert!(args.contains(&"WP_CLI_CACHE_DIR=/var/www/example.com/tmp/wp-cli".to_string()));
+        assert!(args.contains(&"--path=/var/www/example.com/htdocs".to_string()));
     }
 }

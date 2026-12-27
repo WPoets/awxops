@@ -579,7 +579,7 @@ Visitor-triggered `wp-cron.php` causes unexpected PHP-FPM worker spikes and inte
 Every `5m`, `awxops-wpcron.timer` starts `awxops-wpcron.service`, which runs `awxops cron run`. That command works through the active WordPress sites one at a time, so PHP spawns never pile up. For each site it drops to the site's own user before calling WP-CLI:
 
 ```bash
-runuser -u awx_<slug> -- env HOME=/var/www/<domain>/tmp WP_CLI_CACHE_DIR=/var/www/<domain>/tmp/wp-cli \
+runuser -u awx_<slug> -- env HOME=/var/www/<domain>/tmp TMPDIR=/var/www/<domain>/tmp/wp WP_CLI_CACHE_DIR=/var/www/<domain>/tmp/wp-cli \
   timeout 300 nice -n 15 wp cron event run --due-now --path=/var/www/<domain>/htdocs
 ```
 

@@ -1175,7 +1175,7 @@ pub fn stage_redis_config(
 #[derive(Debug, Default, Clone)]
 pub struct PoolAllocationPlan {
     pub isolated: Vec<(String, u32)>,
-    pub shared_max: Option<u32>,
+    pub shared: Vec<(String, u32)>,
 }
 
 impl PoolAllocationPlan {
@@ -1186,8 +1186,15 @@ impl PoolAllocationPlan {
                 db.update_site(&site)?;
             }
         }
-        if let Some(shared_max) = self.shared_max {
-            db.set_meta("shared_pool_max_children", &shared_max.to_string())?;
+        if !self.shared.is_empty() {
+            let total: u32 = self.shared.iter().map(|(_, n)| *n).sum();
+            db.set_meta("shared_pool_max_children", &total.to_string())?;
+            for (ver, max_children) in &self.shared {
+                db.set_meta(
+                    &format!("shared_pool_max_children_{ver}"),
+                    &max_children.to_string(),
+                )?;
+            }
         }
         Ok(())
     }
@@ -1204,12 +1211,21 @@ pub fn rebalance_php_pools_into_tx(
         .iter()
         .filter(|s| s.php_version.is_some() && s.pool_mode == "isolated" && s.is_enabled)
         .collect();
-    let shared_sites: Vec<&crate::db::SiteRecord> = sites
+    let mut shared_by_version: std::collections::BTreeMap<String, Vec<&crate::db::SiteRecord>> =
+        std::collections::BTreeMap::new();
+    for site in sites
         .iter()
         .filter(|s| s.php_version.is_some() && s.pool_mode == "shared" && s.is_enabled)
-        .collect();
+    {
+        let ver = site
+            .php_version
+            .as_deref()
+            .unwrap_or(&cfg.php.default_version)
+            .to_string();
+        shared_by_version.entry(ver).or_default().push(site);
+    }
 
-    let participants = isolated_sites.len() + usize::from(!shared_sites.is_empty());
+    let participants = isolated_sites.len() + shared_by_version.len();
     if participants == 0 {
         return Ok(PoolAllocationPlan::default());
     }
@@ -1251,15 +1267,15 @@ pub fn rebalance_php_pools_into_tx(
         plan.isolated.push((site.domain.clone(), max_children));
     }
 
-    if !shared_sites.is_empty() {
-        let shared_max = *allocs.last().unwrap_or(&2);
-        plan.shared_max = Some(shared_max);
-        let php_ver = &cfg.php.default_version;
-        let woo_any = shared_sites.iter().any(|s| s.woo_profile);
+    let base_idx = isolated_sites.len();
+    for (offset, (php_ver, group)) in shared_by_version.iter().enumerate() {
+        let shared_max = allocs[base_idx + offset];
+        plan.shared.push((php_ver.clone(), shared_max));
+        let woo_any = group.iter().any(|s| s.woo_profile);
         let pool_conf = PhpPoolTemplate {
             pool_slug: "shared".to_string(),
             site_user: "www-data".to_string(),
-            php_version: php_ver.to_string(),
+            php_version: php_ver.clone(),
             pm_mode: computed.php_default_pm.clone(),
             pm_max_children: shared_max,
             pm_start_servers: 1,
@@ -1277,7 +1293,7 @@ pub fn rebalance_php_pools_into_tx(
             pool_conf,
             0o644,
         );
-        tx.add_validator(ValidationTarget::PhpFpm(php_ver.to_string()));
+        tx.add_validator(ValidationTarget::PhpFpm(php_ver.clone()));
         tx.add_reload(format!("php{php_ver}-fpm.service"), false);
     }
 
@@ -1802,5 +1818,79 @@ mod tests {
             db.get_meta("shared_pool_max_children").unwrap().as_deref(),
             Some("3")
         );
+    }
+
+    #[test]
+    fn shared_pool_written_per_php_version() {
+        let mut cfg = AwxConfig::default();
+        cfg.php.default_version = "8.4".to_string();
+        let hw = crate::config::profile::HardwareInfo {
+            total_ram_mb: 1024,
+            cpu_cores: 1,
+            storage_kind: crate::config::profile::StorageKind::Ssd,
+            page_size_bytes: 4096,
+            arch: "x86_64".to_string(),
+            has_zram: true,
+        };
+        let computed = compute_profile(
+            &hw,
+            &ScalingOptions {
+                php_versions: 2,
+                ..Default::default()
+            },
+        );
+        let mk_shared = |id: i64, domain: &str, ver: &str| crate::db::SiteRecord {
+            id,
+            domain: domain.to_string(),
+            slug: domain.replace('.', "_"),
+            site_type: "wp".to_string(),
+            cache_type: "wpfc".to_string(),
+            cache_valid_200: None,
+            cache_valid_other: None,
+            object_cache: true,
+            redis_db: Some(id - 1),
+            php_version: Some(ver.to_string()),
+            pool_mode: "shared".to_string(),
+            pm_mode: "ondemand".to_string(),
+            pm_max_children: None,
+            woo_profile: false,
+            linux_user: Some("www-data".to_string()),
+            webroot: format!("/var/www/{domain}/htdocs"),
+            db_name: Some("wp".to_string()),
+            db_user: Some("wp".to_string()),
+            db_host: Some("localhost".to_string()),
+            ssl_enabled: false,
+            ssl_provider: None,
+            ssl_client: None,
+            dns_provider: None,
+            ssl_expires_at: None,
+            hsts_enabled: false,
+            xmlrpc_enabled: false,
+            wp_admin_auth: false,
+            is_enabled: true,
+            proxy_target: None,
+            alias_target: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let sites = vec![mk_shared(1, "a.com", "8.3"), mk_shared(2, "b.com", "8.5")];
+        let mut tx = ConfigTransaction::default_new();
+        let plan = rebalance_php_pools_into_tx(&mut tx, &sites, &computed, &cfg, false).unwrap();
+        let paths: Vec<String> = tx
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::util::tx::StagedOp::Write { path, .. } => {
+                    Some(path.display().to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(paths.contains(&"/etc/php/8.3/fpm/pool.d/shared.conf".to_string()));
+        assert!(paths.contains(&"/etc/php/8.5/fpm/pool.d/shared.conf".to_string()));
+        assert!(!paths.contains(&"/etc/php/8.4/fpm/pool.d/shared.conf".to_string()));
+        assert_eq!(plan.shared.len(), 2);
+        assert_eq!(plan.shared[0].0, "8.3");
+        assert_eq!(plan.shared[1].0, "8.5");
     }
 }

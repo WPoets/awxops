@@ -503,9 +503,8 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     );
     tx.add_validator(ValidationTarget::Nginx);
     tx.add_reload("nginx.service", false);
-    rebalance_php_pools_into_tx(
+    let pool_plan = rebalance_php_pools_into_tx(
         &mut tx,
-        &db,
         &all_sites_for_budget,
         &computed,
         &cfg,
@@ -601,6 +600,10 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     })?;
 
     tx.commit()?;
+    pool_plan.apply(&db)?;
+    if let Some((_, max_c)) = pool_plan.isolated.iter().find(|(d, _)| d == &inserted.domain) {
+        inserted.pm_max_children = Some(*max_c as i64);
+    }
 
     // 4. Install WordPress via WP-CLI as the site's own user (never --allow-root)
     let mut wp_admin_user = None;
@@ -936,7 +939,8 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             ..Default::default()
         },
     );
-    rebalance_php_pools_into_tx(&mut tx, &db, &all_sites, &computed, &cfg, flags.force)?;
+    let pool_plan =
+        rebalance_php_pools_into_tx(&mut tx, &all_sites, &computed, &cfg, flags.force)?;
 
     if global.dry_run {
         let mut steps = tx.dry_run_steps();
@@ -959,6 +963,7 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
 
     tx.commit()?;
     db.update_site(&site)?;
+    pool_plan.apply(&db)?;
 
     let is_wp = matches!(site.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain");
     if is_wp && flags.letsencrypt.is_some() {
@@ -1078,10 +1083,13 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
     let computed = compute_profile(&hw, &ScalingOptions::default());
     let mut reb_tx = ConfigTransaction::default_new();
-    rebalance_php_pools_into_tx(&mut reb_tx, &db, &remaining, &computed, &cfg, true)
+    let pool_plan = rebalance_php_pools_into_tx(&mut reb_tx, &remaining, &computed, &cfg, true)
         .map_err(|e| annotate_post_delete_rebalance_err(&site.domain, e))?;
     reb_tx
         .commit()
+        .map_err(|e| annotate_post_delete_rebalance_err(&site.domain, e))?;
+    pool_plan
+        .apply(&db)
         .map_err(|e| annotate_post_delete_rebalance_err(&site.domain, e))?;
 
     if Path::new("/etc/fail2ban").exists() {
@@ -2125,7 +2133,7 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
             tx.write_file(path, text, 0o644);
         }
     }
-    rebalance_php_pools_into_tx(&mut tx, &db, &sites, &computed, &cfg, true)?;
+    let pool_plan = rebalance_php_pools_into_tx(&mut tx, &sites, &computed, &cfg, true)?;
 
     if global.dry_run {
         let mut steps = tx.dry_run_steps();
@@ -2142,6 +2150,7 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
         return Ok(());
     }
     tx.commit()?;
+    pool_plan.apply(&db)?;
     crate::os::timezone::apply_timezone(&timezone)?;
     give_nginx_htpasswd_access()?;
     if manages_fail2ban && is_active("fail2ban.service") {

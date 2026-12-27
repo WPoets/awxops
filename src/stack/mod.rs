@@ -126,9 +126,11 @@ pub fn handle_tune(tune: TuneArgs, global: &GlobalOpts, out: &mut OutputContext)
     stage_all_service_configs(&mut tx, &computed, &cfg, &php_ver)?;
 
     // Rebalance existing PHP pools from the new global budget
-    if !sites.is_empty() {
-        rebalance_php_pools_into_tx(&mut tx, &db, &sites, &computed, &cfg, false)?;
-    }
+    let pool_plan = if !sites.is_empty() {
+        rebalance_php_pools_into_tx(&mut tx, &sites, &computed, &cfg, false)?
+    } else {
+        PoolAllocationPlan::default()
+    };
 
     if global.dry_run || !tune.apply {
         if global.dry_run {
@@ -172,6 +174,7 @@ pub fn handle_tune(tune: TuneArgs, global: &GlobalOpts, out: &mut OutputContext)
         ensure_nginx_tmpfs_mount(&computed)?;
     }
     tx.commit()?;
+    pool_plan.apply(&db)?;
 
     if global.json {
         out.print_json_ok(&serde_json::json!({
@@ -495,14 +498,18 @@ fn install_stack(
         live_tx.remove_file("/etc/nginx/conf.d/default.conf");
         live_tx.remove_file("/etc/nginx/sites-enabled/default");
     }
+    let mut pool_plan = PoolAllocationPlan::default();
     if want_php {
         stage_php_configs(&mut live_tx, &computed, &cfg, &php_ver)?;
         live_tx.remove_file(format!("/etc/php/{php_ver}/fpm/pool.d/www.conf"));
         if !full_install {
             let sites = db.list_sites().unwrap_or_default();
             if !sites.is_empty() {
-                let _ =
-                    rebalance_php_pools_into_tx(&mut live_tx, &db, &sites, &computed, &cfg, true);
+                if let Ok(plan) =
+                    rebalance_php_pools_into_tx(&mut live_tx, &sites, &computed, &cfg, true)
+                {
+                    pool_plan = plan;
+                }
             }
         }
     }
@@ -518,6 +525,7 @@ fn install_stack(
             let _ = crate::os::systemd::run_systemctl(&["enable", &reload.unit]);
         }
         live_tx.commit()?;
+        let _ = pool_plan.apply(&db);
     }
 
     crate::os::timezone::apply_timezone(&timezone)?;
@@ -1160,14 +1168,34 @@ pub fn stage_redis_config(
     Ok(())
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct PoolAllocationPlan {
+    pub isolated: Vec<(String, u32)>,
+    pub shared_max: Option<u32>,
+}
+
+impl PoolAllocationPlan {
+    pub fn apply(&self, db: &StateDb) -> Result<()> {
+        for (domain, max_children) in &self.isolated {
+            if let Some(mut site) = db.get_site(domain)? {
+                site.pm_max_children = Some(*max_children as i64);
+                db.update_site(&site)?;
+            }
+        }
+        if let Some(shared_max) = self.shared_max {
+            db.set_meta("shared_pool_max_children", &shared_max.to_string())?;
+        }
+        Ok(())
+    }
+}
+
 pub fn rebalance_php_pools_into_tx(
     tx: &mut ConfigTransaction,
-    db: &StateDb,
     sites: &[crate::db::SiteRecord],
     computed: &ComputedProfile,
     cfg: &AwxConfig,
     force: bool,
-) -> Result<()> {
+) -> Result<PoolAllocationPlan> {
     let isolated_sites: Vec<&crate::db::SiteRecord> = sites
         .iter()
         .filter(|s| s.php_version.is_some() && s.pool_mode == "isolated" && s.is_enabled)
@@ -1179,10 +1207,11 @@ pub fn rebalance_php_pools_into_tx(
 
     let participants = isolated_sites.len() + usize::from(!shared_sites.is_empty());
     if participants == 0 {
-        return Ok(());
+        return Ok(PoolAllocationPlan::default());
     }
 
     let allocs = allocate_php_worker_budget(computed.php_global_max_children, participants, force)?;
+    let mut plan = PoolAllocationPlan::default();
 
     for (idx, site) in isolated_sites.iter().enumerate() {
         let max_children = allocs[idx];
@@ -1215,14 +1244,12 @@ pub fn rebalance_php_pools_into_tx(
         tx.add_validator(ValidationTarget::PhpFpm(php_ver.to_string()));
         tx.add_reload(format!("php{php_ver}-fpm.service"), false);
 
-        let mut updated = (*site).clone();
-        updated.pm_max_children = Some(max_children as i64);
-        let _ = db.update_site(&updated);
+        plan.isolated.push((site.domain.clone(), max_children));
     }
 
     if !shared_sites.is_empty() {
         let shared_max = *allocs.last().unwrap_or(&2);
-        let _ = db.set_meta("shared_pool_max_children", &shared_max.to_string());
+        plan.shared_max = Some(shared_max);
         let php_ver = &cfg.php.default_version;
         let woo_any = shared_sites.iter().any(|s| s.woo_profile);
         let pool_conf = PhpPoolTemplate {
@@ -1250,7 +1277,7 @@ pub fn rebalance_php_pools_into_tx(
         tx.add_reload(format!("php{php_ver}-fpm.service"), false);
     }
 
-    Ok(())
+    Ok(plan)
 }
 
 fn ensure_redis_include() -> Result<()> {
@@ -1672,5 +1699,104 @@ mod tests {
         assert!(p85.contains(&"php8.5-fpm".to_string()));
         assert!(p85.contains(&"php8.5-redis".to_string()));
         assert!(!p85.contains(&"php8.5-opcache".to_string()));
+    }
+
+    #[test]
+    fn rebalance_does_not_mutate_db_until_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&dir.path().join("state.db")).unwrap();
+        let iso = db
+            .insert_site(&crate::db::NewSite {
+                domain: "iso.com".to_string(),
+                slug: "iso_com".to_string(),
+                site_type: "wp".to_string(),
+                cache_type: "wpfc".to_string(),
+                cache_valid_200: None,
+                cache_valid_other: None,
+                object_cache: true,
+                redis_db: Some(0),
+                php_version: Some("8.4".to_string()),
+                pool_mode: "isolated".to_string(),
+                pm_mode: "ondemand".to_string(),
+                pm_max_children: Some(1),
+                woo_profile: false,
+                linux_user: Some("awx_iso_com".to_string()),
+                webroot: "/var/www/iso.com/htdocs".to_string(),
+                db_name: Some("wp_iso".to_string()),
+                db_user: Some("wp_iso".to_string()),
+                db_host: Some("localhost".to_string()),
+                ssl_enabled: false,
+                ssl_provider: None,
+                ssl_client: None,
+                dns_provider: None,
+                ssl_expires_at: None,
+                hsts_enabled: false,
+                xmlrpc_enabled: false,
+                wp_admin_auth: false,
+                is_enabled: true,
+                proxy_target: None,
+                alias_target: None,
+            })
+            .unwrap();
+        let shared = db
+            .insert_site(&crate::db::NewSite {
+                domain: "shared.com".to_string(),
+                slug: "shared_com".to_string(),
+                site_type: "wp".to_string(),
+                cache_type: "wpfc".to_string(),
+                cache_valid_200: None,
+                cache_valid_other: None,
+                object_cache: true,
+                redis_db: Some(1),
+                php_version: Some("8.4".to_string()),
+                pool_mode: "shared".to_string(),
+                pm_mode: "ondemand".to_string(),
+                pm_max_children: None,
+                woo_profile: false,
+                linux_user: Some("www-data".to_string()),
+                webroot: "/var/www/shared.com/htdocs".to_string(),
+                db_name: Some("wp_shared".to_string()),
+                db_user: Some("wp_shared".to_string()),
+                db_host: Some("localhost".to_string()),
+                ssl_enabled: false,
+                ssl_provider: None,
+                ssl_client: None,
+                dns_provider: None,
+                ssl_expires_at: None,
+                hsts_enabled: false,
+                xmlrpc_enabled: false,
+                wp_admin_auth: false,
+                is_enabled: true,
+                proxy_target: None,
+                alias_target: None,
+            })
+            .unwrap();
+
+        let cfg = AwxConfig::default();
+        let hw = crate::config::profile::HardwareInfo {
+            total_ram_mb: 1024,
+            cpu_cores: 1,
+            storage_kind: crate::config::profile::StorageKind::Ssd,
+            page_size_bytes: 4096,
+            arch: "x86_64".to_string(),
+            has_zram: true,
+        };
+        let computed = compute_profile(&hw, &ScalingOptions::default());
+        let mut tx = ConfigTransaction::default_new();
+        let plan =
+            rebalance_php_pools_into_tx(&mut tx, &[iso.clone(), shared], &computed, &cfg, false)
+                .unwrap();
+
+        // Dry-run / pre-commit: DB must be unchanged.
+        assert_eq!(db.get_site("iso.com").unwrap().unwrap().pm_max_children, Some(1));
+        assert_eq!(db.get_meta("shared_pool_max_children").unwrap(), None);
+
+        // After commit + apply: DB reflects allocated values (7 split across 2 pools = 4, 3).
+        plan.apply(&db).unwrap();
+        assert_eq!(db.get_site("iso.com").unwrap().unwrap().pm_max_children, Some(4));
+        assert_eq!(
+            db.get_meta("shared_pool_max_children").unwrap().as_deref(),
+            Some("3")
+        );
     }
 }

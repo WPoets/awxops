@@ -180,7 +180,7 @@ awxops secure [FLAGS]
 
 ### 2.5 `awxops maintenance`, `info`, `log`, `sync`, `db`, `ssl`, `cron`, `monitor`, `backup`
 All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` convention:
-- `awxops maintenance [--security-only] [--sync-repos]`: Safe non-interactive `apt update && apt dist-upgrade` (`--force-confold`), `autoremove`, `autoclean`, plus auto-purge old logs; `--sync-repos` refreshes upstream Nginx/PHP/MariaDB/Redis APT GPG keys and source lists (`amd64` & `arm64`).
+- `awxops maintenance [--security-only] [--sync-repos]`: Snapshots managed configs (`/etc/awxops`, `/etc/nginx`, `/etc/php`, `/etc/mysql`, `/etc/redis`) to `/var/backups/awxops/pre-upgrade-<timestamp>.tar.zst` (mode `0600`), then runs safe non-interactive `apt update && apt dist-upgrade` (`--force-confold`), `autoremove`, and `autoclean` (log rotation/purging is handled by the installed logrotate rules); `--sync-repos` refreshes upstream Nginx/PHP/MariaDB/Redis APT GPG keys and source lists (`amd64` & `arm64`).
 - `awxops info [--nginx] [--php] [--mysql] [--redis] [--ram] [--arch] [--json]`: Snapshot of architecture (`amd64`/`arm64`), page size, versions, RAM usage per service, PHP limits, InnoDB pool, cache hit stats.
 - `awxops log show [<domain>] [--nginx] [--php] [--mysql] [--error] [--access] [--lines=100] [--follow]`: Tail or inspect logs cleanly. With no domain or service flags, shows `/var/log/awxops/awxops.log` (CLI action audit log; passwords are redacted).
 - `awxops sync`: Synchronize SQLite site/SSL state with Nginx vhosts and issued certificates (WordOps `wo sync` parity), refresh the shared Nginx files (`common/`, `snippets/`, `conf.d/`) after a self-update, and apply `[general].timezone` to the OS and PHP.

@@ -94,6 +94,28 @@ fn site_create_and_update_reject_cache_storage_flag() {
 }
 
 #[test]
+fn dry_run_maintenance_lists_config_backup_before_upgrade() {
+    let out = awxops()
+        .args(["maintenance", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let plan = v["data"]["plan"].as_array().unwrap();
+    assert!(plan.len() >= 2);
+    assert!(plan[0]["command"]
+        .as_str()
+        .is_some_and(|c| c.contains("/var/backups/awxops/pre-upgrade-")));
+    assert!(plan[1]["command"]
+        .as_str()
+        .is_some_and(|c| c.contains("apt-get dist-upgrade")));
+}
+
+#[test]
 fn dry_run_wp_site_create_lists_permalink_rewrite() {
     let out = awxops()
         .args([

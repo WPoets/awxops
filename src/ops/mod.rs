@@ -83,22 +83,38 @@ pub fn handle_maintenance(
     }
 
     if global.dry_run {
-        out.print_dry_run(&[crate::util::output::PlanStep::Run {
-            command: if args.security_only {
-                "unattended-upgrade (security-only)".to_string()
-            } else {
-                "apt-get update && apt-get dist-upgrade -y && apt-get autoremove -y".to_string()
+        out.print_dry_run(&[
+            crate::util::output::PlanStep::Run {
+                command: format!(
+                    "tar --zstd -cf {CONFIG_BACKUP_DIR}/pre-upgrade-<timestamp>.tar.zst {}",
+                    MANAGED_CONFIG_DIRS.join(" ")
+                ),
             },
-        }]);
+            crate::util::output::PlanStep::Run {
+                command: if args.security_only {
+                    "unattended-upgrade (security-only)".to_string()
+                } else {
+                    "apt-get update && apt-get dist-upgrade -y && apt-get autoremove -y".to_string()
+                },
+            },
+        ]);
         return Ok(());
     }
+
+    let sources: Vec<&Path> = MANAGED_CONFIG_DIRS.iter().map(Path::new).collect();
+    let backup_path = backup_managed_configs(Path::new(CONFIG_BACKUP_DIR), &sources)?;
+    out.info(format!(
+        "Saved pre-upgrade config backup to {}",
+        backup_path.display()
+    ));
 
     apt_upgrade(args.security_only)?;
     let _ = handle_sync(global, out);
     if global.json {
         out.print_json_ok(&serde_json::json!({
             "maintenance": true,
-            "security_only": args.security_only
+            "security_only": args.security_only,
+            "config_backup": backup_path.display().to_string(),
         }));
     } else {
         out.info("System maintenance completed.");
@@ -392,6 +408,46 @@ fn restore_backup_archive(
     let _ = fs::remove_file(&sql_path);
     res?;
     Ok(true)
+}
+
+pub const CONFIG_BACKUP_DIR: &str = "/var/backups/awxops";
+pub const MANAGED_CONFIG_DIRS: &[&str] = &[
+    "/etc/awxops",
+    "/etc/nginx",
+    "/etc/php",
+    "/etc/mysql",
+    "/etc/redis",
+];
+
+fn backup_managed_configs(backup_root: &Path, sources: &[&Path]) -> Result<PathBuf> {
+    let existing: Vec<&Path> = sources.iter().copied().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
+        return Err(AwxError::NotFound(
+            "No managed config directories found to back up".to_string(),
+        ));
+    }
+    fs::create_dir_all(backup_root)?;
+    fs::set_permissions(backup_root, fs::Permissions::from_mode(0o700))?;
+
+    let archive = backup_root.join(format!(
+        "pre-upgrade-{}.tar.zst",
+        Utc::now().format("%Y%m%d-%H%M%S")
+    ));
+    let mut cmd = Command::new("tar");
+    cmd.args(["--zstd", "-cf"]).arg(&archive);
+    for src in existing {
+        cmd.arg(src);
+    }
+    let out = cmd.output()?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&archive);
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: format!("tar --zstd -cf {}", archive.display()),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o600))?;
+    Ok(archive)
 }
 
 pub fn validate_backup_dest(dest: &str) -> Result<()> {
@@ -951,5 +1007,23 @@ mod tests {
         let err = restore_backup_archive(&archive_no_sql, &dst_base, Some("wp_ex"), |_, _| Ok(()))
             .unwrap_err();
         assert!(err.to_string().contains("SQL dump missing"));
+    }
+
+    #[test]
+    fn test_backup_managed_configs() {
+        if Command::new("zstd").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let etc_awx = dir.path().join("etc-awxops");
+        let missing = dir.path().join("missing");
+        let backups = dir.path().join("backups");
+        fs::create_dir_all(&etc_awx).unwrap();
+        fs::write(etc_awx.join("config.toml"), "[general]\n").unwrap();
+
+        let archive = backup_managed_configs(&backups, &[&etc_awx, &missing]).unwrap();
+        assert!(archive.is_file());
+        let mode = fs::metadata(&archive).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

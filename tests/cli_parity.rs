@@ -54,6 +54,38 @@ fn stack_remove_redis_exits_2() {
 }
 
 #[test]
+fn independent_copy_is_checked_before_it_starts() {
+    let init = |args: &[&str]| {
+        let mut c = Command::cargo_bin("awxops").unwrap();
+        c.args(["backup", "copy", "init", "--dry-run", "--json"])
+            .args(args)
+            .args(["--kit-out=/root/kit.txt"]);
+        c.assert()
+    };
+    init(&["--from=server-bucket", "--to=copy-bucket"])
+        .success()
+        .stdout(predicate::str::contains("can only read"));
+    init(&["--from=server-bucket", "--to=/mnt/disk/copy"]).success();
+    init(&["--from=server-bucket", "--to=server-bucket"])
+        .code(2)
+        .stdout(predicate::str::contains("another place"));
+    init(&[
+        "--from=server-bucket",
+        "--to=copy-bucket",
+        "--retention=30d",
+    ])
+    .code(2);
+    Command::cargo_bin("awxops")
+        .unwrap()
+        .args(["backup", "copy", "b2-template"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "<server-bucket>-reader listBuckets,listFiles,readFiles\n",
+        ));
+}
+
+#[test]
 fn backup_create_rejects_s3_and_unknown_dest() {
     awxops()
         .args(["backup", "create", "--dest=s3", "--json"])

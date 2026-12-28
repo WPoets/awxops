@@ -1,0 +1,13 @@
+[Unit]
+Description=awxops independent copy of another server's backups
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/awxops/monitor.env
+ExecStart=/usr/local/bin/awxops backup copy run
+Nice=19
+IOSchedulingClass=idle
+OOMScoreAdjust=800
+TimeoutStartSec=48h

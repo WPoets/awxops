@@ -430,6 +430,14 @@ sudo awxops backup restore example.com --dest=b2 --target=/root/look        # on
 ```
 **If the server is lost:** install awxops and its stack on a fresh server, create a new key, then run `sudo awxops backup recover --bucket=my-bucket` with the recovery kit at hand. Point DNS at the new server, then run `sudo awxops cron resume <domain>` for each site and `sudo systemctl enable --now awxops-backup.timer`.
 
+**Protect the backups from a hacked server.** Whoever takes over the server also has the key to its bucket, and can delete every backup. Backblaze keeps deleted files for 30 days only. A second machine that you trust, such as an office server, can keep an independent copy that the server can't reach. It needs Debian or Ubuntu and the `awxops` program, but not its stack:
+```bash
+awxops backup copy b2-template                                 # 1. the keys and the bucket to create
+sudo awxops backup copy init --from=my-bucket --to=my-copy --kit-out=/root/copy-kit.txt   # 2. on the second machine
+sudo awxops backup confirm-copy                                # 3. on the server
+```
+`--to` also takes a folder, such as `/mnt/disk/backups`. On the second machine, look at the copy with `awxops backup copy status` and `list`, and unpack a site with `copy restore <domain> --target=<dir>`. Set up alerts there too: it is the one that notices when backups disappear or stop. If you need to rebuild the server from the copy, use `sudo awxops backup recover --from-copy --bucket=my-copy`.
+
 To hear about a server that is down, put the URL of a dead-man's-switch service in `AWXOPS_BACKUP_HEARTBEAT_URL` in `/etc/awxops/monitor.env`.
 
 ### 3.9 Migrating from WordOps
@@ -538,6 +546,7 @@ It is removed again from the new server and the others continue. Sites already o
 | `/etc/awxops/config.toml` | Global profile, Nginx, PHP, MariaDB, Redis, SSL, security, backup, monitor & alert settings |
 | `/etc/awxops/monitor.env` | Secrets of the alert channels and heartbeats (`0600`) |
 | `/etc/awxops/secrets/backup-b2.env`, `backup-repo.key` | Key and password of the off-site backups (`0600`) |
+| `/etc/awxops/copies/<name>/` | On a machine that copies another server's backups: settings, keys and passwords (`0700`) |
 | `/etc/awxops/ssl/<domain>/` | Issued `fullchain.pem` and `key.pem` (`0600`) |
 | `/etc/awxops/secrets/<slug>.toml` | Per-site MariaDB credentials (`0600`) |
 | `/etc/awxops/secrets/dns-<provider>.env` | DNS-01 provider API credentials (`0600`) |

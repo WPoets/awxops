@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::error::{AwxError, Result};
@@ -39,6 +40,28 @@ b2 key create --bucket <bucket> <bucket>-server listBuckets,listFiles,readFiles,
 #   sudo awxops backup init --bucket=<bucket> --kit-out=/root/awxops-recovery-kit.txt
 "#;
 
+pub const COPY_TEMPLATE: &str = r#"# Backblaze B2 settings for an independent copy of a server's backups. The copy is made by another
+# machine that you trust, never by the server itself: whoever takes over the server must not find
+# anything there that can reach the copy.
+# Apply them with the b2 command line tool (v4), on your computer.
+
+# 1. In the server's Backblaze account: a key that can only read the server's bucket
+b2 account authorize
+b2 key create --bucket <server-bucket> <server-bucket>-reader listBuckets,listFiles,readFiles
+
+# 2. In ANOTHER Backblaze account, with its own login and multi-factor authentication: the bucket
+#    for the copy and its key. Skip this if the copy goes to a disk of the trusted machine.
+b2 account authorize
+b2 bucket create <copy-bucket> allPrivate \
+  --lifecycle-rule '{"fileNamePrefix": "", "daysFromUploadingToHiding": null, "daysFromHidingToDeleting": 30, "daysFromStartingToCancelingUnfinishedLargeFiles": 7}'
+b2 key create --bucket <copy-bucket> <copy-bucket>-writer listBuckets,listFiles,readFiles,writeFiles
+
+# 3. On the trusted machine, with the repository password of the server's recovery kit at hand:
+#   sudo awxops backup copy init --from=<server-bucket> --to=<copy-bucket> --kit-out=/root/awxops-copy-kit.txt
+
+# To recover a server from the copy, make a key like the one in step 1 for <copy-bucket>.
+"#;
+
 fn failed(detail: String) -> AwxError {
     AwxError::ExternalCommandFailed {
         cmd: "Backblaze B2 API".to_string(),
@@ -46,8 +69,28 @@ fn failed(detail: String) -> AwxError {
     }
 }
 
-/// Returns what is wrong with the bucket or key. An error means that it could not be checked.
-pub fn check(bucket: &str, key_id: &str, key: &str) -> Result<Vec<String>> {
+/// What Backblaze says about a key and its bucket.
+pub struct Checked {
+    /// What is wrong with them
+    pub problems: Vec<String>,
+    pub account: String,
+    /// Address of the S3 interface
+    pub s3_url: String,
+    /// Backblaze's clock
+    pub time: Option<DateTime<Utc>>,
+}
+
+/// Check a server's own bucket and key. An error means that they could not be checked.
+pub fn check(bucket: &str, key_id: &str, key: &str) -> Result<Checked> {
+    ask(bucket, key_id, key, true)
+}
+
+/// Check a key that may only read `bucket`.
+pub fn check_reader(bucket: &str, key_id: &str, key: &str) -> Result<Checked> {
+    ask(bucket, key_id, key, false)
+}
+
+fn ask(bucket: &str, key_id: &str, key: &str, writes: bool) -> Result<Checked> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -60,9 +103,14 @@ pub fn check(bucket: &str, key_id: &str, key: &str) -> Result<Vec<String>> {
         let send = |req: reqwest::RequestBuilder| async {
             let res = req.send().await.map_err(|e| failed(e.to_string()))?;
             let status = res.status();
+            let time = res
+                .headers()
+                .get("date")
+                .and_then(|d| DateTime::parse_from_rfc2822(d.to_str().ok()?).ok())
+                .map(|d| d.to_utc());
             let body: Value = res.json().await.map_err(|e| failed(e.to_string()))?;
             if status.is_success() {
-                Ok(body)
+                Ok((body, time))
             } else {
                 Err(failed(format!(
                     "HTTP {}: {}",
@@ -71,44 +119,92 @@ pub fn check(bucket: &str, key_id: &str, key: &str) -> Result<Vec<String>> {
                 )))
             }
         };
-        let auth = send(client.get(API).basic_auth(key_id, Some(key))).await?;
+        let (auth, time) = send(client.get(API).basic_auth(key_id, Some(key))).await?;
         let api = &auth["apiInfo"]["storageApi"];
-        let mut problems = judge_key(api, bucket);
-        let (Some(url), Some(token), Some(account)) = (
-            api["apiUrl"].as_str().filter(|u| {
+        let mut problems = if writes {
+            judge_key(api, bucket)
+        } else {
+            judge_reader(api, bucket)
+        };
+        let backblaze = |name: &str| {
+            api[name].as_str().filter(|u| {
                 reqwest::Url::parse(u).is_ok_and(|u| {
                     u.scheme() == "https"
                         && u.host_str()
                             .is_some_and(|h| h.ends_with(".backblazeb2.com"))
                 })
-            }),
+            })
+        };
+        let (Some(url), Some(s3_url), Some(token), Some(account)) = (
+            backblaze("apiUrl"),
+            backblaze("s3ApiUrl"),
             auth["authorizationToken"].as_str(),
             auth["accountId"].as_str(),
         ) else {
             return Err(failed("unexpected answer".to_string()));
         };
-        let buckets = send(
-            client
-                .post(format!("{url}/b2api/v3/b2_list_buckets"))
-                .header("Authorization", token)
-                .body(
-                    serde_json::json!({ "accountId": account, "bucketName": bucket }).to_string(),
-                ),
-        )
-        .await?;
-        match buckets["buckets"].as_array().and_then(|b| b.first()) {
-            Some(b) => problems.extend(judge_bucket(b)),
-            None => problems.push(format!("the bucket {bucket} does not exist")),
+        if writes {
+            let (buckets, _) = send(
+                client
+                    .post(format!("{url}/b2api/v3/b2_list_buckets"))
+                    .header("Authorization", token)
+                    .body(
+                        serde_json::json!({ "accountId": account, "bucketName": bucket })
+                            .to_string(),
+                    ),
+            )
+            .await?;
+            match buckets["buckets"].as_array().and_then(|b| b.first()) {
+                Some(b) => problems.extend(judge_bucket(b)),
+                None => problems.push(format!("the bucket {bucket} does not exist")),
+            }
         }
-        Ok(problems)
+        Ok(Checked {
+            problems,
+            account: account.to_string(),
+            s3_url: s3_url.trim_end_matches('/').to_string(),
+            time,
+        })
     })
 }
 
-fn judge_key(api: &Value, bucket: &str) -> Vec<String> {
-    let has: Vec<&str> = api["capabilities"]
+fn capabilities(api: &Value) -> Vec<&str> {
+    api["capabilities"]
         .as_array()
         .map(|c| c.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Anything but listing and reading would let a stolen key change the backups.
+fn judge_reader(api: &Value, bucket: &str) -> Vec<String> {
+    let has = capabilities(api);
+    let mut problems = Vec::new();
+    let missing: Vec<&str> = ["listBuckets", "listFiles", "readFiles"]
+        .into_iter()
+        .filter(|c| !has.contains(c))
+        .collect();
+    if !missing.is_empty() {
+        problems.push(format!("the key lacks {}", missing.join(", ")));
+    }
+    let extra: Vec<&str> = has
+        .iter()
+        .filter(|c| !c.starts_with("list") && !c.starts_with("read"))
+        .copied()
+        .collect();
+    if !extra.is_empty() {
+        problems.push(format!(
+            "the key may only read, but it can also do this: {}",
+            extra.join(", ")
+        ));
+    }
+    if api["bucketName"].as_str() != Some(bucket) {
+        problems.push(format!("the key is not limited to the bucket {bucket}"));
+    }
+    problems
+}
+
+fn judge_key(api: &Value, bucket: &str) -> Vec<String> {
+    let has = capabilities(api);
     let mut problems = Vec::new();
     let missing: Vec<&str> = NEEDED.into_iter().filter(|c| !has.contains(c)).collect();
     if !missing.is_empty() {
@@ -182,6 +278,24 @@ mod tests {
             assert!(judge_key(&key, "b")[0].contains(power));
         }
         assert_eq!(judge_key(&json!({}), "b").len(), 2);
+    }
+
+    #[test]
+    fn a_reader_may_only_read() {
+        let good = json!({"bucketName": "b", "capabilities": ["listBuckets", "listFiles", "readFiles", "readBucketEncryption"]});
+        assert!(judge_reader(&good, "b").is_empty());
+        assert_eq!(judge_reader(&good, "other").len(), 1);
+        let server = json!({"bucketName": "b", "capabilities": NEEDED});
+        assert!(judge_reader(&server, "b")[0].contains("writeFiles"));
+        for power in TOO_POWERFUL {
+            let mut key = good.clone();
+            key["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(power));
+            assert!(judge_reader(&key, "b")[0].contains(power));
+        }
+        assert_eq!(judge_reader(&json!({}), "b").len(), 2);
     }
 
     #[test]

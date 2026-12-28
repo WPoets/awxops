@@ -52,16 +52,86 @@ pub enum BackupSubcommand {
     Status,
     /// Delete expired backups again after a warning paused that
     Resume { domain: Option<String> },
+    /// Keep an independent copy of another server's backups on this trusted machine
+    Copy(CopyArgs),
+    /// Confirm that another machine keeps an independent copy of these backups
+    ConfirmCopy,
     /// Rebuild the sites of a lost server on this fresh one
     Recover {
+        /// B2 bucket, or absolute path of a folder
         #[arg(long)]
         bucket: String,
+        /// The bucket is an independent copy: only read it, and don't send new backups there
+        #[arg(long)]
+        from_copy: bool,
         /// Only this site
         #[arg(long)]
         site: Option<String>,
         /// Use backups from before this date, such as 2026-12-01
         #[arg(long)]
         before: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct CopyArgs {
+    #[command(subcommand)]
+    pub command: CopySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CopySubcommand {
+    /// Print the settings that the B2 buckets and keys need
+    B2Template,
+    /// Start copying a server's backups. Asks for the keys and the server's repository password,
+    /// or reads B2_SOURCE_ACCOUNT_ID, B2_SOURCE_ACCOUNT_KEY, B2_ACCOUNT_ID, B2_ACCOUNT_KEY and
+    /// AWXOPS_BACKUP_PASSWORD
+    Init {
+        /// The server's bucket
+        #[arg(long)]
+        from: String,
+        /// Bucket for the copy, in another account, or absolute path of a folder on this machine
+        #[arg(long)]
+        to: String,
+        /// 180d to 365d
+        #[arg(long, default_value = "180d")]
+        retention: String,
+        /// New file for the recovery kit of the copy
+        #[arg(long)]
+        kit_out: PathBuf,
+    },
+    /// Copy what is new, once a day (started by awxops-copy.timer)
+    Run {
+        /// Only this copy
+        #[arg(long)]
+        name: Option<String>,
+        /// Even if the last copy is less than a day old
+        #[arg(long)]
+        now: bool,
+    },
+    /// Show how recent the copies are
+    Status,
+    /// List the backups in the copy
+    List {
+        domain: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Put a copied backup in a folder
+    Restore {
+        domain: String,
+        #[arg(long, value_name = "DIR")]
+        target: PathBuf,
+        /// From `backup copy list`; default: the newest full one
+        #[arg(long, value_name = "RUN_ID")]
+        snapshot: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Delete expired backups from the copy again after a warning paused that
+    Resume {
+        #[arg(long)]
+        name: Option<String>,
     },
 }
 

@@ -1,22 +1,30 @@
 # Off-site Backups: Low Cost, Provably Restorable
 
-This document owns the design of `awxops backup --dest=b2`: what is copied, how it is stored, what it costs, and how it is restored. Every new off-site backup is uploaded to Backblaze B2. Older backups move to Amazon S3 when doing so reduces the total cost. Commands are in [04 §2.5](04-CLI-SPEC.md), config keys in [02 §4.5](02-ARCHITECTURE.md).
+This document owns the design of `awxops backup --dest=b2`: what is copied, how it is stored, what it costs, and how it is restored. Every new off-site backup is uploaded to Backblaze B2. Moving older backups to Amazon S3 is designed here but not built. Commands are in [04 §2.5](04-CLI-SPEC.md), config keys in [02 §4.5](02-ARCHITECTURE.md).
 
-> **Status: backups to Backblaze B2 work since v0.2.0; the rest of this document is still a plan.**
+> **Status: backups to Backblaze B2 work since v0.2.0, and the independent copy (§3) since v0.2.1.**
 >
-> | Works | Not implemented yet |
-> | :--- | :--- |
-> | `b2-template`, `init` with its safety checks, recovery kit | Archives in Amazon S3 and everything about moving backups there: `aws-template`, `archive enable`, `--archive-storage`, `--retrieval`, cost estimates |
-> | Per-site schedule, retention, protected pre-update backups | The independent copy and its receipts (§3). `backup status` says that it's missing |
-> | Restore of a site, only its files or only its database; recovery of a lost server | `wordpress_mode = "minimal"`: WordPress, plugins and themes are always backed up in full |
-> | Weekly integrity check, monthly test restore, freshness alerts, heartbeats | `--isolated` restores, binary-log shipping, filesystem snapshots, and the check that every upload the database refers to is in the backup |
-> | Pause of all deleting after suspicious changes | Detecting a clock that jumped forward |
+> Works: setup with safety checks and a recovery kit, a schedule and retention per site, protected pre-update backups, restore of a site or a whole server, an independent copy on another machine, weekly integrity checks, monthly test restores, alerts and heartbeats, a check that media files are in the backup, and a pause of all deleting after suspicious changes or with a wrong clock.
 >
-> **Try it on a throwaway B2 bucket before you rely on it.** So far it was tested against a local folder only, which can't prove key permissions, versioning or lifecycle rules. The steps are in §8.
+> **Try it on a throwaway B2 bucket before you rely on it.** So far it was tested against local folders and a local S3 server only, which can't prove Backblaze's key permissions, versioning or lifecycle rules. The steps are in §8.
 >
 > `--dest=s3` exits `2`, so nobody believes they have a copy there.
 
+**Reviewed on 2026-12-28 and not worth building now.** The design below still describes these parts, in case that changes:
+
+| Part | Why not | Worth another look when |
+| :--- | :--- | :--- |
+| Archives in Amazon S3: `aws-template`, `archive enable`, `--archive-storage`, `--retrieval`, receipts | They save cents: 20 GB in B2 costs about $0.07 a month, and 1 TB about $7. In return, code would delete good backups from B2 after copying them. The order in §1 asks for measured costs first | A server stores more than about 500 GB |
+| `wordpress_mode = "minimal"` | restic stores the same WordPress, plugin and theme file once for all sites, so there is little left to save. Restores would depend on downloads of old versions | |
+| Binary-log shipping | `--every 2h` covers busy shops | A shop can't lose 2 hours of orders |
+| Filesystem snapshots | The database is saved before the files, and missing media files are reported | |
+| `--isolated` restores | They would run code that may be hacked on a server with other sites. Use `--target` to look at the files and the dump without running anything, or `recover --before` on a fresh server, where WP-Cron stays paused | |
+| Refusing hard links to files outside the site | Debian and Ubuntu don't let a site's user create them (`fs.protected_hardlinks = 1`) | |
+
 **Where it differs from the plan below:**
+- A backup without some media files still counts as good, because its database and code are. It raises an alert and a note in `backup status` instead, and isn't retried.
+- The server doesn't see the independent copy, not even its age, so it can't tell an intruder where that is. The machine that makes the copy reports problems. `backup confirm-copy` ends the warning in `backup status`.
+- The copy has one retention for all sites (`--retention`, 180 days by default). Set it to the longest that a site has.
 - Files are read as root. Links are stored as links and never followed.
 - Policies aren't in a catalog of their own. They are in `awxops.db`, which is part of every server backup.
 - A restore first saves the current site as a local archive in `/var/www/<domain>/backups` and keeps it, instead of keeping the old files and database for 24 hours.
@@ -130,19 +138,19 @@ For each site, one at a time:
    ```
    `--stdin-from-command` makes restic drop the snapshot if the dump fails; a plain pipe would save a truncated dump as a success. The dump isn't compressed first, because that would defeat deduplication.
 2. **Files second.** An upload that arrives in between is then an extra file, not a database row pointing at nothing.
-3. **Verify consistency.** Record file metadata before starting the database dump. After saving the files, check that WordPress media attachments and other uploads referenced by the database dump exist in the file snapshot, and that files referenced by that dump weren't changed during the backup. If any such file is missing or changed, retry the whole run once. If it still fails, mark the run `partial` and alert.
+3. **Check the media files.** Read the list of attachments before the dump, and compare it with the file snapshot. A file that exists on the disk but not in the snapshot raises an alert, at most once a month per site. The usual cause is `wp-content/uploads` being a link to another disk: links aren't followed, so add that folder to `[backup] include`.
 4. **Save the inventory and completion record.** Store the WordPress software inventory and an encrypted completion record containing the run ID, site ID, snapshot IDs, file count, sizes and hashes of the database dump and inventory. A run becomes `ok` only after this record is saved.
 
-Where the server supports filesystem snapshots, use a coordinated snapshot to capture the files. Otherwise use the checks above. Record any attachment that was already missing before the backup as a pre-existing warning.
+An attachment that no longer exists on the disk either is only a note in `backup status`.
 
-- `--single-transaction` is only consistent for InnoDB. If a site has MyISAM tables, the run warns and points to `awxops db optimize --convert-innodb`.
+- `--single-transaction` is only consistent for InnoDB. If a site has other tables, `backup create` and `backup status` name them and point to `awxops db optimize --convert-innodb`.
 - A run is `ok` only if the database and file snapshots, consistency checks and completion record succeed. If restic exits `3` (some files unreadable), the snapshot is kept, but the run is `partial`, raises an alert, and doesn't reset the freshness clock.
 - One failing site doesn't stop the others. The command exits `6` if any site failed.
 - The database and file snapshots of one run share a `run:<id>` tag. Retention, migration and restore treat that run and its completion record as one backup. Sites without a database have only a file snapshot. Every site snapshot also carries a `site-id:<id>` tag with the site's stable identifier.
 
 ## 3. Buckets and Access
 
-B2 works without S3. S3 archiving is optional and can be enabled later. Production deployments also require the independent copy described below. `awxops backup b2-template` prints the B2 bucket settings, lifecycle rules and restricted application-key settings. `awxops backup aws-template` prints a CloudFormation template for the S3 archive bucket. You apply these with your own provider logins, so **awxops never sees admin credentials**.
+B2 works without S3. Production deployments also require the independent copy described below. `awxops backup b2-template` prints the B2 bucket settings, lifecycle rules and restricted application-key settings. `awxops backup aws-template` prints a CloudFormation template for the S3 archive bucket. You apply these with your own provider logins, so **awxops never sees admin credentials**.
 
 ### Backblaze B2
 
@@ -180,13 +188,28 @@ S3 lifecycle rules never expire current archives; `awxops` deletes them accordin
 
 Versioning alone protects B2 backups for only 30 days after deletion. A separate trusted machine therefore pulls an independent copy every day. This can be an administrator's machine or another server. The destination is a separate provider account, protected by multi-factor authentication.
 
-- The trusted machine uses a **read-only** B2 key and the B2 repository password. The production server has no credentials for the independent destination and cannot delete or modify that copy.
-- Each day, copy the latest successful full backup of every site, every protected pre-update backup, and the latest server configuration and policy catalog into a separate encrypted restic repository. Also copy every retained full or database-only backup that reaches 29 days and is selected for continued retention, before it becomes eligible for migration to S3.
-- Use a separate encryption password for the independent repository. Store it in the off-server recovery kit.
-- The independent machine applies the same retention and thinning rules independently, and keeps each copied backup for at least as long as the primary system retains it. It never mirrors deletions from B2. If the source shows missing backups or suspicious changes, it preserves existing copies and alerts the administrator.
-- After verifying a copied backup, the independent machine writes a signed receipt to a separate receipt bucket in the independent account. Only the independent machine can write to this bucket; the production server has read-only access. Migration requires a valid receipt before removing the corresponding B2 backup.
-- The independent machine monitors its own copy schedule and sends an external alert if a copy is more than 36 hours old.
-- `backup status` shows the latest independent copy for each site. If no independent copy is configured, it reports that protection against a compromised server is incomplete.
+```bash
+awxops backup copy b2-template       # the keys and the bucket to create, in two accounts
+# On the trusted machine, with the repository password of the server's recovery kit:
+sudo awxops backup copy init --from=<server-bucket> --to=<copy-bucket or /folder> --kit-out=/root/awxops-copy-kit.txt
+# On the server:
+sudo awxops backup confirm-copy
+```
+
+The trusted machine needs Debian or Ubuntu and the `awxops` program, not its stack. It can copy the backups of several servers.
+
+- It uses a key that can **only read** the server's bucket, and refuses any other. The production server has no credentials for the copy and doesn't know where it is.
+- `awxops-copy.timer` copies new complete backups once a day and tries again every hour after a failure. `copy run --now` doesn't wait. Backups that the retention rules would delete again are left out.
+- The copy is a separate restic repository with its own password, which is in its own recovery kit. restic checks the hash of everything that it copies.
+- The copy follows its own retention (`--retention`) and deletes by its own clock, once a week. It **never mirrors deletions**.
+- It stops deleting, raises an alert and waits for `backup copy resume` if at least half of a site's backups of the last 30 days disappeared from the server's bucket, a new backup lost more than half of a site's data, a new backup claims to be from the future or from more than a week before the last copy, its clock or one of the buckets looks wrong, or its weekly check fails. Backups with such a time aren't copied, because they could push real ones out of the schedule.
+- It raises an alert if nothing was copied for 36 hours, and if the server made no backup for 36 hours. For the machine itself, put the URL of a dead-man's-switch service in `AWXOPS_COPY_HEARTBEAT_URL` in its `/etc/awxops/monitor.env`. Alerts use the channels in its own `/etc/awxops/config.toml`.
+- `backup copy restore <domain> --target=<dir>` unpacks one site. `backup recover --from-copy` rebuilds a server from the copy: it only reads the copy, deletes the key and password afterwards, and leaves off-site backups off until you set them up with a new bucket.
+- If the copy goes to a folder, use a disk of the trusted machine that the server can't reach.
+
+restic takes only one Backblaze key at a time. The source is therefore read through Backblaze's S3-compatible interface and the copy is written through its own, so that each side has its own key and account.
+
+What it can't prevent: an intruder who stays unnoticed for longer than the retention, because by then only backups from after the break-in are left.
 
 ### Protection and secrets
 
@@ -282,7 +305,7 @@ Before retention, pruning or migration deletes anything, check for:
 - A drop of more than 50% in a site's file count, file size or database size compared with the previous successful backup.
 - Deletion or modification of more than 50% of a site's existing files.
 - A failed integrity check or test restore.
-- A system clock that moved backwards, jumped forward by more than 1 hour since the previous maintenance run, or is reported as unsynchronized.
+- A system clock that moved backwards, differs from Backblaze's by more than 1 hour, or is reported as unsynchronized.
 - A reported security incident.
 
 If any check triggers, continue creating new backups where possible, but pause retention deletion, pruning and migration for the affected site, or for the whole server if the problem is global. Alert the administrator. Resume only after an administrator reviews the backups and clears the pause. Record the decision in the audit log.
@@ -446,17 +469,17 @@ awxops backup recover --bucket=<b2-bucket> [--site=<domain>]
 2. Install the same or a compatible version of `awxops` and the pinned restic version recorded in the recovery kit.
 3. Select a server configuration backup and show its time alongside the latest successful backup of each site. The administrator confirms the selected recovery points.
 4. Restore `/etc/awxops` and `awxops.db`, read the policy catalog and S3 manifests, and run `sync` to recreate users, database grants, scheduled jobs, pools and vhosts. Keep restored sites blocked from public traffic.
-5. Restore each site's latest successful backup, or use the independent copy if the primary backups are unavailable. Reissue certificates if necessary.
+5. Restore each site's latest successful backup. If the primary backups are unavailable, use the independent copy: `recover --from-copy --bucket=<copy>`. Reissue certificates if necessary.
 6. Check every site, then update DNS to the fresh server and enable public traffic. Reconnect the independent copy and start the backup schedule.
 
 Machine-specific tuning is recomputed, not restored. The old server must be off, or two servers will write to the same repository.
 
 ### After a break-in
 Don't restore with the hacked server's keys. From a clean machine with admin access:
-1. Disable the affected B2 and AWS keys, and pause deletion on the independent copy.
+1. Disable the affected B2 keys, and stop the independent copy: `sudo systemctl disable --now awxops-copy.timer` on its machine. Without that timer it neither copies nor deletes anything.
 2. Review provider audit logs to determine when the intrusion began and which backups were changed.
 3. Remove the delete or hide markers and any newer object versions created during the intrusion.
-4. Recover onto a fresh server with new restricted keys, using `--before=<date>` set earlier than the break-in. Restore sites in isolation and inspect them before enabling public traffic.
+4. Recover onto a fresh server with new restricted keys, using `--before=<date>` set earlier than the break-in. If the backups in B2 are gone or can't be trusted, add `--from-copy` and use the independent copy. Inspect the sites before you point DNS at the server.
 5. Rotate backup encryption keys, WordPress salts, database passwords, administrator passwords and other secrets that the compromised server could read.
 6. Create fresh backups on the clean server and verify them before resuming automatic retention.
 
@@ -485,7 +508,7 @@ Don't restore with the hacked server's keys. From a clean machine with admin acc
 
 ## 8. Acceptance Tests
 
-**What runs today:** `tests/e2e/backups.sh` covers the parts that don't need a real bucket, on a throwaway server and against a local folder. It deletes every site on that server.
+**What runs today:** `tests/e2e/backups.sh` covers the parts that don't need a real bucket, on a throwaway server and against local folders. It includes the independent copy after an attacker deleted every backup, and a recovery from it. It deletes every site on that server.
 
 **Manual test with a real B2 bucket**, on a throwaway server with two small sites:
 1. Run `awxops backup b2-template` and create the bucket and key it describes.
@@ -493,7 +516,8 @@ Don't restore with the hacked server's keys. From a clean machine with admin acc
 3. Run `awxops backup create --dest=b2`, `awxops backup verify` and `awxops backup status`. Each must succeed.
 4. Delete a page and an upload, then run `awxops backup restore <domain> --dest=b2`. Both must be back.
 5. Copy the kit to another computer, run `awxops backup confirm-kit`, and turn the server off. On a fresh server with a new key, run `awxops stack install` and `awxops backup recover --bucket=<bucket>`. Both sites must be back.
-6. With your own Backblaze login, check that deleted files are still there as hidden versions, and that the lifecycle rules remove them after 30 days.
+6. On another machine, follow `awxops backup copy b2-template`. `copy init` must refuse the server's own key, because that one can write. Then `awxops backup copy status` must list both sites, and `awxops backup copy restore <domain> --target=/root/look` must unpack one.
+7. With your own Backblaze login, check that deleted files are still there as hidden versions, and that the lifecycle rules remove them after 30 days.
 
 **The full list**, including parts that aren't built yet:
 

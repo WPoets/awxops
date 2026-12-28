@@ -1,7 +1,7 @@
 //! The encrypted restic repository that holds the off-site backups.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -39,6 +39,11 @@ pub fn install() -> Result<()> {
             )))
         }
     };
+    // A machine that only keeps a copy has no stack, which would bring it
+    if !Path::new("/usr/bin/bzip2").exists() && !Path::new("/bin/bzip2").exists() {
+        crate::os::apt::apt_update()?;
+        crate::os::apt::apt_install(&["bzip2"])?;
+    }
     fs::create_dir_all(DIR)?;
     let archive = dest.with_extension("bz2");
     let url = format!(
@@ -95,6 +100,15 @@ impl Snapshot {
     }
 }
 
+/// A line of `restic ls`.
+#[derive(Deserialize)]
+struct Node {
+    #[serde(default)]
+    path: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
 /// What to do about files that restic could not read.
 pub struct Saved {
     pub summary: Summary,
@@ -104,8 +118,22 @@ pub struct Saved {
 
 pub struct Repo {
     location: String,
-    env: Vec<(String, String)>,
+    password_file: PathBuf,
+    /// Credentials of the storage
+    keys: Vec<(String, String)>,
     limit_upload_kib: u64,
+    /// Never write, not even a lock: the key may only read
+    read_only: bool,
+}
+
+/// `us-west-004` of `s3:https://s3.us-west-004.backblazeb2.com/bucket`
+fn region(location: &str) -> String {
+    location
+        .split("//s3.")
+        .nth(1)
+        .and_then(|h| h.split('.').next())
+        .unwrap_or("us-east-1")
+        .to_string()
 }
 
 /// A bucket given as an absolute path is a folder on this server, such as a mounted disk.
@@ -114,41 +142,83 @@ pub fn is_local(bucket: &str) -> bool {
 }
 
 pub fn read_b2_key() -> Result<(String, String)> {
-    let text = fs::read_to_string(B2_ENV)
-        .map_err(|e| AwxError::NotFound(format!("Cannot read {B2_ENV}: {e}")))?;
+    read_b2_key_from(Path::new(B2_ENV))
+}
+
+pub fn read_b2_key_from(path: &Path) -> Result<(String, String)> {
+    let shown = path.display();
+    let text = fs::read_to_string(path)
+        .map_err(|e| AwxError::NotFound(format!("Cannot read {shown}: {e}")))?;
     let value = |name: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
             .map(str::to_string)
-            .ok_or_else(|| AwxError::NotFound(format!("{name} is missing in {B2_ENV}")))
+            .ok_or_else(|| AwxError::NotFound(format!("{name} is missing in {shown}")))
     };
     Ok((value("B2_ACCOUNT_ID")?, value("B2_ACCOUNT_KEY")?))
 }
 
 impl Repo {
     pub fn open(cfg: &BackupConfig) -> Result<Self> {
-        let mut env = vec![
-            (
-                "RESTIC_PASSWORD_FILE".to_string(),
-                PASSWORD_FILE.to_string(),
-            ),
-            ("RESTIC_CACHE_DIR".to_string(), CACHE.to_string()),
-            ("GOMAXPROCS".to_string(), "1".to_string()),
-            ("GOGC".to_string(), "20".to_string()),
-        ];
-        let location = if is_local(&cfg.bucket) {
-            cfg.bucket.clone()
+        Self::open_with(
+            &cfg.bucket,
+            Path::new(PASSWORD_FILE),
+            Path::new(B2_ENV),
+            cfg.limit_upload_kib,
+        )
+    }
+
+    pub fn open_with(
+        bucket: &str,
+        password_file: &Path,
+        b2_env: &Path,
+        limit_upload_kib: u64,
+    ) -> Result<Self> {
+        let (location, keys) = if is_local(bucket) {
+            (bucket.to_string(), Vec::new())
         } else {
-            let (id, key) = read_b2_key()?;
-            env.push(("B2_ACCOUNT_ID".to_string(), id));
-            env.push(("B2_ACCOUNT_KEY".to_string(), key));
-            format!("b2:{}", cfg.bucket)
+            let (id, key) = read_b2_key_from(b2_env)?;
+            let keys = vec![
+                ("B2_ACCOUNT_ID".to_string(), id),
+                ("B2_ACCOUNT_KEY".to_string(), key),
+            ];
+            (format!("b2:{bucket}"), keys)
         };
         Ok(Self {
             location,
-            env,
-            limit_upload_kib: cfg.limit_upload_kib,
+            password_file: password_file.to_path_buf(),
+            keys,
+            limit_upload_kib,
+            read_only: false,
         })
+    }
+
+    /// Another server's repository, only for reading. restic has one set of credentials per kind
+    /// of storage, so the source of a copy is read through B2's S3 interface: the copy itself uses
+    /// the B2 one, with a key of another account.
+    pub fn open_source(location: &str, password_file: &Path, b2_env: &Path) -> Result<Self> {
+        let keys = if is_local(location) {
+            Vec::new()
+        } else {
+            let (id, key) = read_b2_key_from(b2_env)?;
+            vec![
+                ("AWS_ACCESS_KEY_ID".to_string(), id),
+                ("AWS_SECRET_ACCESS_KEY".to_string(), key),
+                ("AWS_DEFAULT_REGION".to_string(), region(location)),
+            ]
+        };
+        Ok(Self {
+            location: location.to_string(),
+            password_file: password_file.to_path_buf(),
+            keys,
+            limit_upload_kib: 0,
+            read_only: true,
+        })
+    }
+
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -158,11 +228,18 @@ impl Repo {
             &self.location,
             "--quiet",
         ]);
+        if self.read_only {
+            c.arg("--no-lock");
+        }
         if self.limit_upload_kib > 0 {
             c.arg(format!("--limit-upload={}", self.limit_upload_kib));
         }
         c.args(args)
-            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .env("RESTIC_PASSWORD_FILE", &self.password_file)
+            .env("RESTIC_CACHE_DIR", CACHE)
+            .env("GOMAXPROCS", "1")
+            .env("GOGC", "20")
+            .envs(self.keys.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null());
         c
     }
@@ -299,52 +376,24 @@ impl Repo {
 
     /// Up to `count` files, spread over the whole snapshot.
     pub fn sample_files(&self, snapshot: &str, count: usize) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Node {
-            #[serde(default)]
-            path: String,
-            #[serde(default, rename = "type")]
-            kind: String,
-        }
-        let mut child = self
-            .command(&["ls", "--json", snapshot])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
         let mut picked: Vec<String> = Vec::new();
         let mut seen = 0usize;
-        if let Some(out) = child.stdout.take() {
-            for line in BufReader::new(out)
-                .lines()
-                .map_while(std::result::Result::ok)
-            {
-                let Ok(node) = serde_json::from_str::<Node>(&line) else {
-                    continue;
-                };
-                // `--include` reads these as patterns
-                if node.kind != "file" || node.path.contains(['*', '?', '[', '\\', '$']) {
-                    continue;
-                }
-                seen += 1;
-                if picked.len() < count {
-                    picked.push(node.path);
-                } else {
-                    let i = rand::random::<u32>() as usize % seen;
-                    if i < count {
-                        picked[i] = node.path;
-                    }
+        self.each_node(&["ls", "--json", snapshot], |node| {
+            // `--include` reads these as patterns
+            if node.kind != "file" || node.path.contains(['*', '?', '[', '\\', '$']) {
+                return;
+            }
+            seen += 1;
+            if picked.len() < count {
+                picked.push(node.path);
+            } else {
+                let i = rand::random::<u32>() as usize % seen;
+                if i < count {
+                    picked[i] = node.path;
                 }
             }
-        }
-        let mut stderr = Vec::new();
-        if let Some(mut e) = child.stderr.take() {
-            e.read_to_end(&mut stderr)?;
-        }
-        if child.wait()?.success() {
-            Ok(picked)
-        } else {
-            Err(Self::error(&["ls"], &stderr))
-        }
+        })?;
+        Ok(picked)
     }
 
     /// Forget exactly these snapshots, in groups that fit on a command line.
@@ -355,6 +404,59 @@ impl Repo {
             self.run(&args)?;
         }
         Ok(())
+    }
+
+    /// Copy these snapshots from another repository. The ones that are here already are skipped.
+    pub fn copy_from(&self, source: &Repo, snapshots: &[String]) -> Result<()> {
+        for group in snapshots.chunks(100) {
+            // The source's key can't write a lock
+            let mut args = vec!["copy", "--no-lock"];
+            args.extend(group.iter().map(String::as_str));
+            let out = self
+                .command(&args)
+                .env("RESTIC_FROM_REPOSITORY", &source.location)
+                .env("RESTIC_FROM_PASSWORD_FILE", &source.password_file)
+                .envs(source.keys.iter().map(|(k, v)| (k, v)))
+                .output()?;
+            if !out.status.success() {
+                return Err(Self::error(&args, &out.stderr));
+            }
+        }
+        Ok(())
+    }
+
+    /// Calls `found` with the path of every file in a folder of a snapshot.
+    pub fn each_file(&self, snapshot: &str, dir: &str, mut found: impl FnMut(&str)) -> Result<()> {
+        self.each_node(&["ls", "--json", "--recursive", snapshot, dir], |n| {
+            if n.kind == "file" {
+                found(&n.path);
+            }
+        })
+    }
+
+    fn each_node(&self, args: &[&str], mut found: impl FnMut(Node)) -> Result<()> {
+        // To a file: a full pipe that nobody reads would stop restic
+        let errors = tempfile::tempfile()?;
+        let mut child = self
+            .command(args)
+            .stdout(Stdio::piped())
+            .stderr(errors.try_clone()?)
+            .spawn()?;
+        if let Some(out) = child.stdout.take() {
+            for line in BufReader::new(out).lines() {
+                if let Ok(node) = serde_json::from_str::<Node>(&line?) {
+                    found(node);
+                }
+            }
+        }
+        if child.wait()?.success() {
+            return Ok(());
+        }
+        let mut errors = errors;
+        errors.seek(SeekFrom::Start(0))?;
+        let mut text = Vec::new();
+        errors.read_to_end(&mut text)?;
+        Err(Self::error(args, &text))
     }
 
     pub fn prune(&self) -> Result<()> {
@@ -376,5 +478,19 @@ impl Repo {
             .ok()
             .and_then(|v| v["total_size"].as_i64())
             .ok_or_else(|| AwxError::Runtime("Unexpected answer of restic stats".to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_of_an_s3_address() {
+        assert_eq!(
+            region("s3:https://s3.eu-central-003.backblazeb2.com/b"),
+            "eu-central-003"
+        );
+        assert_eq!(region("s3:http://127.0.0.1:9000/b"), "us-east-1");
     }
 }

@@ -23,6 +23,7 @@ const WORK: &str = "/var/lib/awxops/recover";
 
 pub fn recover(
     bucket: &str,
+    from_copy: bool,
     only: Option<&str>,
     before: Option<&str>,
     global: &GlobalOpts,
@@ -49,7 +50,13 @@ pub fn recover(
             "This server already has sites or backups. `recover` rebuilds a lost server on a fresh one, after `awxops stack install`".to_string(),
         ));
     }
-    super::connect(bucket)?;
+    // A server that was rebuilt from the copy must not be able to reach it, however this ends
+    let _forget = from_copy.then_some(ForgetKeys);
+    if from_copy {
+        connect_to_copy(bucket, out)?;
+    } else {
+        super::connect(bucket)?;
+    }
     let password = super::ask_secret(
         "AWXOPS_BACKUP_PASSWORD",
         "Repository password from the recovery kit",
@@ -57,7 +64,10 @@ pub fn recover(
     atomic_write_file(Path::new(restic::PASSWORD_FILE), password.as_bytes(), 0o600)?;
     restic::install()?;
     cfg.backup.bucket = bucket.to_string();
-    let repo = Repo::open(&cfg.backup)?;
+    let mut repo = Repo::open(&cfg.backup)?;
+    if from_copy {
+        repo = repo.read_only();
+    }
     let o = super::Offsite {
         db: StateDb::open_in_memory()?,
         cfg,
@@ -69,7 +79,7 @@ pub fn recover(
             .filter(|r| before.is_none_or(|b| r.time < b))
             .collect(),
         Err(e) => {
-            let _ = fs::remove_file(restic::PASSWORD_FILE);
+            forget_keys();
             return Err(e);
         }
     };
@@ -80,9 +90,41 @@ pub fn recover(
     let _ = fs::remove_dir_all(work);
     fs::create_dir_all(work)?;
     fs::set_permissions(work, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    let res = rebuild(&o, &runs, server, only, work, global, out);
+    let res = rebuild(&o, &runs, server, only, from_copy, work, global, out);
     let _ = fs::remove_dir_all(work);
     res
+}
+
+/// Check the key for the copy's bucket and store it for the time of the recovery.
+fn connect_to_copy(bucket: &str, out: &mut OutputContext) -> Result<()> {
+    if restic::is_local(bucket) {
+        return Ok(());
+    }
+    let id = super::ask_secret("B2_ACCOUNT_ID", "ID of a key that reads the copy")?;
+    let key = super::ask_secret("B2_ACCOUNT_KEY", "That key")?;
+    let problems = super::b2::check_reader(bucket, &id, &key)?.problems;
+    if !problems.is_empty() {
+        // Not the moment to insist
+        out.warn(format!(
+            "Delete this key after the recovery: {}",
+            problems.join("; ")
+        ));
+    }
+    super::save_b2_key(Path::new(restic::B2_ENV), &id, &key)
+}
+
+struct ForgetKeys;
+
+impl Drop for ForgetKeys {
+    fn drop(&mut self) {
+        forget_keys();
+    }
+}
+
+fn forget_keys() {
+    for f in [restic::PASSWORD_FILE, restic::B2_ENV] {
+        let _ = fs::remove_file(f);
+    }
 }
 
 /// `2026-12-01`, or a full time.
@@ -95,11 +137,13 @@ fn parse_before(v: &str) -> Result<DateTime<Utc>> {
         .ok_or_else(|| AwxError::InvalidArgs(format!("'{v}' is not a date such as 2026-12-01")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild(
     o: &super::Offsite,
     runs: &[Run],
     server: &Run,
     only: Option<&str>,
+    from_copy: bool,
     work: &Path,
     global: &GlobalOpts,
     out: &mut OutputContext,
@@ -157,6 +201,11 @@ fn rebuild(
     copy_config(&work.join("etc/awxops"))?;
     let mut cfg = AwxConfig::load_default_path()?;
     cfg.backup.bucket = o.cfg.backup.bucket.clone();
+    if from_copy {
+        // New backups belong in a bucket of their own
+        cfg.backup.enabled = false;
+        cfg.backup.bucket = String::new();
+    }
     cfg.save_to(Path::new(CONFIG_PATH))?;
     fs::copy(&staged_db, DB_PATH)?;
     fs::set_permissions(DB_PATH, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -192,9 +241,13 @@ fn rebuild(
              1. Check each site, for example with an entry in your computer's hosts file.\n\
              2. Point DNS here.\n\
              3. sudo awxops cron resume <domain> for each WordPress site.\n\
-             4. sudo systemctl enable --now {}",
+             4. {}",
             sites.len(),
-            super::TIMER
+            if from_copy {
+                "Off-site backups are off. Set them up again with a new bucket: awxops backup b2-template".to_string()
+            } else {
+                format!("sudo systemctl enable --now {}", super::TIMER)
+            }
         ),
         serde_json::json!({ "recovered": sites.iter().map(|s| &s.domain).collect::<Vec<_>>() }),
     );

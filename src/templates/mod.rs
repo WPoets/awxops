@@ -608,6 +608,14 @@ pub struct SystemdBackupServiceTemplate;
 pub struct SystemdBackupTimerTemplate;
 
 #[derive(Template)]
+#[template(path = "systemd/awxops-copy.service.j2", escape = "none")]
+pub struct SystemdCopyServiceTemplate;
+
+#[derive(Template)]
+#[template(path = "systemd/awxops-copy.timer.j2", escape = "none")]
+pub struct SystemdCopyTimerTemplate;
+
+#[derive(Template)]
 #[template(path = "systemd/awxops-daily.service.j2", escape = "none")]
 pub struct SystemdDailyServiceTemplate;
 

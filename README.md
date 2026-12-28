@@ -158,7 +158,7 @@ Read in order. Each doc answers one question.
 | 05 | [Security & monitoring](docs/05-SECURITY-MONITORING.md) | How is the server protected and watched? Firewall, rate limits, isolation layers, the `<10 MB` monitor daemon, alerts. |
 | 06 | [Scaling, MariaDB, Redis](docs/06-SCALING-MARIADB-REDIS.md) | How do settings change from 1 GB to 16 GB+? Scaling formulas and tier table, `awxops db` commands, Redis practices. |
 | 07 | [Webinoly & ARM64](docs/07-ARM64-WEBINOLY-REVIEW.md) | What do we take from Webinoly, and what changes on `aarch64`? |
-| 08 | [Off-site backups](docs/08-BACKUPS.md) | How do backups stay cheap and restorable? Engine, bucket and key setup, retention, cost, restore and verification. *Backblaze B2 works; Amazon S3 archives are still planned.* |
+| 08 | [Off-site backups](docs/08-BACKUPS.md) | How do backups stay cheap and restorable? Engine, bucket and key setup, retention, cost, restore and verification. *Backblaze B2 and an independent copy on another machine work; Amazon S3 archives are postponed.* |
 
 ### Which doc wins when they disagree
 
@@ -196,7 +196,7 @@ Settled on 2026-12-17:
 - **ACME is native, with acme.sh as a fallback.** `awxops` issues HTTP-01 and Cloudflare DNS-01 certificates itself. Only a wildcard request for another DNS provider (`--dns=dns_*`) installs `acme.sh`, pinned and checksummed, with awxops still owning renewals (02 §4.7).
 - **Shared Nginx files stay shared.** `common/*.conf` and the security-headers snippet read per-site values (PHP socket, HSTS, `Alt-Svc`) from variables the vhost sets (03 §2.5).
 
-Settled on 2026-12-26 (the independent copy and Amazon S3 archives aren't implemented yet; see the table in 08):
+Settled on 2026-12-26 (Amazon S3 archives were postponed on 2026-12-28, because they would save too little; see the table in 08):
 
 - **Off-site backups use restic and Backblaze B2 for initial uploads**, with one bucket and one repository per server, and optional Amazon S3 archives (08 §2).
 - **Versioning, limited keys, S3 Object Lock and an independent copy protect backups from a hacked server.** The production server cannot access the independent copy or decrypt S3 archives (08 §3).

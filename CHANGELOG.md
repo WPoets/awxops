@@ -2,6 +2,14 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.2.1] - 2026-12-28
+
+### What Changed
+- **Independent copy of the backups** (#33): A second machine that you trust pulls every backup once a day with a key that can only read, into a repository with its own password (`awxops backup copy`). It never follows deletions on the server, and raises an alert when backups disappear, shrink or stop. `backup recover --from-copy` rebuilds a server from it. See [Off-site backups](https://github.com/WPoets/awxops/blob/main/docs/USAGE.md#off-site-backups-backblaze-b2).
+- **Missing media files are noticed**: If WordPress lists files that exist but aren't in the off-site backup, for example because `uploads` is a link to another disk, awxops raises an alert. `backup status` also names tables that aren't InnoDB.
+- **Expired backups aren't deleted if the server's clock differs from Backblaze's by more than an hour.**
+- **Archives in Amazon S3 and minimal WordPress backups are postponed**, because they would save too little. [08](https://github.com/WPoets/awxops/blob/main/docs/08-BACKUPS.md) has the reasons.
+
 ## [v0.2.0] - 2026-12-28
 
 **After upgrading, run `sudo awxops sync` once.** It adds the new Nginx rules, Fail2Ban jail, timers and PHP-FPM limits. Your existing sites keep working as before: they get rate limits, a report-only Content Security Policy and more blocked files, and the request filter only logs. [Turn on the rest per site](https://github.com/WPoets/awxops/blob/main/docs/USAGE.md#37-security-hardening--monitoring).

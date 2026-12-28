@@ -6,6 +6,10 @@ set -uo pipefail
 
 REPO=/var/lib/awxops/e2e-repo
 KIT=/root/e2e-kit.txt
+COPY=/var/lib/awxops/e2e-copy
+COPY_KIT=/root/e2e-copy-kit.txt
+RO=/mnt/e2e-read-only
+RESTIC=/usr/local/lib/awxops/restic-0.20.0
 A=backup-a.test
 B=backup-b.test
 SA=${A//[.-]/_}
@@ -35,9 +39,19 @@ tables() { grep -oP "table_prefix = '\K[^']+" "/var/www/$A/htdocs/wp-config.php"
 sqlite() { sqlite3 /var/lib/awxops/awxops.db "$1"; }
 newest() { awxops --json backup list "$A" --dest=b2 | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0][sys.argv[1]])' "$1"; }
 
+server_repo() { "$RESTIC" -r "$REPO" -p /etc/awxops/secrets/backup-repo.key "$@"; }
+read_only() { mkdir -p "$RO" && mount --bind "$1" "$RO" && mount -o remount,ro,bind "$RO"; }
+lose_server() {
+    systemctl disable --now awxops-backup.timer 2>/dev/null
+    for d in $(sqlite "SELECT domain FROM sites"); do awxops -y site delete "$d" --no-prompt >/dev/null; done
+    rm -rf /etc/awxops/secrets/* /var/lib/awxops/restic-cache /var/lib/awxops/awxops.db
+    sed -i '/^\[backup\]/,/^\[/{s/^enabled = true/enabled = false/;s/^bucket = .*/bucket = ""/}' /etc/awxops/config.toml
+}
+
 # What an earlier run left behind
-sqlite "DELETE FROM backup_policies; DELETE FROM backup_runs; DELETE FROM meta WHERE key LIKE 'backup%'"
-rm -rf "$REPO" "$KIT" /root/e2e-target /etc/awxops/secrets/backup-*
+sqlite "DELETE FROM backup_policies; DELETE FROM backup_runs; DELETE FROM meta WHERE key LIKE 'backup%' OR key LIKE 'copy%'"
+umount "$RO" 2>/dev/null
+rm -rf "$REPO" "$REPO.saved" "$KIT" "$COPY" "$COPY_KIT" /etc/awxops/copies /root/e2e-target /etc/awxops/secrets/backup-*
 
 for d in $(sqlite "SELECT domain FROM sites"); do awxops -y site delete "$d" --no-prompt >/dev/null; done
 awxops site create "$A" --wp --user=ops_e2e --email=a@example.com >/dev/null || exit 1
@@ -76,6 +90,25 @@ sqlite "UPDATE backup_policies SET next_run_at='2026-01-01T00:00:00+00:00' WHERE
 check "one site is due" awxops backup run
 check "only that site ran" is "$(sqlite "SELECT domain FROM backup_runs WHERE kind='full' ORDER BY started_at DESC LIMIT 1")" "$B"
 check "its next run is in the future" [ "$(sqlite "SELECT next_run_at > strftime('%Y-%m-%dT%H:%M:%S','now') FROM backup_policies WHERE domain='$B'")" = 1 ]
+
+echo "== Contents"
+notes() { awxops --json backup status | python3 -c 'import json,sys; print([s["notes"] for s in json.load(sys.stdin)["data"]["sites"] if s["domain"] == sys.argv[1]])' "$A"; }
+check "a new site has nothing to note" is "$(notes)" "[[]]"
+mkdir -p "$UP/2026/12"; echo jpg >"$UP/2026/12/é 1.jpg"
+P=$(tables)
+mariadb "wp_$SA" -e "INSERT INTO ${P}postmeta (post_id, meta_key, meta_value) VALUES (1, '_wp_attached_file', '2026/12/é 1.jpg'), (2, '_wp_attached_file', '2026/12/never.jpg')"
+mariadb "wp_$SA" -e "CREATE TABLE old (id INT) ENGINE=MyISAM"
+check "a table that isn't InnoDB" says "1 table(s) are not InnoDB (old)" awxops backup create "$A" --dest=b2
+check "a file that was gone before" says "1 media file(s) that WordPress lists no longer exist, for example 2026/12/never.jpg" awxops backup status
+check "the other one is there" fails says "NOT in the backup" awxops backup status
+mv "$UP" /srv/e2e-uploads; ln -s /srv/e2e-uploads "$UP"
+check "uploads outside the site" says "1 media file(s) are NOT in the backup, for example 2026/12/é 1.jpg" awxops backup create "$A" --dest=b2
+check "that is an alert" [ "$(sqlite "SELECT count(*) FROM alerts_log WHERE message LIKE '%NOT in the backup%'")" -ge 1 ]
+rm "$UP"; mv /srv/e2e-uploads "$UP"
+mariadb "wp_$SA" -e "DROP TABLE old; DELETE FROM ${P}postmeta WHERE meta_key='_wp_attached_file'"
+awxops backup create "$A" --dest=b2 >/dev/null
+check "nothing left to note" is "$(notes)" "[[]]"
+awxops backup resume "$A" >/dev/null # losing the uploads looked suspicious
 
 echo "== Policy"
 check "frequency and retention" says "every 4h" awxops backup policy "$A" --every 4h --retention 365d
@@ -166,15 +199,70 @@ check "weekly maintenance" awxops backup run
 check "is not repeated" fails is "$(sqlite "SELECT value FROM meta WHERE key='backup_maintenance'")" "2026-01-01T00:00:00+00:00"
 check "good backups are still there" says "$good" awxops backup list "$A" --dest=b2
 
+echo "== Independent copy"
+# This server stands in for the other machine. It sees the backups through a read-only mount,
+# like a key that can only read.
+copy() { awxops backup copy "$@"; }
+password=$(sed -n 's/^Repository password: //p' /tmp/kit-elsewhere)
+sqlite "DELETE FROM alerts_log"
+read_only "$REPO"
+check "the mount is read-only" fails touch "$RO/x"
+check "the server warns" says "no independent copy" awxops backup status
+check "not on the server itself" says "another machine" env AWXOPS_BACKUP_PASSWORD="$password" awxops backup copy init --from="$REPO" --to="$COPY" --kit-out="$COPY_KIT"
+check "wrong password" fails env AWXOPS_BACKUP_PASSWORD=wrong awxops backup copy init --from="$RO" --to="$COPY" --kit-out="$COPY_KIT"
+check "init" env AWXOPS_BACKUP_PASSWORD="$password" awxops backup copy init --from="$RO" --to="$COPY" --kit-out="$COPY_KIT"
+check "kit is private" is "$(stat -c %a "$COPY_KIT")" 600
+check "the copy has its own password" fails grep -qF "$password" "$COPY_KIT"
+check "the keys are private" is "$(find /etc/awxops/copies -perm /077)" ""
+check "timer runs" systemctl is-active awxops-copy.timer
+check "it holds the backups" says "$good" awxops backup copy list "$A"
+check "and only complete ones" fails says INCOMPLETE awxops backup copy list
+check "nothing is due" is "$(copy run)" ""
+check "confirm" awxops backup confirm-copy
+check "the server is satisfied" says "Independent copy: confirmed" awxops backup status
+check "backup" awxops backup create "$A" --dest=b2
+check "only that one is new" says "copied 1 new" awxops backup copy run --now
+check "status" says "$A: newest backup" awxops backup copy status
+rm -rf /root/e2e-target
+check "restore to a folder" awxops backup copy restore "$A" --target=/root/e2e-target
+check "folder has files and dump" test -s /root/e2e-target/db.sql -a -f /root/e2e-target/htdocs/wp-config.php
+check "nothing looked wrong so far" is "$(sqlite "SELECT message FROM alerts_log")" ""
+check "the keys stay out of the server's own backup" is "$(server_repo ls latest --tag part:files,type:server | grep -E 'copies|backup-repo')" ""
+# Somebody took over the server
+cp -a "$REPO" "$REPO.saved"
+n=$(copy list | wc -l)
+server_repo snapshots --json | python3 -c 'import json,sys; print("\n".join(s["id"] for s in json.load(sys.stdin)))' | xargs "$RESTIC" -r "$REPO" -p /etc/awxops/secrets/backup-repo.key forget >/dev/null
+server_repo prune >/dev/null 2>&1
+echo evil | server_repo backup --stdin --time "$(date -d '20 days ago' '+%F %T')" --tag run:evil --tag "site-id:x" --tag "domain:$A" --tag type:full --tag part:record >/dev/null
+sqlite "UPDATE meta SET value='2026-01-01T00:00:00+00:00' WHERE key LIKE 'copy_maintenance%'"
+check "copying goes on" awxops backup copy run --now
+check "the loss is noticed" says "disappeared from the server's bucket" awxops backup copy status
+check "with an alert" [ "$(sqlite "SELECT count(*) FROM alerts_log WHERE message LIKE '%disappeared%'")" = 1 ]
+check "the copy lost nothing" is "$(copy list | wc -l)" "$n"
+check "the backdated one is not copied" fails says evil awxops backup copy list
+check "resume" awxops backup copy resume
+check "looked into: no new alarm" awxops backup copy run --now
+check "still none" fails says "not deleted" awxops backup copy status
+find "$REPO" -mindepth 1 -delete; cp -a "$REPO.saved/." "$REPO/"
+sqlite "UPDATE meta SET value='2026-01-01T00:00:00+00:00' WHERE key LIKE 'copy_maintenance%'"
+check "weekly maintenance" awxops backup copy run --now
+check "good backups are still there" says "$good" awxops backup copy list "$A"
+umount "$RO"
+check "an unreachable bucket fails" fails awxops backup copy run --now
+sqlite "UPDATE meta SET value='2026-01-01T00:00:00+00:00' WHERE key LIKE 'copy_last%'"
+copy run >/dev/null 2>&1
+check "with an alert after 36 hours" [ "$(sqlite "SELECT count(*) FROM alerts_log WHERE message LIKE '%nothing was copied%'")" = 1 ]
+check "status says so" says "Nothing was copied" awxops backup copy status
+read_only "$REPO"
+
 echo "== Lost server"
 wpa option update blogname Final >/dev/null; echo final >"$UP/photo.txt"
 check "last backup" awxops backup create --dest=b2
+check "last copy" awxops backup copy run --now
+umount "$RO"
+copy_password=$(sed -n 's/^Repository password: //p' "$COPY_KIT")
 check "recover needs a fresh server" fails awxops -y backup recover --bucket="$REPO"
-password=$(sed -n 's/^Repository password: //p' /tmp/kit-elsewhere)
-systemctl disable --now awxops-backup.timer 2>/dev/null
-for d in $(sqlite "SELECT domain FROM sites"); do awxops -y site delete "$d" --no-prompt >/dev/null; done
-rm -rf /etc/awxops/secrets/* /var/lib/awxops/restic-cache /var/lib/awxops/awxops.db
-sed -i '/^\[backup\]/,/^\[/{s/^enabled = true/enabled = false/;s/^bucket = .*/bucket = ""/}' /etc/awxops/config.toml
+lose_server
 check "wrong password" fails env AWXOPS_BACKUP_PASSWORD=wrong awxops -y backup recover --bucket="$REPO"
 check "recover" env AWXOPS_BACKUP_PASSWORD="$password" awxops -y backup recover --bucket="$REPO"
 check "database" is "$(blogname)" Final
@@ -186,8 +274,24 @@ check "backups go on" awxops backup create --dest=b2
 check "with the same history" says "$good" awxops backup list "$A" --dest=b2
 check "audit is clean" awxops secure --wp-audit "$A"
 
+echo "== Lost server, and lost backups"
+lose_server
+rm -rf "$REPO"
+read_only "$COPY"
+check "the server's password doesn't open the copy" fails env AWXOPS_BACKUP_PASSWORD="$password" awxops -y backup recover --from-copy --bucket="$RO"
+check "and is not kept" test ! -e /etc/awxops/secrets/backup-repo.key
+check "recover from the copy" env AWXOPS_BACKUP_PASSWORD="$copy_password" awxops -y backup recover --from-copy --bucket="$RO"
+check "database" is "$(blogname)" Final
+check "files" is "$(cat "$UP/photo.txt")" final
+check "WordPress answers" is "$(curl -s -o /dev/null -w '%{http_code}' --resolve "$A:80:127.0.0.1" "http://$A/")" 200
+check "the copy's password is gone" test ! -e /etc/awxops/secrets/backup-repo.key
+check "no new backups go to the copy" says "not set up" awxops backup status
+check "audit is clean" awxops secure --wp-audit "$A"
+umount "$RO"
+
+systemctl disable --now awxops-copy.timer 2>/dev/null
 for d in $(sqlite "SELECT domain FROM sites"); do awxops -y site delete "$d" --no-prompt >/dev/null; done
 sed -i '/^\[backup\]/,/^\[/{s/^enabled = true/enabled = false/;s/^bucket = .*/bucket = ""/}' /etc/awxops/config.toml
-rm -rf "$REPO" "$FAKE" /tmp/kit-elsewhere /root/e2e-target /etc/awxops/secrets/backup-repo.key
+rm -rf "$REPO" "$REPO.saved" "$COPY" "$COPY_KIT" /etc/awxops/copies "$RO" "$FAKE" /tmp/kit-elsewhere /root/e2e-target /etc/awxops/secrets/backup-repo.key
 echo "$pass of $total checks passed"
 [ "$pass" -eq "$total" ]

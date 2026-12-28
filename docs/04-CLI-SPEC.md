@@ -227,19 +227,27 @@ All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` co
 - `awxops backup <create|list|restore> [<domain>]`: Low-I/O `nice -n 19 ionice -c3` DB dump + `zstd` archive in `/var/www/<domain>/backups`.
 - **Off-site backups** (design and what is built so far: [08](08-BACKUPS.md)): Encrypted backups to Backblaze B2 with `--dest=b2`. Moving older backups to Amazon S3 is not implemented, so `--dest=s3` exits `2`.
   - `awxops backup b2-template`: Prints the B2 bucket settings, lifecycle rules and restricted application-key settings.
-  - `awxops backup aws-template` *(planned)*: Prints a CloudFormation template for the S3 archive bucket, lifecycle rules and limited IAM user.
+  - `awxops backup aws-template` *(postponed)*: Prints a CloudFormation template for the S3 archive bucket, lifecycle rules and limited IAM user.
   - `awxops backup init --bucket=<b2-bucket> --kit-out=<path>`: Checks the B2 bucket and key, creates the repository, runs the first backup and writes the recovery kit to a protected file. Exits `4` if the key can permanently delete old versions. Reads the key from `B2_ACCOUNT_ID` and `B2_ACCOUNT_KEY`, or asks for it.
   - `awxops backup confirm-kit`: Confirms that the recovery kit is stored somewhere else.
-  - `awxops backup archive enable --bucket=<s3-bucket> --region=<region> --archive-recipient=<public-key> --kit-out=<path>` *(planned)*: Checks the S3 archive bucket and key, enables migration and issues an updated recovery kit.
-  - `awxops backup policy <domain> [--every <frequency>] [--retention <days>d] [--keep-all[=true|false]] [--heartbeat-url-env <name>] [--show] [--reset] [--dry-run]`: Shows or changes a site's backup policy. Frequencies: `2h`, `4h`, `6h`, `12h`, `1d`, `7d`, `15d`, `30d`. Retention: 180–365 days. *(Planned: `--archive-storage`, `--wordpress-mode`.)*
+  - `awxops backup archive enable --bucket=<s3-bucket> --region=<region> --archive-recipient=<public-key> --kit-out=<path>` *(postponed)*: Checks the S3 archive bucket and key, enables migration and issues an updated recovery kit.
+  - `awxops backup policy <domain> [--every <frequency>] [--retention <days>d] [--keep-all[=true|false]] [--heartbeat-url-env <name>] [--show] [--reset] [--dry-run]`: Shows or changes a site's backup policy. Frequencies: `2h`, `4h`, `6h`, `12h`, `1d`, `7d`, `15d`, `30d`. Retention: 180–365 days. *(Postponed: `--archive-storage`, `--wordpress-mode`.)*
   - `awxops backup create [<domain>] --dest=b2 [--protect]`: Backs up now to B2. `--protect` keeps the backup for at least 30 days.
   - `awxops backup run`: Does whatever is due (backups, retention, checks, test restore). Started by `awxops-backup.timer` every 15 minutes.
   - `awxops backup list [<domain>] --dest=b2`: Lists runs from the B2 repository itself, so it is right even if SQLite is lost.
   - `awxops backup restore <domain> --dest=b2 [--snapshot=<run-id>] [--files | --db] [--target=<dir>] [--force]`: Restores files and database (newest `ok` run by default). `--target` only writes the backup to a folder. `--force` continues when the pre-restore backup fails.
   - `awxops backup verify [<domain>]`: Runs the integrity check and a test restore now.
-  - `awxops backup status [--json]`: Last good run and next run per site, last check and test restore, anything that is paused, and whether the recovery kit was confirmed.
+  - `awxops backup status [--json]`: Last good run and next run per site, last check and test restore, anything that is paused, media files that are not in the backup, tables that aren't InnoDB, and whether the recovery kit and an independent copy were confirmed.
   - `awxops backup resume [<domain>]`: Deletes expired backups again after a warning paused that (08 §4).
-  - `awxops backup recover --bucket=<b2-bucket> [--site=<domain>] [--before=<date>]`: Rebuilds sites on a fresh server from the recovery kit.
+  - `awxops backup recover --bucket=<b2-bucket> [--from-copy] [--site=<domain>] [--before=<date>]`: Rebuilds sites on a fresh server from the recovery kit. `--from-copy` only reads the bucket, deletes its key and password afterwards, and leaves off-site backups off.
+  - `awxops backup confirm-copy`: Run on the server. Notes that another machine keeps an independent copy, which ends the warning in `backup status`.
+  - **Independent copy** (08 §3), on another trusted machine that needs only the `awxops` program. `--name` picks one of several copies.
+    - `awxops backup copy b2-template`: Prints the keys and the bucket that a copy needs.
+    - `awxops backup copy init --from=<bucket> --to=<bucket|/folder> --kit-out=<path> [--retention=<days>d]`: Checks the keys, makes the first copy, writes its recovery kit and starts `awxops-copy.timer`. Exits `4` if the key for `--from` can do more than read, or on the server that makes the backups. Reads `B2_SOURCE_ACCOUNT_ID`, `B2_SOURCE_ACCOUNT_KEY`, `B2_ACCOUNT_ID`, `B2_ACCOUNT_KEY` and `AWXOPS_BACKUP_PASSWORD`, or asks for them.
+    - `awxops backup copy run [--now] [--name=<name>]`: Copies what is new, once a day. Started every hour by the timer.
+    - `awxops backup copy <status|list [<domain>]>`: Shows how recent the copies are, or lists their backups.
+    - `awxops backup copy restore <domain> --target=<dir> [--snapshot=<run-id>]`: Unpacks a copied backup into a folder.
+    - `awxops backup copy resume [--name=<name>]`: Deletes expired backups from the copy again after a warning paused that.
 - `awxops shell-init`: Outputs a POSIX/bash/zsh shell function (`wo()`/`awxops()`) so `awxops site cd <domain>` can change the parent shell's directory (since a child binary cannot `chdir` its parent shell).
 - `awxops import --from-wordops --ssh=<user@host> [--ssh-port=<n>] [--ssh-key=<path>] [--site=<domain>]... [--php=<ver>] [--force]`: Runs on a new awxops server and copies sites from a WordOps server, which is only read. Without `--ssh`, or on a server that runs WordOps, it exits `4` before changing anything.
 - `awxops cron resume <domain>`: Starts WP-Cron on a migrated site. `cron run` skips the site until then.

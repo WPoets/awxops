@@ -1,0 +1,12 @@
+# Managed by awxops: object cache of one site. Only its own Linux users can open the socket.
+port 0
+unixsocket {{ socket }}
+unixsocketperm 770
+supervised systemd
+dir /run/awxops-redis/{{ user }}
+maxmemory {{ maxmemory_mb }}mb
+maxmemory-policy allkeys-lru
+save ""
+appendonly no
+timeout 300
+databases 64

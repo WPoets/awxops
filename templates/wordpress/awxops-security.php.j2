@@ -1,0 +1,217 @@
+<?php
+/**
+ * Plugin Name: awxops Security
+ * Description: Account and login protections of this site. Change them on the server with `awxops site update`; edits here are overwritten.
+ * Version: 1.0.0
+ * Author: awxops
+ */
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+{% if hide_users %}
+// --- Usernames are not shown to visitors who are not logged in --------------------------------
+
+add_filter('rest_endpoints', function ($endpoints) {
+    if (!is_user_logged_in()) {
+        foreach (array_keys($endpoints) as $route) {
+            if (preg_match('#^/wp/v2/users(?:/|$)#', $route)) {
+                unset($endpoints[$route]);
+            }
+        }
+    }
+    return $endpoints;
+});
+
+// `?author=1` redirects to /author/<username>/. The author pages themselves keep working.
+add_action('template_redirect', function () {
+    if (isset($_GET['author']) && !is_user_logged_in()) {
+        global $wp_query;
+        $wp_query->set_404();
+        status_header(404);
+        nocache_headers();
+        remove_action('template_redirect', 'redirect_canonical');
+    }
+}, 0);
+
+add_filter('wp_sitemaps_add_provider', fn($provider, $name) => $name === 'users' ? false : $provider, 10, 2);
+
+add_filter('oembed_response_data', function ($data) {
+    unset($data['author_url']);
+    return $data;
+});
+
+// The same message whether the username or the password was wrong
+add_filter('authenticate', function ($user) {
+    if (is_wp_error($user) && array_intersect($user->get_error_codes(), ['invalid_username', 'invalid_email', 'incorrect_password'])) {
+        return new WP_Error('awxops_login_failed', __('<strong>Error:</strong> The username or password is incorrect.'));
+    }
+    return $user;
+}, 99);
+add_filter('shake_error_codes', fn($codes) => array_merge($codes, ['awxops_login_failed']));
+{% endif %}
+{%- if app_passwords == "off" %}
+// --- Application passwords --------------------------------------------------------------------
+
+add_filter('wp_is_application_passwords_available', '__return_false', 99);
+{% else if app_passwords != "on" %}
+// --- Application passwords --------------------------------------------------------------------
+
+add_filter('wp_is_application_passwords_available_for_user', function ($available, $user) {
+    return $available && array_intersect((array) $user->roles, explode(',', '{{ app_passwords }}'));
+}, 99, 2);
+{% endif %}
+{%- if require_2fa %}
+// --- Two-factor login for administrators and editors ------------------------------------------
+// Until they set it up, their session can only open their own profile page. Lost the second
+// factor? On the server: awxops secure --reset-2fa=<domain> --user=<username>
+
+const AWXOPS_2FA_PLUGIN = 'two-factor/two-factor.php';
+
+add_filter('option_active_plugins', function ($plugins) {
+    if (is_array($plugins) && !in_array(AWXOPS_2FA_PLUGIN, $plugins, true) && is_file(WP_PLUGIN_DIR . '/' . AWXOPS_2FA_PLUGIN)) {
+        $plugins[] = AWXOPS_2FA_PLUGIN;
+    }
+    return $plugins;
+});
+
+$GLOBALS['awxops_app_password_user'] = 0;
+add_action('application_password_did_authenticate', function ($user) {
+    $GLOBALS['awxops_app_password_user'] = $user->ID;
+});
+
+function awxops_must_set_up_2fa(WP_User $user): bool {
+    static $cache = [];
+    if (!$user->ID || (defined('WP_CLI') && WP_CLI) || wp_doing_cron() || $GLOBALS['awxops_app_password_user'] === $user->ID) {
+        return false;
+    }
+    // `allcaps` is what the roles grant, before the filter below
+    if (empty($user->allcaps['edit_others_posts']) && empty($user->allcaps['manage_options']) && !in_array($user->user_login, (array) get_super_admins(), true)) {
+        return false;
+    }
+    if (!isset($cache[$user->ID])) {
+        // Without the plugin nobody could set it up, so that must not lock everyone out
+        $has = !class_exists('Two_Factor_Core') || Two_Factor_Core::is_user_using_two_factor($user->ID);
+        // For sites that use another two-factor plugin
+        $cache[$user->ID] = !apply_filters('awxops_user_has_2fa', $has, $user);
+    }
+    return $cache[$user->ID];
+}
+
+function awxops_session_is_limited(): bool {
+    return did_action('init') && awxops_must_set_up_2fa(wp_get_current_user());
+}
+
+add_filter('user_has_cap', function ($caps, $required, $args, $user) {
+    if (did_action('init') && $user->ID === get_current_user_id() && awxops_must_set_up_2fa($user)) {
+        return ['read' => true, 'exist' => true];
+    }
+    return $caps;
+}, 999, 4);
+
+add_filter('map_meta_cap', function ($caps, $cap, $user_id) {
+    $blocked = ['create_app_password', 'edit_app_password', 'delete_app_passwords', 'delete_app_password'];
+    if (in_array($cap, $blocked, true) && (int) $user_id === get_current_user_id() && awxops_session_is_limited()) {
+        return ['do_not_allow'];
+    }
+    // A super admin passes every check but this one
+    if (is_multisite() && $cap !== 'read' && $cap !== 'edit_user' && (int) $user_id === get_current_user_id() && awxops_session_is_limited()) {
+        $caps[] = 'do_not_allow';
+    }
+    return $caps;
+}, 999, 3);
+
+add_action('admin_init', function () {
+    if (!awxops_session_is_limited()) {
+        return;
+    }
+    if (wp_doing_ajax()) {
+        wp_die('Two-factor login is not set up', '', ['response' => 403]);
+    }
+    if ($GLOBALS['pagenow'] !== 'profile.php') {
+        wp_safe_redirect(self_admin_url('profile.php?awxops-2fa=1#two-factor-options'));
+        exit;
+    }
+}, 0);
+
+// WordPress refuses most dashboard pages before `admin_init`
+add_action('admin_page_access_denied', function () {
+    if (awxops_session_is_limited()) {
+        wp_safe_redirect(self_admin_url('profile.php?awxops-2fa=1#two-factor-options'));
+        exit;
+    }
+});
+
+add_action('admin_notices', function () {
+    if (awxops_session_is_limited()) {
+        echo '<div class="notice notice-warning"><p><strong>Set up two-factor login to continue.</strong> '
+            . 'Scroll to &ldquo;Two-Factor Options&rdquo;, enable a method and save your profile. '
+            . 'Also save recovery codes, in case you lose your phone.</p></div>';
+    } elseif (!class_exists('Two_Factor_Core') && current_user_can('manage_options') && !has_filter('awxops_user_has_2fa')) {
+        echo '<div class="notice notice-error"><p>Two-factor login is required on this site, but the Two Factor plugin is not installed. '
+            . 'On the server, run <code>awxops site update &lt;domain&gt; --require-2fa=on</code>.</p></div>';
+    }
+});
+{% endif %}
+{%- if admin_alerts %}
+// --- Changes to administrator accounts, reported by the awxops monitor ------------------------
+
+function awxops_admin_event(string $event, int $user_id): void {
+    static $seen = [];
+    if (isset($seen["$event:$user_id"])) {
+        return;
+    }
+    $seen["$event:$user_id"] = true;
+    $user = get_userdata($user_id);
+    $actor = function_exists('wp_get_current_user') ? wp_get_current_user() : null;
+    $line = wp_json_encode([
+        'event' => $event,
+        'user' => $user ? $user->user_login : "#$user_id",
+        'by' => defined('WP_CLI') && WP_CLI ? 'WP-CLI' : ($actor && $actor->ID ? $actor->user_login : ''),
+        'ip' => $_SERVER['REMOTE_ADDR'] ?? '',
+    ]);
+    if ($line && strlen($line) < 2000) {
+        @file_put_contents('{{ queue }}', $line . "\n", FILE_APPEND | LOCK_EX);
+    }
+}
+
+function awxops_is_admin(int $user_id): bool {
+    $user = get_userdata($user_id);
+    return $user && (in_array('administrator', (array) $user->roles, true) || (is_multisite() && is_super_admin($user_id)));
+}
+
+add_action('user_register', function ($id) {
+    if (awxops_is_admin($id)) {
+        awxops_admin_event('created', $id);
+    }
+}, 99);
+add_action('set_user_role', function ($id, $role, $old = []) {
+    // A user who had no role was just created, which `user_register` reports
+    if ($role === 'administrator' && $old && !in_array('administrator', (array) $old, true)) {
+        awxops_admin_event('promoted', $id);
+    }
+}, 99, 3);
+add_action('add_user_role', function ($id, $role) {
+    if ($role === 'administrator' && did_action('user_register') === 0) {
+        awxops_admin_event('promoted', $id);
+    }
+}, 99, 2);
+add_action('granted_super_admin', fn($id) => awxops_admin_event('promoted', $id));
+add_action('profile_update', function ($id, $old) {
+    $user = get_userdata($id);
+    if (!$user || !awxops_is_admin($id)) {
+        return;
+    }
+    if ($old->user_email !== $user->user_email) {
+        awxops_admin_event('email_changed', $id);
+    }
+    if ($old->user_pass !== $user->user_pass) {
+        awxops_admin_event('password_changed', $id);
+    }
+}, 99, 2);
+add_action('after_password_reset', function ($user) {
+    if (awxops_is_admin($user->ID)) {
+        awxops_admin_event('password_changed', $user->ID);
+    }
+});
+{% endif %}

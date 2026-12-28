@@ -1,0 +1,15 @@
+# Managed by awxops: applies conf.d/02-awxops-security.conf to one site, before the page cache
+# and PHP. The variables are set in the site's `server` block.
+access_log /var/log/awxops/waf/waf.log awxops_waf if=$awx_waf_action;
+
+if ($awx_origin_denied) { return 403; }
+if ($awx_login_denied) { return 403; }
+if ($awx_waf_action = block) { return 403; }
+if ($awx_body_too_large) { return 413; }
+
+limit_req zone=awx_api burst=60 nodelay;
+limit_req zone=awx_ajax burst=60 nodelay;
+limit_req zone=awx_comment burst=5 nodelay;
+limit_req_status 429;
+limit_conn awx_conn 60;
+limit_conn_status 429;

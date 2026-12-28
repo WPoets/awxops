@@ -1,0 +1,24 @@
+[Unit]
+Description=awxops Redis cache of site user %i
+After=network.target
+
+[Service]
+Type=notify
+User=%i
+Group=%i
+ExecStart=/usr/bin/redis-server /etc/awxops-redis/%i.conf
+RuntimeDirectory=awxops-redis/%i
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=2s
+OOMScoreAdjust=200
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/etc/awxops -/var/www
+
+[Install]
+WantedBy=multi-user.target

@@ -64,7 +64,7 @@ pub struct ConfigTransaction {
 impl ConfigTransaction {
     pub fn new(backup_root: &Path, stage_root: &Path) -> Self {
         let ts = Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
-        let id = format!("tx-{ts}");
+        let id = format!("tx-{ts}-{}", std::process::id());
         Self {
             backup_dir: backup_root.join(&id),
             stage_dir: stage_root.join(&id),
@@ -172,6 +172,9 @@ impl ConfigTransaction {
     /// Execute: Snapshot -> Stage -> Validate -> Swap -> Reload -> Healthcheck.
     /// Automatically rolls back on failure in steps 4-6.
     pub fn commit(&mut self) -> Result<()> {
+        // Another transaction would change files while this one copies and validates them
+        let _lock = crate::util::lock::config()?;
+
         // 1. Snapshot current target files
         self.snapshot_targets()?;
 
@@ -267,6 +270,9 @@ impl ConfigTransaction {
         fs::create_dir_all(&self.stage_dir)?;
 
         if needs_nginx {
+            // `nginx -t` opens every log file, but doesn't create their folders
+            #[cfg(target_os = "linux")]
+            crate::stack::ensure_waf_log()?;
             let live_nginx = Path::new("/etc/nginx");
             let staged_nginx = self.stage_dir.join("etc/nginx");
             if live_nginx.exists() {
@@ -506,11 +512,9 @@ pub fn atomic_write_file(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     }
     let tmp = hidden_tmp_path(path)?;
     {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
+        // Some folders belong to a site's user, who could have put a symlink here
+        let _ = fs::remove_file(&tmp);
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(content)?;
         f.sync_all()?;
     }
@@ -635,7 +639,8 @@ fn wait_for_service_ping(bin: &str, args: &[&str], timeout_secs: u64) -> Result<
     }
 }
 
-fn build_fcgi_ping_request() -> Vec<u8> {
+/// A FastCGI GET request for one of PHP-FPM's own pages, such as `/fpm-ping`.
+pub fn build_fcgi_request(path: &str) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(128);
     // FCGI_BEGIN_REQUEST (version=1, type=1, req_id=1, content_len=8, pad=0, res=0)
     pkt.extend_from_slice(&[1, 1, 0, 1, 0, 8, 0, 0]);
@@ -645,8 +650,8 @@ fn build_fcgi_ping_request() -> Vec<u8> {
     let mut params = Vec::new();
     for (k, v) in [
         ("REQUEST_METHOD", "GET"),
-        ("SCRIPT_NAME", "/fpm-ping"),
-        ("SCRIPT_FILENAME", "/fpm-ping"),
+        ("SCRIPT_NAME", path),
+        ("SCRIPT_FILENAME", path),
     ] {
         params.push(k.len() as u8);
         params.push(v.len() as u8);
@@ -666,7 +671,7 @@ fn wait_for_fpm_ping(sock: &Path, timeout_secs: u64) -> Result<()> {
     use std::io::Read;
     use std::os::unix::net::UnixStream;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    let req = build_fcgi_ping_request();
+    let req = build_fcgi_request("/fpm-ping");
     loop {
         if let Ok(mut stream) = UnixStream::connect(sock) {
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
@@ -681,7 +686,10 @@ fn wait_for_fpm_ping(sock: &Path, timeout_secs: u64) -> Result<()> {
         }
         if std::time::Instant::now() >= deadline {
             return Err(AwxError::ConfigValidationFailed {
-                message: format!("PHP-FPM /fpm-ping failed on {} within {timeout_secs}s", sock.display()),
+                message: format!(
+                    "PHP-FPM /fpm-ping failed on {} within {timeout_secs}s",
+                    sock.display()
+                ),
                 detail: String::new(),
             });
         }
@@ -705,6 +713,9 @@ fn wait_for_http_health(url: &str, timeout_secs: u64) -> Result<()> {
         let last_err = match rt.block_on(async { client.get(url).send().await }) {
             Ok(resp) if resp.status().as_u16() < 500 => return Ok(()),
             Ok(resp) => format!("HTTP {}", resp.status()),
+            // The catch-all server answers `return 444`: Nginx accepts the request, then closes the
+            // connection without a reply. On a server with no sites yet, that is the healthy answer.
+            Err(e) if !e.is_connect() && !e.is_timeout() => return Ok(()),
             Err(e) => e.to_string(),
         };
         if std::time::Instant::now() >= deadline {
@@ -750,6 +761,21 @@ fn compute_simple_diff(old: Option<&str>, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_health_accepts_a_444_but_not_a_closed_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.read(&mut [0u8; 1024]);
+            // Dropping the connection without a reply is what `return 444` does
+        });
+        assert!(wait_for_http_health(&url, 2).is_ok());
+        server.join().unwrap();
+        assert!(wait_for_http_health(&url, 0).is_err());
+    }
     use tempfile::TempDir;
 
     #[test]

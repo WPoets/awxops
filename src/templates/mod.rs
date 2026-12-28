@@ -3,6 +3,7 @@ use askama::Template;
 use crate::config::profile::ComputedProfile;
 use crate::config::AwxConfig;
 use crate::db::SiteRecord;
+use crate::security::policy::{hsts_value, nginx_http_block, nginx_server_block};
 
 // Askama looks for templates relative to CARGO_MANIFEST_DIR/templates
 
@@ -45,7 +46,32 @@ pub struct DefaultServerTemplate {
 
 #[derive(Template)]
 #[template(path = "nginx/conf.d/01-cloudflare-realip.conf.j2", escape = "none")]
-pub struct CloudflareRealIpTemplate;
+pub struct CloudflareRealIpTemplate {
+    pub ranges: Vec<String>,
+}
+
+#[derive(Template)]
+#[template(
+    path = "nginx/conf.d/01-awxops-cloudflare-ranges.conf.j2",
+    escape = "none"
+)]
+pub struct CloudflareRangesTemplate {
+    pub ranges: Vec<String>,
+}
+
+#[derive(Template)]
+#[template(path = "nginx/conf.d/02-awxops-security.conf.j2", escape = "none")]
+pub struct NginxSecurityTemplate {
+    pub set_timeouts: bool,
+}
+
+#[derive(Template)]
+#[template(path = "nginx/common/request-guard.conf.j2", escape = "none")]
+pub struct RequestGuardTemplate;
+
+#[derive(Template)]
+#[template(path = "nginx/snippets/security-headers-base.conf.j2", escape = "none")]
+pub struct SecurityHeadersBaseTemplate;
 
 #[derive(Template)]
 #[template(path = "nginx/snippets/security-headers.conf.j2", escape = "none")]
@@ -60,11 +86,10 @@ pub struct WpfcConfTemplate {
 
 #[derive(Template)]
 #[template(path = "nginx/common/wp-security.conf.j2", escape = "none")]
-pub struct WpSecurityConfTemplate;
-
-#[derive(Template)]
-#[template(path = "nginx/common/wp-security-auth.conf.j2", escape = "none")]
-pub struct WpSecurityAuthConfTemplate;
+pub struct WpSecurityConfTemplate {
+    /// Render `wp-security-auth.conf`, which also asks for HTTP Basic Auth on login and WP Admin
+    pub admin_auth: bool,
+}
 
 #[derive(Template)]
 #[template(path = "nginx/common/wpcommon-php.conf.j2", escape = "none")]
@@ -81,6 +106,8 @@ pub struct LocationsConfTemplate;
 #[derive(Template)]
 #[template(path = "nginx/sites/vhost-wp.conf.j2", escape = "none")]
 pub struct VhostWpTemplate {
+    pub guard_http: String,
+    pub guard: String,
     pub domain: String,
     pub server_name: String,
     pub site_slug: String,
@@ -118,18 +145,13 @@ impl VhostWpTemplate {
         } else {
             String::new()
         };
-        let hsts_value = if site.ssl_enabled && site.hsts_enabled {
-            "max-age=31536000; includeSubDomains".to_string()
-        } else {
-            String::new()
-        };
+        let hsts_value = hsts_value(site);
         let alt_svc_value = if site.ssl_enabled && has_quic {
             r#"h3=":443"; ma=86400"#.to_string()
         } else {
             String::new()
         };
-        let custom_cache_valid =
-            site.cache_valid_200.is_some() || site.cache_valid_other.is_some();
+        let custom_cache_valid = site.cache_valid_200.is_some() || site.cache_valid_other.is_some();
         let server_name = if site.site_type == "wpsubdomain" {
             format!("{} www.{} *.{}", site.domain, site.domain, site.domain)
         } else {
@@ -137,6 +159,8 @@ impl VhostWpTemplate {
         };
 
         Self {
+            guard_http: nginx_http_block(site),
+            guard: nginx_server_block(site),
             domain: site.domain.clone(),
             server_name,
             site_slug: site.slug.clone(),
@@ -173,6 +197,8 @@ impl VhostWpTemplate {
 #[derive(Template)]
 #[template(path = "nginx/sites/vhost-php.conf.j2", escape = "none")]
 pub struct VhostPhpTemplate {
+    pub guard_http: String,
+    pub guard: String,
     pub domain: String,
     pub pool_slug: String,
     pub php_version: String,
@@ -202,6 +228,8 @@ impl VhostPhpTemplate {
             String::new()
         };
         Self {
+            guard_http: nginx_http_block(site),
+            guard: nginx_server_block(site),
             domain: site.domain.clone(),
             pool_slug,
             php_version: site
@@ -213,11 +241,7 @@ impl VhostPhpTemplate {
             ssl_key_path: format!("/etc/awxops/ssl/{}/key.pem", site.domain),
             http2_modern,
             has_quic,
-            hsts_value: if site.ssl_enabled && site.hsts_enabled {
-                "max-age=31536000; includeSubDomains".to_string()
-            } else {
-                String::new()
-            },
+            hsts_value: hsts_value(site),
             alt_svc_value: if site.ssl_enabled && has_quic {
                 r#"h3=":443"; ma=86400"#.to_string()
             } else {
@@ -231,6 +255,8 @@ impl VhostPhpTemplate {
 #[derive(Template)]
 #[template(path = "nginx/sites/vhost-html.conf.j2", escape = "none")]
 pub struct VhostHtmlTemplate {
+    pub guard_http: String,
+    pub guard: String,
     pub domain: String,
     pub ssl_enabled: bool,
     pub ssl_cert_path: String,
@@ -244,17 +270,15 @@ pub struct VhostHtmlTemplate {
 impl VhostHtmlTemplate {
     pub fn from_site(site: &SiteRecord, http2_modern: bool, has_quic: bool) -> Self {
         Self {
+            guard_http: nginx_http_block(site),
+            guard: nginx_server_block(site),
             domain: site.domain.clone(),
             ssl_enabled: site.ssl_enabled,
             ssl_cert_path: format!("/etc/awxops/ssl/{}/fullchain.pem", site.domain),
             ssl_key_path: format!("/etc/awxops/ssl/{}/key.pem", site.domain),
             http2_modern,
             has_quic,
-            hsts_value: if site.ssl_enabled && site.hsts_enabled {
-                "max-age=31536000; includeSubDomains".to_string()
-            } else {
-                String::new()
-            },
+            hsts_value: hsts_value(site),
             alt_svc_value: if site.ssl_enabled && has_quic {
                 r#"h3=":443"; ma=86400"#.to_string()
             } else {
@@ -267,6 +291,8 @@ impl VhostHtmlTemplate {
 #[derive(Template)]
 #[template(path = "nginx/sites/vhost-proxy.conf.j2", escape = "none")]
 pub struct VhostProxyTemplate {
+    pub guard_http: String,
+    pub guard: String,
     pub domain: String,
     pub proxy_target: String,
     pub ssl_enabled: bool,
@@ -281,6 +307,8 @@ pub struct VhostProxyTemplate {
 impl VhostProxyTemplate {
     pub fn from_site(site: &SiteRecord, http2_modern: bool, has_quic: bool) -> Self {
         Self {
+            guard_http: nginx_http_block(site),
+            guard: nginx_server_block(site),
             domain: site.domain.clone(),
             proxy_target: site
                 .proxy_target
@@ -291,11 +319,7 @@ impl VhostProxyTemplate {
             ssl_key_path: format!("/etc/awxops/ssl/{}/key.pem", site.domain),
             http2_modern,
             has_quic,
-            hsts_value: if site.ssl_enabled && site.hsts_enabled {
-                "max-age=31536000; includeSubDomains".to_string()
-            } else {
-                String::new()
-            },
+            hsts_value: hsts_value(site),
             alt_svc_value: if site.ssl_enabled && has_quic {
                 r#"h3=":443"; ma=86400"#.to_string()
             } else {
@@ -409,6 +433,19 @@ pub struct Fail2BanDefaultsTemplate;
 #[template(path = "fail2ban/awxops.conf.j2", escape = "none")]
 pub struct Fail2BanJailTemplate {
     pub ssh_port: u16,
+}
+
+#[derive(Template)]
+#[template(path = "fail2ban/awxops-waf.conf.j2", escape = "none")]
+pub struct Fail2BanWafFilterTemplate;
+
+#[derive(Template)]
+#[template(path = "rsyslog/90-awxops-forward.conf.j2", escape = "none")]
+pub struct RsyslogForwardTemplate {
+    pub host: String,
+    pub port: u16,
+    pub dir: String,
+    pub client_cert: bool,
 }
 
 #[derive(Template)]
@@ -554,7 +591,68 @@ pub struct SystemdMariaDbDropInTemplate {
 
 #[derive(Template)]
 #[template(path = "systemd/php-fpm-awxops.conf.j2", escape = "none")]
-pub struct SystemdPhpFpmDropInTemplate;
+pub struct SystemdPhpFpmDropInTemplate {
+    pub no_new_privileges: bool,
+}
+
+#[derive(Template)]
+#[template(path = "systemd/awxops-redis@.service.j2", escape = "none")]
+pub struct SystemdRedisSiteTemplate;
+
+#[derive(Template)]
+#[template(path = "systemd/awxops-backup.service.j2", escape = "none")]
+pub struct SystemdBackupServiceTemplate;
+
+#[derive(Template)]
+#[template(path = "systemd/awxops-backup.timer.j2", escape = "none")]
+pub struct SystemdBackupTimerTemplate;
+
+#[derive(Template)]
+#[template(path = "systemd/awxops-daily.service.j2", escape = "none")]
+pub struct SystemdDailyServiceTemplate;
+
+#[derive(Template)]
+#[template(path = "systemd/awxops-daily.timer.j2", escape = "none")]
+pub struct SystemdDailyTimerTemplate;
+
+#[derive(Template)]
+#[template(path = "logrotate/awxops-waf.j2", escape = "none")]
+pub struct LogrotateWafTemplate;
+
+#[derive(Template)]
+#[template(path = "systemd/awxops-egress.service.j2", escape = "none")]
+pub struct SystemdEgressServiceTemplate;
+
+#[derive(Template)]
+#[template(path = "redis/site.conf.j2", escape = "none")]
+pub struct RedisSiteConfTemplate {
+    pub socket: String,
+    pub user: String,
+    pub maxmemory_mb: u64,
+}
+
+#[derive(Template)]
+#[template(path = "wordpress/awxops-security.php.j2", escape = "none")]
+pub struct WpSecurityMuPluginTemplate {
+    pub hide_users: bool,
+    pub require_2fa: bool,
+    pub admin_alerts: bool,
+    pub app_passwords: String,
+    pub queue: String,
+}
+
+impl WpSecurityMuPluginTemplate {
+    pub fn from_site(site: &SiteRecord) -> Self {
+        let sec = &site.security;
+        Self {
+            hide_users: sec.hide_users,
+            require_2fa: sec.require_2fa,
+            admin_alerts: sec.admin_alerts,
+            app_passwords: sec.app_passwords.clone(),
+            queue: format!("/var/www/{}/tmp/admin-events.log", site.domain),
+        }
+    }
+}
 
 #[derive(Template)]
 #[template(path = "systemd/var-cache-nginx-tmpfs.mount.j2", escape = "none")]
@@ -562,7 +660,11 @@ pub struct SystemdNginxTmpfsMountTemplate {
     pub tmpfs_size: String,
 }
 
-pub fn render_site_vhost(site: &SiteRecord, http2_modern: bool, has_quic: bool) -> crate::error::Result<String> {
+pub fn render_site_vhost(
+    site: &SiteRecord,
+    http2_modern: bool,
+    has_quic: bool,
+) -> crate::error::Result<String> {
     let rendered = match site.site_type.as_str() {
         "wp" | "wpsubdir" | "wpsubdomain" => {
             VhostWpTemplate::from_site(site, http2_modern, has_quic).render()?
@@ -586,15 +688,24 @@ mod tests {
 
     #[test]
     fn both_wp_security_files_block_the_same_paths() {
-        let deny_rule = |text: &str| {
-            text.lines()
-                .find(|l| l.starts_with("location") && l.contains("wp-config"))
+        let locations = |admin_auth: bool| -> Vec<String> {
+            WpSecurityConfTemplate { admin_auth }
+                .render()
+                .unwrap()
+                .lines()
+                .filter(|l| l.starts_with("location"))
                 .map(str::to_string)
+                .collect()
         };
-        let plain = deny_rule(&WpSecurityConfTemplate.render().unwrap());
-        assert!(plain.is_some());
-        assert_eq!(plain, deny_rule(&WpSecurityAuthConfTemplate.render().unwrap()));
+        let plain = locations(false);
+        let mut auth = locations(true);
+        assert!(plain.iter().any(|l| l.contains("wp-config")));
+        auth.retain(|l| {
+            l != "location = /wp-admin/admin-ajax.php {" && l != "location ^~ /wp-admin/ {"
+        });
+        assert_eq!(plain, auth);
     }
+
     use crate::config::profile::{compute_profile, HardwareInfo, ScalingOptions, StorageKind};
 
     fn profile_1gb() -> ComputedProfile {
@@ -643,7 +754,9 @@ mod tests {
         assert!(red.contains("save \"\""));
         assert!(red.contains("databases 64"));
 
-        let php = PhpIniTemplate::from_profile(&p, true, "UTC").render().unwrap();
+        let php = PhpIniTemplate::from_profile(&p, true, "UTC")
+            .render()
+            .unwrap();
         assert!(php.contains("date.timezone = UTC"));
         assert!(php.contains("memory_limit = 128M"));
         assert!(php.contains("opcache.memory_consumption = 96"));
@@ -684,6 +797,7 @@ mod tests {
             is_enabled: true,
             proxy_target: None,
             alias_target: None,
+            security: Default::default(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -715,9 +829,12 @@ mod tests {
         assert!(!jail_conf.contains("allowipv6"));
         assert!(jail_conf.contains("port = 2222"));
         // Without this the distro's `backend = systemd` leaves the website jails with no logs
-        assert_eq!(jail_conf.matches("backend = auto").count(), 3);
-        assert_eq!(jail_conf.matches("%(default/ignoreip)s").count(), 3);
-        assert!(Fail2BanDefaultsTemplate.render().unwrap().contains("[DEFAULT]\nignoreip = "));
+        assert_eq!(jail_conf.matches("backend = auto").count(), 4);
+        assert_eq!(jail_conf.matches("%(default/ignoreip)s").count(), 4);
+        assert!(Fail2BanDefaultsTemplate
+            .render()
+            .unwrap()
+            .contains("[DEFAULT]\nignoreip = "));
 
         // Fail2Ban matches this after cutting out the date, which leaves `[]`
         let filter = Fail2BanWpLoginFilterTemplate.render().unwrap();
@@ -779,6 +896,7 @@ mod tests {
             is_enabled: true,
             proxy_target: None,
             alias_target: None,
+            security: Default::default(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         };
@@ -839,6 +957,7 @@ mod tests {
             is_enabled: true,
             proxy_target: None,
             alias_target: None,
+            security: Default::default(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -857,7 +976,9 @@ mod tests {
         assert!(!plain_wp.contains("include /etc/nginx/common/wprocket.conf;"));
 
         let rules = WpRocketConfTemplate.render().unwrap();
-        assert!(rules.contains("/wp-content/cache/wp-rocket/$http_host$request_path/index$rocket_https.html"));
+        assert!(rules.contains(
+            "/wp-content/cache/wp-rocket/$http_host$request_path/index$rocket_https.html"
+        ));
         assert!(rules.contains("wp_rocket_bypass"));
         assert!(rules.contains("try_files $rocket_uri $uri $uri/ /index.php?$args;"));
         assert!(rules.contains("include /etc/nginx/snippets/security-headers.conf;"));
@@ -889,8 +1010,7 @@ mod tests {
         }
         .render()
         .unwrap();
-        assert!(dropin_jemalloc
-            .contains("LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2"));
+        assert!(dropin_jemalloc.contains("LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2"));
     }
 
     #[test]

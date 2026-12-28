@@ -3,13 +3,14 @@ use std::process::Command;
 use crate::error::{AwxError, Result};
 
 pub fn run_ufw(args: &[&str]) -> Result<()> {
-    let out = Command::new("ufw")
-        .args(args)
-        .output()
-        .map_err(|e| AwxError::ExternalCommandFailed {
-            cmd: format!("ufw {}", args.join(" ")),
-            detail: e.to_string(),
-        })?;
+    let out =
+        Command::new("ufw")
+            .args(args)
+            .output()
+            .map_err(|e| AwxError::ExternalCommandFailed {
+                cmd: format!("ufw {}", args.join(" ")),
+                detail: e.to_string(),
+            })?;
     if !out.status.success() {
         return Err(AwxError::ExternalCommandFailed {
             cmd: format!("ufw {}", args.join(" ")),

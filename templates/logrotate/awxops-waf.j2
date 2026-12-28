@@ -1,0 +1,13 @@
+# The awxops monitor also runs this between the daily rotations once the log passes maxsize
+/var/log/awxops/waf/*.log {
+    daily
+    maxsize 10M
+    rotate 7
+    missingok
+    notifempty
+    compress
+    sharedscripts
+    postrotate
+        [ -s /run/nginx.pid ] && kill -USR1 $(cat /run/nginx.pid) || true
+    endscript
+}

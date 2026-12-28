@@ -3,3 +3,25 @@
 Environment=MALLOC_ARENA_MAX=2
 # If the kernel OOM killer runs anyway, it takes a PHP worker before MariaDB
 OOMScoreAdjust=300
+
+# What a hacked site can do to the rest of the server
+{%- if no_new_privileges %}
+NoNewPrivileges=yes
+{%- else %}
+# NoNewPrivileges is left out: PHP's mail() needs this server's setuid/setgid mail program
+{%- endif %}
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_SYS_NICE CAP_SYS_RESOURCE
+ProtectSystem=full
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+InaccessiblePaths=-/etc/awxops -/var/lib/awxops/awxops.db -/var/backups/awxops

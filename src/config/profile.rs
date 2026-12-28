@@ -325,8 +325,7 @@ pub fn compute_profile(hw: &HardwareInfo, opts: &ScalingOptions) -> ComputedProf
     // 6. Extra PHP versions
     let extra_versions = opts.php_versions.saturating_sub(1);
     if extra_versions > 0 {
-        avail_php_mb -=
-            ((tier.opcache_memory_consumption as f64) + 30.0) * (extra_versions as f64);
+        avail_php_mb -= ((tier.opcache_memory_consumption as f64) + 30.0) * (extra_versions as f64);
     }
 
     let worker_mb = if opts.woo_present { 55.0 } else { 40.0 };
@@ -578,7 +577,10 @@ mod tests {
         for (ram, exp_wp, exp_woo, exp_pool, exp_log, exp_redis) in cases {
             let hw = hw_for(ram, 4);
             let p_wp = compute_profile(&hw, &ScalingOptions::default());
-            assert_eq!(p_wp.php_global_max_children, exp_wp, "WP workers at {ram}MB");
+            assert_eq!(
+                p_wp.php_global_max_children, exp_wp,
+                "WP workers at {ram}MB"
+            );
             assert_eq!(p_wp.innodb_buffer_pool_size_mb, exp_pool, "pool at {ram}MB");
             assert_eq!(p_wp.innodb_log_file_size_mb, exp_log, "log at {ram}MB");
             assert_eq!(p_wp.redis_maxmemory_mb, exp_redis, "redis at {ram}MB");
@@ -590,7 +592,10 @@ mod tests {
                     ..Default::default()
                 },
             );
-            assert_eq!(p_woo.php_global_max_children, exp_woo, "Woo workers at {ram}MB");
+            assert_eq!(
+                p_woo.php_global_max_children, exp_woo,
+                "Woo workers at {ram}MB"
+            );
         }
     }
 
@@ -629,7 +634,10 @@ mod tests {
     fn budget_allocation_matches_doc_02() {
         assert_eq!(allocate_php_worker_budget(7, 1, false).unwrap(), vec![7]);
         assert_eq!(allocate_php_worker_budget(7, 2, false).unwrap(), vec![4, 3]);
-        assert_eq!(allocate_php_worker_budget(7, 3, false).unwrap(), vec![3, 2, 2]);
+        assert_eq!(
+            allocate_php_worker_budget(7, 3, false).unwrap(),
+            vec![3, 2, 2]
+        );
         let err = allocate_php_worker_budget(7, 4, false).unwrap_err();
         assert_eq!(err.exit_code(), 4);
         assert!(!err.to_string().contains("--pool=shared"));
@@ -670,6 +678,7 @@ mod tests {
             is_enabled: enabled,
             proxy_target: None,
             alias_target: None,
+            security: Default::default(),
             created_at: String::new(),
             updated_at: String::new(),
         };

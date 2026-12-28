@@ -1,0 +1,12 @@
+[Unit]
+Description=awxops daily security checks, updates and reports
+After=network-online.target mariadb.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/awxops/monitor.env
+ExecStart=/usr/local/bin/awxops maintenance --daily --yes
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=6h

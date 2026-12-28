@@ -1,0 +1,165 @@
+# Managed by awxops: request filter, rate limits and access rules shared by every site.
+# Each site switches them with variables in its own `server` block; common/request-guard.conf
+# applies them. Adapted from the ideas in BBQ Firewall (https://github.com/WPPlugins/block-bad-queries).
+{%- if set_timeouts %}
+
+# Free connections of clients that send or read too slowly
+client_header_timeout 15s;
+client_body_timeout 30s;
+send_timeout 30s;
+reset_timedout_connection on;
+{%- endif %}
+
+# --- Request filter -----------------------------------------------------------------------
+# One map per rule. The key is "<rules this site skips>|<URL as it was sent>", so a skipped
+# rule never hides a match of another. (?:\s|...) covers the ways to write a space in a URL.
+
+map "$awx_waf_skip|$request_uri" $awx_rule_sqli {
+    default "";
+    "~*^(?![^|]*,sqli,)[^|]*\|.*union(?:\+|%20|%0[9a-d]|/\*[^*]*\*/)+(?:(?:all|distinct)(?:\+|%20|%0[9a-d]|/\*[^*]*\*/)+)?select(?:\+|%20|%0[9a-d]|/\*[^*]*\*/|\(|%28)+(?:null|[0-9]|@|%40|\*|%2a|'|%27|%22|char|concat|group_concat|load_file|user|version|database|[^&]{1,200}(?:\+|%20|\*/)from(?:\+|%20|/\*))" "sqli,";
+    "~*^(?![^|]*,sqli,)[^|]*\|.*(?:sleep|benchmark|pg_sleep)(?:\(|%28)(?:\+|%20|'|%27)*[0-9]" "sqli,";
+    "~*^(?![^|]*,sqli,)[^|]*\|.*waitfor(?:\+|%20|/\*[^*]*\*/)+delay(?:\+|%20|'|%27)" "sqli,";
+    "~*^(?![^|]*,sqli,)[^|]*\|.*into(?:\+|%20|%0[9a-d]|/\*[^*]*\*/)+(?:out|dump)file" "sqli,";
+    "~*^(?![^|]*,sqli,)[^|]*\|.*(?:load_file|extractvalue|updatexml|group_concat|dbms_pipe\.receive_message)(?:\(|%28)" "sqli,";
+    "~*^(?![^|]*,sqli,)[^|]*\|.*information_schema(?:\.|%2e|`|%60)" "sqli,";
+    "~*^(?![^|]*,sqli,)[^|]*\|.*(?:'|%27|\"|%22)(?:\+|%20|\)|%29)*(?:or|and)(?:\+|%20)+(?:'|%27|\"|%22)?([0-9a-z]+)(?:'|%27|\"|%22)?(?:\+|%20)*(?:=|%3d)(?:\+|%20)*(?:'|%27|\"|%22)?\1" "sqli,";
+}
+
+map "$awx_waf_skip|$request_uri" $awx_rule_xss {
+    default "";
+    # The block editor sends block HTML to this endpoint in the URL
+    "~*^[^|]*\|(?:/[^/?]+)?/wp-json/wp/v2/block-renderer/" "";
+    "~*^(?![^|]*,xss,)[^|]*\|.*(?:<|%(?:25)*3c)(?:/|%2f|\+|%20)*(?:script|iframe|object|embed|svg)(?![a-z0-9_-])" "xss,";
+    "~*^(?![^|]*,xss,)[^|]*\|.*(?:<|%(?:25)*3c)[a-z][^>]{0,200}?(?:/|%2f|\+|%20|%09|%0a|%0d|%22|%27|'|\")on[a-z]{3,20}(?:\+|%20)*(?:=|%3d)" "xss,";
+    "~*^(?![^|]*,xss,)[^|]*\|.*(?:=|%3d|%22|%27|'|\")(?:java|vb)script(?::|%(?:25)*3a)(?!\+|%20|&|$)" "xss,";
+    "~*^(?![^|]*,xss,)[^|]*\|.*data(?::|%3a)text(?:/|%2f)html" "xss,";
+}
+
+map "$awx_waf_skip|$request_uri" $awx_rule_traversal {
+    default "";
+    "~*^(?![^|]*,traversal,)[^|]*\|[^?]*\?.*(?:\.|%(?:25)*2e){2}(?:/|\\\\|%(?:25)*2f|%(?:25)*5c)" "traversal,";
+}
+
+map "$awx_waf_skip|$request_uri" $awx_rule_nullbyte {
+    default "";
+    "~*^(?![^|]*,nullbyte,)[^|]*\|.*%00" "nullbyte,";
+}
+
+map "$awx_waf_skip|$request_uri" $awx_rule_linebreak {
+    default "";
+    # Line breaks are normal in text that the dashboard and the REST API send in a URL
+    "~*^[^|]*\|(?:/[^/?]+)?/(?:wp-admin|wp-json)/[^?]*\?" "";
+    "~*^(?![^|]*,linebreak,)[^|]*\|.*%0[ad]" "linebreak,";
+}
+
+map "$awx_waf_skip|$request_uri" $awx_rule_sysfile {
+    default "";
+    "~*^(?![^|]*,sysfile,)[^|]*\|.*(?:/|%(?:25)*2f)etc(?:/|%(?:25)*2f)+(?:passwd|shadow|group|hosts|issue)(?![a-z0-9_-])" "sysfile,";
+    "~*^(?![^|]*,sysfile,)[^|]*\|.*proc(?:/|%2f)+self(?:/|%2f)+(?:environ|cmdline|maps|fd)" "sysfile,";
+    "~*^(?![^|]*,sysfile,)[^|]*\|[^?]*\?.*(?:boot|win)\.ini(?:&|%00|$)" "sysfile,";
+    "~*^(?![^|]*,sysfile,)[^|]*\|[^?]*\?(?:.*&)?[^&=]*=(?!https?(?::|%3a))[^&]*(?:/|%2f)?wp-config\.php(?:&|%00|$)" "sysfile,";
+}
+
+map "$awx_waf_skip|$request_uri" $awx_rule_rce {
+    default "";
+    # PHP stream wrappers; http(s):// parameters stay allowed
+    "~*^(?![^|]*,rce,)[^|]*\|.*(?:=|%3d)(?:php|phar|expect|zip|zlib|glob|ogg|ssh2(?:\.[a-z]+)?|rar|compress\.[a-z0-9]+|file)(?::|%3a)(?:/|%2f){2}" "rce,";
+    "~*^(?![^|]*,rce,)[^|]*\|.*(?:<|%3c)(?:\?|%3f)(?:php|=|%3d)" "rce,";
+    "~*^(?![^|]*,rce,)[^|]*\|.*(?:eval|assert|system|passthru|shell_exec|popen|proc_open|phpinfo|create_function|call_user_func(?:_array)?|base64_(?:en|de)code|file_(?:put|get)_contents)(?:\(|%28)" "rce,";
+    "~*^(?![^|]*,rce,)[^|]*\|.*(?:allow_url_include|auto_prepend_file|think(?:%5c|\\\\)app)" "rce,";
+    "~*^(?![^|]*,rce,)[^|]*\|.*(?:\$|%24)(?:\{|%7b)jndi(?::|%3a)" "rce,";
+    # Remote file inclusion: a trailing `?` cuts off what the script appends, or a name that
+    # only a script's own path variable has
+    "~*^(?![^|]*,rce,)[^|]*\|.*(?:=|%3d)(?:https?|ftp)(?::|%3a)(?:/|%2f){2}[^&]*\.(?:txt|php[0-9]?|phtml)(?:\?|%3f)(?:&|$)" "rce,";
+    "~*^(?![^|]*,rce,)[^|]*\|[^?]*\?(?:.*&)?(?:abspath|basepath|wp_?abspath|wp_path|wpconfig|include_path|mosconfig_[a-z_]+|globals(?:\[|%5b)[^=]*)=(?:https?|ftp)(?::|%3a)" "rce,";
+}
+
+map "$awx_waf_skip|$http_user_agent" $awx_rule_scanner {
+    default "";
+    "~*^(?![^|]*,scanner,)[^|]*\|.*(?:sqlmap|nikto|masscan|xrumer|zgrab|nuclei|acunetix|nessus|openvas|wpscan|dirbuster|gobuster|feroxbuster|havij|jorgee|zmeu|w3af|netsparker|arachni|commix|fimap|morfeus)" "scanner,";
+}
+
+map "$awx_waf_mode:$awx_waf_path_ok:$awx_rule_sqli$awx_rule_xss$awx_rule_traversal$awx_rule_nullbyte$awx_rule_linebreak$awx_rule_sysfile$awx_rule_rce$awx_rule_scanner" $awx_waf_action {
+    default "";
+    "~^block:0:." block;
+    "~^log:0:." log;
+}
+
+# Path only: query strings can hold passwords and tokens
+log_format awxops_waf '$time_iso8601 $remote_addr site=$awx_site action=$awx_waf_action '
+                      'rule=$awx_rule_sqli$awx_rule_xss$awx_rule_traversal$awx_rule_nullbyte$awx_rule_linebreak$awx_rule_sysfile$awx_rule_rce$awx_rule_scanner '
+                      '"$request_method $request_path"';
+
+# --- Rate limits --------------------------------------------------------------------------
+map "$request_method:$uri?$arg_rest_route" $awx_endpoint {
+    default "";
+    "~*^POST:(?:/[^/]+)?/wp-login\.php" login;
+    "~*^POST:(?:/[^/]+)?/xmlrpc\.php" login;
+    "~*^POST:(?:/[^/]+)?/wp-comments-post\.php" comment;
+    "~*^[A-Z]+:(?:/[^/]+)?/wp-admin/admin-ajax\.php" ajax;
+    "~*^[A-Z]+:(?:/[^/]+)?/wp-json/wp/v2/media" media;
+    "~*^[A-Z]+:[^?]*\?/wp/v2/media" media;
+    "~*^[A-Z]+:(?:/[^/]+)?/wp-json[/?]" rest;
+    "~*^[A-Z]+:[^?]*\?." rest;
+}
+
+# A load balancer or proxy on a private address stands for many visitors
+geo $awx_private_addr {
+    default 0;
+    127.0.0.0/8 1;
+    10.0.0.0/8 1;
+    172.16.0.0/12 1;
+    192.168.0.0/16 1;
+    ::1 1;
+    fc00::/7 1;
+}
+map "$awx_limits:$awx_private_addr:$awx_endpoint" $awx_api_key {
+    default "";
+    "~^1:0:(?:rest|media)" $binary_remote_addr;
+}
+map "$awx_limits:$awx_private_addr:$awx_endpoint" $awx_ajax_key {
+    default "";
+    "1:0:ajax" $binary_remote_addr;
+}
+map "$awx_limits:$awx_private_addr:$awx_endpoint" $awx_comment_key {
+    default "";
+    "1:0:comment" $binary_remote_addr;
+}
+# HTTP/2 counts every request in progress, so files that Nginx sends itself are left out
+map "$awx_limits:$awx_private_addr:$uri" $awx_conn_key {
+    default "";
+    "~*^1:0:.*\.(?:css|js|mjs|map|jpe?g|gif|png|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm|mp3|pdf)$" "";
+    "~^1:0:" $binary_remote_addr;
+}
+limit_req_zone $awx_api_key zone=awx_api:2m rate=10r/s;
+limit_req_zone $awx_ajax_key zone=awx_ajax:2m rate=10r/s;
+limit_req_zone $awx_comment_key zone=awx_comment:1m rate=6r/m;
+limit_conn_zone $awx_conn_key zone=awx_conn:2m;
+
+# Largest request each public endpoint needs: about 100 KB, 1 MB and 10 MB. Anything else,
+# media uploads included, keeps client_max_body_size.
+map "$awx_endpoint:$content_length:$http_transfer_encoding" $awx_body_too_large {
+    default 0;
+    "~^login:[0-9]{6,}:" 1;
+    "~^comment:[0-9]{7,}:" 1;
+    "~^rest:[0-9]{8,}:" 1;
+    "~*^(?:login|comment):[^:]*:.*chunked" 1;
+}
+
+# --- Access rules -------------------------------------------------------------------------
+# Login and dashboard pages, without the endpoints and files that public pages use
+map $uri $awx_login_path {
+    default 0;
+    "~*^(?:/[^/]+)?/wp-admin/admin-(?:ajax|post)\.php$" 0;
+    "~*^(?:/[^/]+)?/wp-admin/(?:css|js|images)/.+\.(?:css|js|png|gif|jpe?g|svg)$" 0;
+    "~*^(?:/[^/]+)?/wp-(?:login\.php|admin)(?:/|$)" 1;
+}
+map "$awx_login_ok:$awx_login_path" $awx_login_denied {
+    default 0;
+    "0:1" 1;
+}
+map "$awx_cf_only:$awx_from_cloudflare:$uri" $awx_origin_denied {
+    default 0;
+    "~^1:0:/\.well-known/acme-challenge/" 0;
+    "~^1:0:" 1;
+}

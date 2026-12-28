@@ -20,6 +20,8 @@ pub struct AwxConfig {
     pub mariadb: MariaDbConfig,
     pub redis: RedisConfig,
     pub ssl: SslConfig,
+    pub security: SecurityConfig,
+    pub backup: BackupConfig,
     pub monitor: MonitorConfig,
     pub alerts: AlertsConfig,
     pub wordpress: WordPressConfig,
@@ -183,6 +185,103 @@ impl Default for CloudflareSslConfig {
     }
 }
 
+/// The first group of keys only sets what new sites start with.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    pub waf: String,
+    pub hide_users: bool,
+    pub require_2fa: bool,
+    pub admin_alerts: bool,
+    pub readonly_code: bool,
+    pub redis_isolation: bool,
+    pub hsts: bool,
+    pub csp: String,
+    pub egress_filter: bool,
+    pub auto_update: Vec<String>,
+
+    /// Where filtered sites may connect to anyway: `address:port` or `address`
+    pub egress_allow: Vec<String>,
+    /// Nightly WordPress audit of every site
+    pub scheduled_audit: bool,
+    /// Look up installed plugins and themes on wpvulnerability.net every night
+    pub vulnerability_check: bool,
+    /// Daily summary of blocked requests and logins through the alert channels
+    pub daily_digest: bool,
+    pub log_forward: LogForwardConfig,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            waf: "block".to_string(),
+            hide_users: true,
+            require_2fa: true,
+            admin_alerts: true,
+            readonly_code: true,
+            redis_isolation: false,
+            hsts: true,
+            csp: "report".to_string(),
+            egress_filter: true,
+            auto_update: Vec::new(),
+            egress_allow: Vec::new(),
+            scheduled_audit: true,
+            vulnerability_check: true,
+            daily_digest: false,
+            log_forward: LogForwardConfig::default(),
+        }
+    }
+}
+
+/// Set with `awxops secure --log-forward`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogForwardConfig {
+    /// `host:port` of a syslog server that accepts TLS; empty turns forwarding off
+    pub target: String,
+    pub ca_file: String,
+    pub cert_file: String,
+    pub key_file: String,
+}
+
+/// Off-site backups. `awxops backup init` sets `enabled` and `bucket`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    pub enabled: bool,
+    pub bucket: String,
+    pub frequency: String,
+    pub retention_days: i64,
+    pub keep_all_backups: bool,
+    /// Extra database backups; 0 = every 6 hours for WooCommerce sites only
+    pub db_interval_hours: u32,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    /// KiB/s; 0 = unlimited
+    pub limit_upload_kib: u64,
+    /// Age that raises an alert; 0 = derived from each site's frequency
+    pub max_age_hours: u32,
+    pub heartbeat_url_env: String,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bucket: String::new(),
+            frequency: "1d".to_string(),
+            retention_days: 180,
+            keep_all_backups: false,
+            db_interval_hours: 0,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            limit_upload_kib: 0,
+            max_age_hours: 0,
+            heartbeat_url_env: "AWXOPS_BACKUP_HEARTBEAT_URL".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorConfig {
@@ -190,6 +289,9 @@ pub struct MonitorConfig {
     pub interval_secs: u64,
     pub ram_warn_percent: f64,
     pub ram_critical_percent: f64,
+    pub swap_warn_percent: f64,
+    /// 5-minute load average per CPU core
+    pub load_warn_per_core: f64,
     pub disk_warn_percent: f64,
     pub ssl_warn_days: i64,
     pub auto_relief_php_reload: bool,
@@ -202,6 +304,8 @@ impl Default for MonitorConfig {
             interval_secs: 15,
             ram_warn_percent: 82.0,
             ram_critical_percent: 92.0,
+            swap_warn_percent: 60.0,
+            load_warn_per_core: 4.0,
             disk_warn_percent: 85.0,
             ssl_warn_days: 14,
             auto_relief_php_reload: false,
@@ -216,6 +320,7 @@ pub struct AlertsConfig {
     pub telegram: TelegramAlertConfig,
     pub webhook: WebhookAlertConfig,
     pub slack: SlackAlertConfig,
+    pub teams: TeamsAlertConfig,
     pub smtp: SmtpAlertConfig,
 }
 
@@ -226,6 +331,7 @@ impl Default for AlertsConfig {
             telegram: TelegramAlertConfig::default(),
             webhook: WebhookAlertConfig::default(),
             slack: SlackAlertConfig::default(),
+            teams: TeamsAlertConfig::default(),
             smtp: SmtpAlertConfig::default(),
         }
     }
@@ -268,6 +374,25 @@ impl Default for SlackAlertConfig {
         Self {
             enabled: false,
             webhook_url_env: "AWXOPS_SLACK_WEBHOOK".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeamsAlertConfig {
+    pub enabled: bool,
+    pub webhook_url_env: String,
+    /// Sign-in emails or Microsoft Entra object IDs
+    pub critical_mentions: Vec<String>,
+}
+
+impl Default for TeamsAlertConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            webhook_url_env: "AWXOPS_TEAMS_WEBHOOK".to_string(),
+            critical_mentions: Vec::new(),
         }
     }
 }
@@ -403,6 +528,10 @@ REDIS_PORT = 0
         let raw = include_str!("../../config.example.toml");
         let parsed: AwxConfig = toml::from_str(raw).unwrap();
         let def = AwxConfig::default();
+        assert_eq!(
+            toml::Value::try_from(&parsed).unwrap(),
+            toml::Value::try_from(&def).unwrap()
+        );
         assert_eq!(parsed.general.profile, def.general.profile);
         assert_eq!(parsed.general.timezone, def.general.timezone);
         assert_eq!(parsed.general.timezone, "Asia/Kolkata");

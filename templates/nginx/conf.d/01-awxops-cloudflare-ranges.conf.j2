@@ -1,0 +1,10 @@
+# Managed by awxops: whether the connection itself comes from Cloudflare, for
+# `awxops site update <domain> --cloudflare-only=on`.
+geo $realip_remote_addr $awx_from_cloudflare {
+    default 0;
+    127.0.0.0/8 1;
+    ::1 1;
+{%- for range in ranges %}
+    {{ range }} 1;
+{%- endfor %}
+}

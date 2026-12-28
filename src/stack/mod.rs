@@ -25,7 +25,8 @@ use crate::os::firewall::configure_default_ufw;
 use crate::os::release::{detect_nginx_capabilities, detect_os_release};
 use crate::os::swap::{probe_zram_available, resolve_zram_available, setup_zram_and_swap};
 use crate::os::systemd::{
-    apply_kernel_configs, daemon_reload, enable_now, is_active, restart, unit_memory_bytes,
+    apply_kernel_configs, daemon_reload, disable_now, enable_now, is_active, restart,
+    unit_memory_bytes,
 };
 use crate::os::users::{add_user_to_group, require_root};
 use crate::templates::*;
@@ -106,9 +107,7 @@ pub fn handle_tune(tune: TuneArgs, global: &GlobalOpts, out: &mut OutputContext)
     let scaling_opts = crate::config::profile::scaling_options_for_sites(
         &cfg,
         &sites,
-        resolve_zram_available(hw.has_zram, || {
-            !global.dry_run && probe_zram_available()
-        }),
+        resolve_zram_available(hw.has_zram, || !global.dry_run && probe_zram_available()),
     );
     let computed = compute_profile(&hw, &scaling_opts);
 
@@ -274,9 +273,12 @@ fn install_stack(
             "ca-certificates",
             "lsb-release",
             "zstd",
+            "bzip2",
             "logrotate",
             "unzip",
             "sqlite3",
+            "nftables",
+            "unattended-upgrades",
         ] {
             packages.push(base.to_string());
         }
@@ -363,7 +365,7 @@ fn install_stack(
     fs::create_dir_all("/etc/awxops/secrets")?;
     fs::create_dir_all("/etc/awxops/ssl")?;
     fs::create_dir_all("/etc/awxops/collections")?;
-    fs::create_dir_all("/var/log/awxops")?;
+    ensure_waf_log()?;
     fs::create_dir_all("/var/lib/awxops/shared-tmp")?;
     if !Path::new(CONFIG_PATH).exists() {
         if flags.nginx_repo.is_none() && !flags.redis_persist && cfg.php.default_version == "8.4" {
@@ -418,12 +420,9 @@ fn install_stack(
             TmpfilesThpTemplate.render()?.as_bytes(),
             0o644,
         )?;
-        atomic_write_file(
-            Path::new("/etc/logrotate.d/awxops"),
-            LogrotateTemplate.render()?.as_bytes(),
-            0o644,
-        )?;
+        write_logrotate()?;
         apply_kernel_configs()?;
+        turn_on_automatic_updates(out);
     }
 
     // 5. Remove distro default PHP www pool and Nginx default site
@@ -641,6 +640,12 @@ fn remove_stack(
         return Ok(());
     }
 
+    if all {
+        // They need what is being removed, and would report failures every day
+        for timer in ["awxops-daily.timer", "awxops-backup.timer"] {
+            let _ = disable_now(timer);
+        }
+    }
     if !pkgs.is_empty() {
         let refs: Vec<&str> = pkgs.iter().map(|s| s.as_str()).collect();
         apt_remove(&refs, purge)?;
@@ -888,9 +893,7 @@ fn reset_stack(
         &crate::config::profile::scaling_options_for_sites(
             &cfg,
             &sites,
-            resolve_zram_available(hw.has_zram, || {
-                !global.dry_run && probe_zram_available()
-            }),
+            resolve_zram_available(hw.has_zram, || !global.dry_run && probe_zram_available()),
         ),
     );
 
@@ -946,10 +949,20 @@ fn ensure_nginx_logs() {
     }
 }
 
+/// Nginx can't create the directory, and Fail2Ban doesn't start a jail without its log file.
+pub fn ensure_waf_log() -> Result<()> {
+    fs::create_dir_all(WAF_LOG_DIR)?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(Path::new(WAF_LOG_DIR).join("waf.log"))?;
+    Ok(())
+}
+
 pub const FAIL2BAN_JAIL_CONF: &str = "/etc/fail2ban/jail.d/awxops.conf";
 
 /// Every Fail2Ban file awxops manages. Without `ssh_port`, the port already in use is kept.
-pub fn fail2ban_configs(ssh_port: Option<u16>) -> Result<[(&'static str, String); 4]> {
+pub fn fail2ban_configs(ssh_port: Option<u16>) -> Result<[(&'static str, String); 5]> {
     let ssh_port = ssh_port
         .or_else(|| fail2ban_ssh_port(&fs::read_to_string(FAIL2BAN_JAIL_CONF).ok()?))
         .unwrap_or(22);
@@ -961,6 +974,10 @@ pub fn fail2ban_configs(ssh_port: Option<u16>) -> Result<[(&'static str, String)
         (
             "/etc/fail2ban/filter.d/awxops-wplogin.conf",
             Fail2BanWpLoginFilterTemplate.render()?,
+        ),
+        (
+            "/etc/fail2ban/filter.d/awxops-waf.conf",
+            Fail2BanWafFilterTemplate.render()?,
         ),
         (
             "/etc/fail2ban/jail.d/00-awxops.conf",
@@ -984,6 +1001,10 @@ fn fail2ban_ssh_port(jail_conf: &str) -> Option<u16> {
 }
 
 const CLOUDFLARE_REALIP_CONF: &str = "/etc/nginx/conf.d/01-cloudflare-realip.conf";
+const CLOUDFLARE_RANGES_CONF: &str = "/etc/nginx/conf.d/01-awxops-cloudflare-ranges.conf";
+const NGINX_SECURITY_CONF: &str = "/etc/nginx/conf.d/02-awxops-security.conf";
+const REQUEST_GUARD_CONF: &str = "/etc/nginx/common/request-guard.conf";
+pub const WAF_LOG_DIR: &str = "/var/log/awxops/waf";
 pub const AWXOPS_LOG_FORMAT_CONF: &str = "/etc/nginx/conf.d/00-awxops-log-format.conf";
 pub const WPROCKET_COMMON_CONF: &str = "/etc/nginx/common/wprocket.conf";
 pub const AWXOPS_LOG_FORMAT_CONTENT: &str = "\
@@ -993,14 +1014,16 @@ log_format awxops_cache '$remote_addr - $remote_user [$time_local] \"$request\" 
                         '\"$http_user_agent\" cache=$upstream_cache_status';
 ";
 
-/// Whether an admin's own config already sets `real_ip_header` for the whole server.
-fn has_own_real_ip_setup(nginx_dir: &Path, check_nginx_conf: bool) -> bool {
+/// Whether an admin's own config already sets `directive` for the whole server.
+fn own_config_sets(nginx_dir: &Path, check_nginx_conf: bool, directive: &str) -> bool {
     let mut files: Vec<PathBuf> = fs::read_dir(nginx_dir.join("conf.d"))
         .map(|entries| entries.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
     files.retain(|p| {
         p.extension().is_some_and(|x| x == "conf")
-            && p.file_name() != Path::new(CLOUDFLARE_REALIP_CONF).file_name()
+            && ![CLOUDFLARE_REALIP_CONF, NGINX_SECURITY_CONF]
+                .iter()
+                .any(|own| p.file_name() == Path::new(own).file_name())
     });
     if check_nginx_conf {
         files.push(nginx_dir.join("nginx.conf"));
@@ -1008,9 +1031,36 @@ fn has_own_real_ip_setup(nginx_dir: &Path, check_nginx_conf: bool) -> bool {
     files.iter().any(|p| {
         fs::read_to_string(p).is_ok_and(|text| {
             text.lines()
-                .any(|l| l.trim_start().starts_with("real_ip_header"))
+                .any(|l| l.split_whitespace().next() == Some(directive))
         })
     })
+}
+
+/// Add the shared Nginx files if an older awxops wrote the ones on this server: a site's own
+/// config relies on them, and Nginx would reject it.
+pub fn ensure_nginx_shared_configs(tx: &mut ConfigTransaction, cfg: &AwxConfig) -> Result<()> {
+    let current = [
+        REQUEST_GUARD_CONF,
+        NGINX_SECURITY_CONF,
+        WPROCKET_COMMON_CONF,
+        AWXOPS_LOG_FORMAT_CONF,
+    ]
+    .iter()
+    .all(|p| Path::new(p).exists());
+    if current {
+        return Ok(());
+    }
+    stage_nginx_shared_configs(tx, cfg, false)
+}
+
+/// Rewrite the Nginx files that all sites share, for example after Cloudflare's ranges changed.
+pub fn apply_nginx_shared_configs(cfg: &AwxConfig) -> Result<()> {
+    let mut tx = ConfigTransaction::default_new();
+    stage_nginx_shared_configs(&mut tx, cfg, false)?;
+    tx.add_validator(ValidationTarget::Nginx);
+    tx.add_reload("nginx.service", false);
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn stage_nginx_configs(
@@ -1034,18 +1084,50 @@ pub fn stage_nginx_shared_configs(
     replaces_nginx_conf: bool,
 ) -> Result<()> {
     let caps = detect_nginx_capabilities();
+    let nginx_dir = Path::new("/etc/nginx");
+    let ranges = crate::os::cloudflare::ranges();
     // Nginx rejects a second `real_ip_header`, so leave an existing real-IP setup alone
-    if has_own_real_ip_setup(Path::new("/etc/nginx"), !replaces_nginx_conf) {
+    if own_config_sets(nginx_dir, !replaces_nginx_conf, "real_ip_header") {
         if Path::new(CLOUDFLARE_REALIP_CONF).exists() {
             tx.remove_file(CLOUDFLARE_REALIP_CONF);
         }
     } else {
         tx.write_file(
             CLOUDFLARE_REALIP_CONF,
-            CloudflareRealIpTemplate.render()?,
+            CloudflareRealIpTemplate {
+                ranges: ranges.clone(),
+            }
+            .render()?,
             0o644,
         );
     }
+    tx.write_file(
+        CLOUDFLARE_RANGES_CONF,
+        CloudflareRangesTemplate { ranges }.render()?,
+        0o644,
+    );
+    let own_timeouts = [
+        "client_header_timeout",
+        "client_body_timeout",
+        "send_timeout",
+        "reset_timedout_connection",
+    ]
+    .iter()
+    .any(|d| own_config_sets(nginx_dir, !replaces_nginx_conf, d));
+    tx.write_file(
+        NGINX_SECURITY_CONF,
+        NginxSecurityTemplate {
+            set_timeouts: !own_timeouts,
+        }
+        .render()?,
+        0o644,
+    );
+    tx.write_file(REQUEST_GUARD_CONF, RequestGuardTemplate.render()?, 0o644);
+    tx.write_file(
+        "/etc/nginx/snippets/security-headers-base.conf",
+        SecurityHeadersBaseTemplate.render()?,
+        0o644,
+    );
     tx.write_file(
         "/etc/nginx/conf.d/00-default-server.conf",
         DefaultServerTemplate {
@@ -1054,11 +1136,7 @@ pub fn stage_nginx_shared_configs(
         .render()?,
         0o644,
     );
-    tx.write_file(
-        AWXOPS_LOG_FORMAT_CONF,
-        AWXOPS_LOG_FORMAT_CONTENT,
-        0o644,
-    );
+    tx.write_file(AWXOPS_LOG_FORMAT_CONF, AWXOPS_LOG_FORMAT_CONTENT, 0o644);
     tx.write_file(
         "/etc/nginx/snippets/security-headers.conf",
         SecurityHeadersTemplate.render()?,
@@ -1075,12 +1153,12 @@ pub fn stage_nginx_shared_configs(
     );
     tx.write_file(
         "/etc/nginx/common/wp-security.conf",
-        WpSecurityConfTemplate.render()?,
+        WpSecurityConfTemplate { admin_auth: false }.render()?,
         0o644,
     );
     tx.write_file(
         "/etc/nginx/common/wp-security-auth.conf",
-        WpSecurityAuthConfTemplate.render()?,
+        WpSecurityConfTemplate { admin_auth: true }.render()?,
         0o644,
     );
     tx.write_file(
@@ -1088,11 +1166,7 @@ pub fn stage_nginx_shared_configs(
         WpCommonPhpConfTemplate.render()?,
         0o644,
     );
-    tx.write_file(
-        WPROCKET_COMMON_CONF,
-        WpRocketConfTemplate.render()?,
-        0o644,
-    );
+    tx.write_file(WPROCKET_COMMON_CONF, WpRocketConfTemplate.render()?, 0o644);
     tx.write_file(
         "/etc/nginx/common/locations.conf",
         LocationsConfTemplate.render()?,
@@ -1158,7 +1232,10 @@ pub fn stage_php_configs(
     Ok(())
 }
 
-pub fn resolve_mariadb_flush_method(is_arm: bool, o_direct_supported: bool) -> Option<&'static str> {
+pub fn resolve_mariadb_flush_method(
+    is_arm: bool,
+    o_direct_supported: bool,
+) -> Option<&'static str> {
     if is_arm && !o_direct_supported {
         Some("fsync")
     } else {
@@ -1419,6 +1496,155 @@ fn ensure_nginx_tmpfs_mount(computed: &ComputedProfile) -> Result<()> {
     Ok(())
 }
 
+/// Write `text` if the file differs. Returns whether it did.
+fn write_if_changed(path: &str, text: &str) -> Result<bool> {
+    if fs::read_to_string(path).is_ok_and(|old| old == text) {
+        return Ok(false);
+    }
+    atomic_write_file(Path::new(path), text.as_bytes(), 0o644)?;
+    Ok(true)
+}
+
+/// Whether the local mail program needs setuid or setgid, which `NoNewPrivileges` turns off.
+fn mail_needs_privileges() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    [
+        "/usr/sbin/postdrop",
+        "/usr/sbin/sendmail",
+        "/usr/sbin/exim4",
+    ]
+    .iter()
+    .any(|p| fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o6000 != 0))
+}
+
+fn write_php_dropin(ver: &str) -> Result<bool> {
+    write_if_changed(
+        &format!("/etc/systemd/system/php{ver}-fpm.service.d/awxops.conf"),
+        &SystemdPhpFpmDropInTemplate {
+            no_new_privileges: !mail_needs_privileges(),
+        }
+        .render()?,
+    )
+}
+
+fn write_core_units() -> Result<bool> {
+    let units = [
+        ("awxops-purge@.path", SystemdPurgePathTemplate.render()?),
+        (
+            "awxops-purge@.service",
+            SystemdPurgeServiceTemplate.render()?,
+        ),
+        (
+            "awxops-ssl-renew.service",
+            SystemdSslRenewServiceTemplate.render()?,
+        ),
+        (
+            "awxops-ssl-renew.timer",
+            SystemdSslRenewTimerTemplate.render()?,
+        ),
+        (
+            "awxops-wpcron.service",
+            SystemdWpCronServiceTemplate.render()?,
+        ),
+        ("awxops-wpcron.timer", SystemdWpCronTimerTemplate.render()?),
+        (
+            "awxops-daily.service",
+            SystemdDailyServiceTemplate.render()?,
+        ),
+        ("awxops-daily.timer", SystemdDailyTimerTemplate.render()?),
+        (
+            "awxops-backup.service",
+            crate::templates::SystemdBackupServiceTemplate.render()?,
+        ),
+        (
+            "awxops-backup.timer",
+            crate::templates::SystemdBackupTimerTemplate.render()?,
+        ),
+        ("awxops-redis@.service", SystemdRedisSiteTemplate.render()?),
+    ];
+    let mut changed = false;
+    for (name, text) in units {
+        changed |= write_if_changed(&format!("/etc/systemd/system/{name}"), &text)?;
+    }
+    Ok(changed)
+}
+
+fn write_logrotate() -> Result<()> {
+    write_if_changed("/etc/logrotate.d/awxops", &LogrotateTemplate.render()?)?;
+    write_if_changed(
+        "/etc/logrotate.d/awxops-waf",
+        &LogrotateWafTemplate.render()?,
+    )?;
+    Ok(())
+}
+
+pub fn installed_php_versions() -> Vec<String> {
+    let mut versions: Vec<String> = fs::read_dir("/etc/php")
+        .map(|d| {
+            d.flatten()
+                .filter(|e| e.path().join("fpm/php-fpm.conf").exists())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    versions.sort();
+    versions
+}
+
+fn turn_on_automatic_updates(out: &mut OutputContext) {
+    match crate::os::apt::ensure_automatic_updates() {
+        Ok(true) => {}
+        Ok(false) => out.warn("Automatic security updates of the operating system are turned off in /etc/apt/apt.conf.d. Turn them on, or run `awxops maintenance --security-only` often."),
+        Err(e) => out.warn(format!("Automatic security updates were not configured: {e}")),
+    }
+}
+
+/// Bring services and timers that an older awxops set up to this version. Only for servers where
+/// `awxops stack install` ran.
+pub fn refresh_system_files(out: &mut OutputContext) -> Result<()> {
+    if !Path::new("/etc/systemd/system/awxops-wpcron.timer").exists() {
+        return Ok(());
+    }
+    let missing: Vec<&str> = [
+        ("nftables", "/usr/sbin/nft"),
+        ("unattended-upgrades", "/usr/bin/unattended-upgrade"),
+    ]
+    .iter()
+    .filter(|(_, path)| !Path::new(path).exists())
+    .map(|(package, _)| *package)
+    .collect();
+    if let Err(e) = crate::os::apt::apt_install(&missing) {
+        out.warn(format!("Could not install {}: {e}", missing.join(" and ")));
+    }
+    turn_on_automatic_updates(out);
+    let mut changed = write_core_units()?;
+    if Path::new("/etc/systemd/system/awxops-monitor.service").exists() {
+        let monitor = write_if_changed(
+            "/etc/systemd/system/awxops-monitor.service",
+            &SystemdMonitorServiceTemplate.render()?,
+        )?;
+        changed |= monitor;
+    }
+    let mut restart_php = Vec::new();
+    for ver in installed_php_versions() {
+        if write_php_dropin(&ver)? {
+            restart_php.push(ver);
+        }
+    }
+    write_logrotate()?;
+    if changed || !restart_php.is_empty() {
+        daemon_reload()?;
+    }
+    for ver in restart_php {
+        restart(&format!("php{ver}-fpm.service"))?;
+    }
+    // It still runs the binary from before an update
+    if is_active("awxops-monitor.service") {
+        restart("awxops-monitor.service")?;
+    }
+    enable_now("awxops-daily.timer")
+}
+
 fn install_systemd_units_scoped(
     full_install: bool,
     php_ver: Option<&str>,
@@ -1426,61 +1652,22 @@ fn install_systemd_units_scoped(
     enable_monitor: bool,
 ) -> Result<()> {
     if let Some(ver) = php_ver {
-        atomic_write_file(
-            Path::new(&format!(
-                "/etc/systemd/system/php{ver}-fpm.service.d/awxops.conf"
-            )),
-            SystemdPhpFpmDropInTemplate.render()?.as_bytes(),
-            0o644,
-        )?;
+        write_php_dropin(ver)?;
     }
     if want_mariadb {
         let jemalloc_path = detect_jemalloc_path(JEMALLOC_CANDIDATES).unwrap_or_default();
-        atomic_write_file(
-            Path::new("/etc/systemd/system/mariadb.service.d/awxops.conf"),
-            SystemdMariaDbDropInTemplate { jemalloc_path }
-                .render()?
-                .as_bytes(),
-            0o644,
+        write_if_changed(
+            "/etc/systemd/system/mariadb.service.d/awxops.conf",
+            &SystemdMariaDbDropInTemplate { jemalloc_path }.render()?,
         )?;
     }
     if full_install {
-        atomic_write_file(
-            Path::new("/etc/systemd/system/awxops-purge@.path"),
-            SystemdPurgePathTemplate.render()?.as_bytes(),
-            0o644,
-        )?;
-        atomic_write_file(
-            Path::new("/etc/systemd/system/awxops-purge@.service"),
-            SystemdPurgeServiceTemplate.render()?.as_bytes(),
-            0o644,
-        )?;
-        atomic_write_file(
-            Path::new("/etc/systemd/system/awxops-ssl-renew.service"),
-            SystemdSslRenewServiceTemplate.render()?.as_bytes(),
-            0o644,
-        )?;
-        atomic_write_file(
-            Path::new("/etc/systemd/system/awxops-ssl-renew.timer"),
-            SystemdSslRenewTimerTemplate.render()?.as_bytes(),
-            0o644,
-        )?;
-        atomic_write_file(
-            Path::new("/etc/systemd/system/awxops-wpcron.service"),
-            SystemdWpCronServiceTemplate.render()?.as_bytes(),
-            0o644,
-        )?;
-        atomic_write_file(
-            Path::new("/etc/systemd/system/awxops-wpcron.timer"),
-            SystemdWpCronTimerTemplate.render()?.as_bytes(),
-            0o644,
-        )?;
+        write_core_units()?;
     }
     if full_install || enable_monitor {
-        atomic_write_file(
-            Path::new("/etc/systemd/system/awxops-monitor.service"),
-            SystemdMonitorServiceTemplate.render()?.as_bytes(),
-            0o644,
+        write_if_changed(
+            "/etc/systemd/system/awxops-monitor.service",
+            &SystemdMonitorServiceTemplate.render()?,
         )?;
     }
 
@@ -1488,6 +1675,7 @@ fn install_systemd_units_scoped(
     if full_install {
         enable_now("awxops-ssl-renew.timer")?;
         enable_now("awxops-wpcron.timer")?;
+        enable_now("awxops-daily.timer")?;
     }
     if enable_monitor {
         enable_now("awxops-monitor.service")?;
@@ -1498,14 +1686,12 @@ fn install_systemd_units_scoped(
 pub const WP_CLI_VERSION: &str = "3.0.1";
 pub const WP_CLI_URL: &str =
     "https://github.com/wp-cli/wp-cli/releases/download/v3.0.1/wp-cli-3.0.1.phar";
-pub const WP_CLI_SHA256: &str =
-    "9fa301a5a49818abc77f5a0c70656978487cefc53150c1abc3ac2562d733a161";
+pub const WP_CLI_SHA256: &str = "9fa301a5a49818abc77f5a0c70656978487cefc53150c1abc3ac2562d733a161";
 
 pub const ADMINER_VERSION: &str = "6.3.4";
 pub const ADMINER_URL: &str =
     "https://github.com/vrana/adminer/releases/download/v6.3.4/adminer-6.3.4.php";
-pub const ADMINER_SHA256: &str =
-    "97c850d110c9b3207ccdea5f83c6314f2e4faacff2607e9d9d143ac89a826b70";
+pub const ADMINER_SHA256: &str = "97c850d110c9b3207ccdea5f83c6314f2e4faacff2607e9d9d143ac89a826b70";
 
 pub const PHPMYADMIN_VERSION: &str = "5.2.3";
 pub const PHPMYADMIN_URL: &str =
@@ -1520,10 +1706,8 @@ pub const PHPREDISADMIN_SHA256: &str =
     "a3a0d51ddfd617261d09974b5173304108fea1f8ec89f54f0d90cbfb8d97a5cc";
 
 pub const PREDIS_VERSION: &str = "3.8.2";
-pub const PREDIS_URL: &str =
-    "https://github.com/predis/predis/archive/refs/tags/v3.8.2.tar.gz";
-pub const PREDIS_SHA256: &str =
-    "c1632ec2d55651c1e343b76759f5b8d76d18496403832119620f71876471eaac";
+pub const PREDIS_URL: &str = "https://github.com/predis/predis/archive/refs/tags/v3.8.2.tar.gz";
+pub const PREDIS_SHA256: &str = "c1632ec2d55651c1e343b76759f5b8d76d18496403832119620f71876471eaac";
 
 pub const COMPOSER_INSTALLER_URL: &str = "https://getcomposer.org/installer";
 pub const COMPOSER_SIG_URL: &str = "https://composer.github.io/installer.sig";
@@ -1575,7 +1759,7 @@ fn download_url_to_file(label: &str, url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn download_verified_sha256(
+pub fn download_verified_sha256(
     label: &str,
     url: &str,
     expected_sha256: &str,
@@ -1803,11 +1987,7 @@ fn install_phpredisadmin() -> Result<()> {
     )?;
 
     let autoload = "<?php\nrequire_once __DIR__ . '/predis/src/Autoloader.php';\nPredis\\Autoloader::register();\n";
-    atomic_write_file(
-        &dir.join("vendor/autoload.php"),
-        autoload.as_bytes(),
-        0o644,
-    )?;
+    atomic_write_file(&dir.join("vendor/autoload.php"), autoload.as_bytes(), 0o644)?;
 
     let config_inc = r#"<?php
 $config = array(
@@ -1882,14 +2062,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conf_d = dir.path().join("conf.d");
         fs::create_dir(&conf_d).unwrap();
-        fs::write(dir.path().join("nginx.conf"), "http {\n    real_ip_header X-Real-IP;\n}\n").unwrap();
-        fs::write(conf_d.join("01-cloudflare-realip.conf"), "real_ip_header CF-Connecting-IP;\n").unwrap();
-        fs::write(conf_d.join("notes.conf"), "# real_ip_header is not set here\n").unwrap();
-        assert!(!has_own_real_ip_setup(dir.path(), false));
-        assert!(has_own_real_ip_setup(dir.path(), true));
+        fs::write(
+            dir.path().join("nginx.conf"),
+            "http {\n    real_ip_header X-Real-IP;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            conf_d.join("01-cloudflare-realip.conf"),
+            "real_ip_header CF-Connecting-IP;\n",
+        )
+        .unwrap();
+        fs::write(
+            conf_d.join("notes.conf"),
+            "# real_ip_header is not set here\n",
+        )
+        .unwrap();
+        assert!(!own_config_sets(dir.path(), false, "real_ip_header"));
+        assert!(own_config_sets(dir.path(), true, "real_ip_header"));
 
-        fs::write(conf_d.join("cloudflare.conf"), "  real_ip_header CF-Connecting-IP;\n").unwrap();
-        assert!(has_own_real_ip_setup(dir.path(), false));
+        fs::write(
+            conf_d.join("cloudflare.conf"),
+            "  real_ip_header CF-Connecting-IP;\n",
+        )
+        .unwrap();
+        assert!(own_config_sets(dir.path(), false, "real_ip_header"));
     }
 
     #[test]
@@ -1939,6 +2135,7 @@ mod tests {
                 is_enabled: true,
                 proxy_target: None,
                 alias_target: None,
+                security: Default::default(),
             })
             .unwrap();
         let shared = db
@@ -1972,6 +2169,7 @@ mod tests {
                 is_enabled: true,
                 proxy_target: None,
                 alias_target: None,
+                security: Default::default(),
             })
             .unwrap();
 
@@ -1991,12 +2189,18 @@ mod tests {
                 .unwrap();
 
         // Dry-run / pre-commit: DB must be unchanged.
-        assert_eq!(db.get_site("iso.com").unwrap().unwrap().pm_max_children, Some(1));
+        assert_eq!(
+            db.get_site("iso.com").unwrap().unwrap().pm_max_children,
+            Some(1)
+        );
         assert_eq!(db.get_meta("shared_pool_max_children").unwrap(), None);
 
         // After commit + apply: DB reflects allocated values (7 split across 2 pools = 4, 3).
         plan.apply(&db).unwrap();
-        assert_eq!(db.get_site("iso.com").unwrap().unwrap().pm_max_children, Some(4));
+        assert_eq!(
+            db.get_site("iso.com").unwrap().unwrap().pm_max_children,
+            Some(4)
+        );
         assert_eq!(
             db.get_meta("shared_pool_max_children").unwrap().as_deref(),
             Some("3")
@@ -2053,6 +2257,7 @@ mod tests {
             is_enabled: true,
             proxy_target: None,
             alias_target: None,
+            security: Default::default(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -2063,9 +2268,7 @@ mod tests {
             .ops
             .iter()
             .filter_map(|op| match op {
-                crate::util::tx::StagedOp::Write { path, .. } => {
-                    Some(path.display().to_string())
-                }
+                crate::util::tx::StagedOp::Write { path, .. } => Some(path.display().to_string()),
                 _ => None,
             })
             .collect();
@@ -2090,7 +2293,10 @@ mod tests {
             detect_jemalloc_path(&["/nonexistent/libjemalloc.so.2", fake_so.to_str().unwrap()]),
             Some(fake_so.to_str().unwrap().to_string())
         );
-        assert_eq!(detect_jemalloc_path(&["/nonexistent/libjemalloc.so.2"]), None);
+        assert_eq!(
+            detect_jemalloc_path(&["/nonexistent/libjemalloc.so.2"]),
+            None
+        );
     }
 
     #[test]

@@ -8,5 +8,29 @@ server {
     listen [::]:443 quic reuseport default_server;
 {%- endif %}
     ssl_reject_handshake on;
-    return 444;
+
+    # Shared files read these, and Nginx only accepts variables that are set somewhere
+    set $awx_hsts "";
+    set $awx_alt_svc "";
+    set $awx_csp "";
+    set $awx_csp_report "";
+    set $awx_site "";
+    set $awx_waf_mode "off";
+    set $awx_waf_skip "";
+    set $awx_waf_path_ok "0";
+    set $awx_login_ok "1";
+    set $awx_cf_only "0";
+    set $awx_limits "0";
+
+    location / {
+        return 444;
+    }
+    # Read by `awxops monitor`
+    location = /awxops-nginx-status {
+        access_log off;
+        allow 127.0.0.1;
+        allow ::1;
+        deny all;
+        stub_status;
+    }
 }

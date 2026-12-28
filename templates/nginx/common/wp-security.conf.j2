@@ -1,3 +1,17 @@
+{%- macro php() %}
+    include fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass $awx_php_sock;
+    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
+    include /etc/nginx/snippets/security-headers.conf;
+{%- endmacro -%}
+{%- macro installer() %}
+    if ($awx_allow_install = "0") {
+        return 403;
+    }
+    try_files $uri =404;
+{%- call php() %}
+{%- endmacro -%}
 # Block dotfiles except ACME /.well-known/
 location ~ /\.(?!well-known).* {
     deny all;
@@ -5,28 +19,90 @@ location ~ /\.(?!well-known).* {
     log_not_found off;
 }
 
-# Block wp-config copies, database dumps, backups, logs & config files, whatever their name
-location ~* (?:/(?:readme\.html|license\.txt|wp-config[^/]*\.(?:php[^/]*|txt))|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|conf|dist|inc|ini|log|sh)|~)$ {
+# Block wp-config copies, database files, credentials, backups, logs & config files, whatever their name
+location ~* (?:/(?:readme\.html|license\.txt|error_log|wp-config[^/]*\.(?:php[^/]*|txt))|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|db|sqlite3?|mysql|cfg|pass|pwd|conf|dist|inc|ini|log|sh)|~)$ {
     deny all;
     access_log off;
     log_not_found off;
 }
 
-# Block PHP execution inside uploads & wp-content/cache
-location ~* /(?:uploads|files|wp-content/uploads)/.*\.php$ {
+# Block copies of the whole site or its database left in the web root
+location ~* ^/(?:db|database|mysql|sql|dump|wp|wordpress|www|web|website|site|html|htdocs|public_html|backups?|full)(?:[-_.]?[0-9][-_.0-9]*)?\.(?:zip|rar|7z|tar|tgz|tbz2?|txz|(?:tar\.)?(?:gz|bz2|xz|zst))$ {
+    deny all;
+    access_log off;
+    log_not_found off;
+}
+
+# Block the folders where backup plugins keep copies of the site
+location ~* /wp-content/(?:updraft|ai1wm-backups|backup-db|backups|backups-dup-(?:lite|pro)|wpvividbackups|backup-guard|backupwordpress-[^/]*|uploads/(?:backwpup|backupbuddy)[^/]*)(?:/|$) {
+    deny all;
+    access_log off;
+    log_not_found off;
+}
+
+# PHP under another extension: never run by awxops, so it would be shown as text
+location ~* \.(?:phtml|phar|pht|phps|php[0-9]+)(?:/|$) {
     deny all;
 }
 
-# Rate-limit wp-login.php against credential stuffing
+# Block PHP execution inside uploads, cache & update folders
+location ~* /(?:uploads|files|wp-content/(?:uploads|blogs\.dir|cache|upgrade|upgrade-temp-backup))/.*\.php(?:/|$) {
+    deny all;
+}
+
+# Block internal scripts that are only ever included by other files
+location ~* /wp-includes/(?!js/tinymce/wp-tinymce\.php$|ms-files\.php$).*\.php$ {
+    deny all;
+}
+location ~* /wp-admin/includes/ {
+    deny all;
+}
+location ~* /wp-install\.php$ {
+    deny all;
+}
+
+# The web installer only works until awxops or `awxops sync` finds WordPress installed
+location ~* /wp-admin/(?:install|setup-config)\.php$ {
+{%- call installer() %}
+}
+
+# Rate-limit wp-login.php against credential stuffing{% if admin_auth %} + HTTP Basic Auth gate{% endif %}
 location = /wp-login.php {
+{%- if admin_auth %}
+    auth_basic "Restricted Area";
+    auth_basic_user_file $awx_wp_admin_htpasswd;
+{%- endif %}
     limit_req zone=wp_login burst=5 nodelay;
     limit_req_status 429;
-    include fastcgi_params;
-    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-    fastcgi_pass $awx_php_sock;
-    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
-    include /etc/nginx/snippets/security-headers.conf;
+{%- call php() %}
 }
+{%- if admin_auth %}
+
+# Allow admin-ajax.php without wp-admin Basic Auth
+location = /wp-admin/admin-ajax.php {
+{%- call php() %}
+}
+
+# Protect /wp-admin/ with HTTP Basic Auth. `^~` skips the rules above, so they are repeated here.
+location ^~ /wp-admin/ {
+    auth_basic "Restricted Area";
+    auth_basic_user_file $awx_wp_admin_htpasswd;
+    try_files $uri $uri/ /wp-admin/index.php?$args;
+    location ~* ^/wp-admin/includes/ {
+        deny all;
+    }
+    location ~* (?:/\.|/error_log$|~$|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|db|sqlite3?|mysql|cfg|pass|pwd|conf|dist|inc|ini|log|sh|phtml|phar|pht|phps|php[0-9]+)$) {
+        deny all;
+    }
+    location ~* ^/wp-admin/(?:install|setup-config)\.php$ {
+{%- call installer() %}
+    }
+    location ~ \.php$ {
+        try_files $uri =404;
+{%- call php() %}
+    }
+}
+{%- endif %}
 
 # Block xmlrpc.php by default (toggleable via `awxops site update --xmlrpc=on`)
 location = /xmlrpc.php {
@@ -35,11 +111,21 @@ location = /xmlrpc.php {
     }
     limit_req zone=wp_xmlrpc burst=2 nodelay;
     limit_req_status 429;
-    include fastcgi_params;
-    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-    fastcgi_pass $awx_php_sock;
-    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
-    include /etc/nginx/snippets/security-headers.conf;
+{%- call php() %}
+}
+
+# Scripts inside an uploaded SVG or HTML file would run as part of this site
+location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\.svgz?$ {
+    access_log off;
+    log_not_found off;
+    include /etc/nginx/snippets/security-headers-base.conf;
+    add_header Content-Security-Policy "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; sandbox" always;
+    add_header Cache-Control "public, max-age=15552000, immutable";
+}
+location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\.(?:html?|xhtml|shtml|xht|mht(?:ml)?)$ {
+    include /etc/nginx/snippets/security-headers-base.conf;
+    add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+    add_header Content-Disposition "attachment" always;
 }
 
 # Static asset caching + suppress noisy logs

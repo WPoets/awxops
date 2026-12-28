@@ -180,15 +180,21 @@ http {
 **Critical SpinupWP Lesson:** In Nginx, any `location` block that uses `add_header` (such as `add_header X-Cache-Status` inside `location ~ \.php$`) **drops all server-level `add_header` directives**.  
 Therefore, `awxops` includes `security-headers.conf` explicitly in both the `server` block AND the `location ~ \.php$` / static asset blocks:
 ```nginx
+include /etc/nginx/snippets/security-headers-base.conf;
+# Nginx leaves out a header whose value is empty
+add_header Content-Security-Policy $awx_csp always;
+add_header Content-Security-Policy-Report-Only $awx_csp_report always;
+```
+`/etc/nginx/snippets/security-headers-base.conf` holds the headers that every response gets. Uploaded SVG and HTML files include it directly, because they have a stricter policy of their own (§2.4):
+```nginx
 add_header X-Frame-Options "SAMEORIGIN" always;
 add_header X-Content-Type-Options "nosniff" always;
 add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
-# Per-site values come from variables the vhost sets (§2.5). Nginx skips a header whose value is empty,
-# so one shared snippet serves sites with and without HSTS or HTTP/3.
-add_header Strict-Transport-Security $awx_hsts always;   # "max-age=31536000; includeSubDomains" with --hsts, else ""
+add_header Strict-Transport-Security $awx_hsts always;   # "max-age=31536000" with HSTS, else ""
 add_header Alt-Svc $awx_alt_svc always;                  # 'h3=":443"; ma=86400' on SSL sites, else ""
 ```
+Per-site values come from variables the vhost sets (§2.5), so the shared snippets serve sites with and without HSTS, HTTP/3 or a policy.
 
 ### 2.3 WordPress FastCGI Cache Rules (`/etc/nginx/common/wpfc.conf`)
 Combines WordOps + SpinupWP + WooCommerce bypass rules. Like every file in `common/`, it is shared by all sites and reads per-site values (`$awx_php_sock`) from the vhost (§2.5):
@@ -248,16 +254,59 @@ location ~ /\.(?!well-known).* {
     log_not_found off;
 }
 
-# Block wp-config copies, database dumps, backups, logs & config files, whatever their name
-location ~* (?:/(?:readme\.html|license\.txt|wp-config[^/]*\.(?:php[^/]*|txt))|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|conf|dist|inc|ini|log|sh)|~)$ {
+# Block wp-config copies, database files, credentials, backups, logs & config files, whatever their name
+location ~* (?:/(?:readme\.html|license\.txt|error_log|wp-config[^/]*\.(?:php[^/]*|txt))|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|db|sqlite3?|mysql|cfg|pass|pwd|conf|dist|inc|ini|log|sh)|~)$ {
     deny all;
     access_log off;
     log_not_found off;
 }
 
-# Block PHP execution inside uploads & wp-content/cache
-location ~* /(?:uploads|files|wp-content/uploads)/.*\.php$ {
+# Block copies of the whole site or its database left in the web root
+location ~* ^/(?:db|database|mysql|sql|dump|wp|wordpress|www|web|website|site|html|htdocs|public_html|backups?|full)(?:[-_.]?[0-9][-_.0-9]*)?\.(?:zip|rar|7z|tar|tgz|tbz2?|txz|(?:tar\.)?(?:gz|bz2|xz|zst))$ {
     deny all;
+    access_log off;
+    log_not_found off;
+}
+
+# Block the folders where backup plugins keep copies of the site
+location ~* /wp-content/(?:updraft|ai1wm-backups|backup-db|backups|backups-dup-(?:lite|pro)|wpvividbackups|backup-guard|backupwordpress-[^/]*|uploads/(?:backwpup|backupbuddy)[^/]*)(?:/|$) {
+    deny all;
+    access_log off;
+    log_not_found off;
+}
+
+# PHP under another extension: never run by awxops, so it would be shown as text
+location ~* \.(?:phtml|phar|pht|phps|php[0-9]+)(?:/|$) {
+    deny all;
+}
+
+# Block PHP execution inside uploads, cache & update folders
+location ~* /(?:uploads|files|wp-content/(?:uploads|blogs\.dir|cache|upgrade|upgrade-temp-backup))/.*\.php(?:/|$) {
+    deny all;
+}
+
+# Block internal scripts that are only ever included by other files
+location ~* /wp-includes/(?!js/tinymce/wp-tinymce\.php$|ms-files\.php$).*\.php$ {
+    deny all;
+}
+location ~* /wp-admin/includes/ {
+    deny all;
+}
+location ~* /wp-install\.php$ {
+    deny all;
+}
+
+# The web installer only works until awxops or `awxops sync` finds WordPress installed
+location ~* /wp-admin/(?:install|setup-config)\.php$ {
+    if ($awx_allow_install = "0") {
+        return 403;
+    }
+    try_files $uri =404;
+    include fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass $awx_php_sock;
+    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
+    include /etc/nginx/snippets/security-headers.conf;
 }
 
 # Rate-limit wp-login.php against credential stuffing
@@ -266,15 +315,37 @@ location = /wp-login.php {
     limit_req_status 429;
     include fastcgi_params;
     fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-    fastcgi_pass $awx_php_sock;                 # set per site in the vhost (§2.5)
+    fastcgi_pass $awx_php_sock;
+    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
     include /etc/nginx/snippets/security-headers.conf;
 }
 
 # Block xmlrpc.php by default (toggleable via `awxops site update --xmlrpc=on`)
 location = /xmlrpc.php {
-    deny all;
+    if ($awx_xmlrpc = "0") {
+        return 403;
+    }
+    limit_req zone=wp_xmlrpc burst=2 nodelay;
+    limit_req_status 429;
+    include fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass $awx_php_sock;
+    fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
+    include /etc/nginx/snippets/security-headers.conf;
+}
+
+# Scripts inside an uploaded SVG or HTML file would run as part of this site
+location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\.svgz?$ {
     access_log off;
     log_not_found off;
+    include /etc/nginx/snippets/security-headers-base.conf;
+    add_header Content-Security-Policy "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; sandbox" always;
+    add_header Cache-Control "public, max-age=15552000, immutable";
+}
+location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\.(?:html?|xhtml|shtml|xht|mht(?:ml)?)$ {
+    include /etc/nginx/snippets/security-headers-base.conf;
+    add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+    add_header Content-Disposition "attachment" always;
 }
 
 # Static asset caching + suppress noisy logs
@@ -282,9 +353,12 @@ location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
     access_log off;
     log_not_found off;
     include /etc/nginx/snippets/security-headers.conf;
-    add_header Cache-Control "public, max-age=15552000, immutable";   # 180 days; not `expires`, which would add a second Cache-Control
+    add_header Cache-Control "public, max-age=15552000, immutable";
 }
 ```
+`common/wp-security-auth.conf` comes from the same template. It is for sites with `secure --wp-admin` and adds the password to `wp-login.php` and `/wp-admin/`, except `admin-ajax.php`.
+
+To offer a blocked file for download, or to let an uploaded HTML page open in the browser, add a `location = /path/file` or `location ^~ /path/` block to a `.conf` file in `/var/www/<domain>/conf/nginx/`. Those win over the regex rules above.
 
 PHP and HTML sites use `common/locations.conf` instead. It blocks database dumps and backup copies too, but not logs, configs or scripts, which such sites may publish on purpose.
 
@@ -324,8 +398,14 @@ server {
 
     # Per-site values read by the shared snippet and common/ files
     set $awx_php_sock "unix:/run/php/php{{ php_version }}-fpm-{{ site_slug }}.sock";
-    set $awx_hsts     "{{ hsts_value }}";          # "" unless --hsts
+    set $awx_hsts     "{{ hsts_value }}";          # "" with --hsts=off
     set $awx_alt_svc  'h3=":443"; ma=86400';
+
+    # Hardening switches of this site (04 §2.2), read by conf.d/02-awxops-security.conf
+    set $awx_site     "{{ domain }}";
+    set $awx_waf_mode "block";                     # block | log | off
+    # … $awx_waf_skip, $awx_waf_path_ok, $awx_limits, $awx_login_ok, $awx_cf_only, $awx_csp, $awx_csp_report
+    include /etc/nginx/common/request-guard.conf;
 
     include /etc/nginx/snippets/security-headers.conf;
 
@@ -353,7 +433,24 @@ server {
 }
 ```
 
-**Visitor IPs behind Cloudflare** (`/etc/nginx/conf.d/01-cloudflare-realip.conf`): one `set_real_ip_from` per Cloudflare range, plus `real_ip_header CF-Connecting-IP`. Without it, `$binary_remote_addr` and the access logs hold Cloudflare's address, and rate limits hit every visitor behind it. The header is ignored from any other address, so it can't be forged by connecting to the server directly. Nginx accepts only one `real_ip_header` per level, so the file is left out if another file in `conf.d/` (or a hand-edited `nginx.conf`) sets it. The ranges are built into `awxops` ([source](https://www.cloudflare.com/ips/)); a new range works as if this file were missing until the next release.
+**Visitor IPs behind Cloudflare** (`/etc/nginx/conf.d/01-cloudflare-realip.conf`): one `set_real_ip_from` per Cloudflare range, plus `real_ip_header CF-Connecting-IP`. Without it, `$binary_remote_addr` and the access logs hold Cloudflare's address, and rate limits hit every visitor behind it. The header is ignored from any other address, so it can't be forged by connecting to the server directly. Nginx accepts only one `real_ip_header` per level, so the file is left out if another file in `conf.d/` (or a hand-edited `nginx.conf`) sets it. The ranges are built into `awxops`, and the nightly job (05 §2.3) refreshes them from [Cloudflare](https://www.cloudflare.com/ips/). A download that doesn't look like a full list of public ranges is ignored. `/etc/nginx/conf.d/01-awxops-cloudflare-ranges.conf` holds the same ranges for `--cloudflare-only`.
+
+**Request filter and limits**: `/etc/nginx/conf.d/02-awxops-security.conf` holds one `map` per filter rule, the rate-limit zones, the request size limits and the access rules, once for all sites (05 §1). Its comments explain each pattern. It also sets `client_header_timeout 15s`, `client_body_timeout 30s` and `send_timeout 30s`, unless `nginx.conf` or another file does. `/etc/nginx/common/request-guard.conf` applies it in every vhost, before the page cache and PHP:
+```nginx
+access_log /var/log/awxops/waf/waf.log awxops_waf if=$awx_waf_action;
+
+if ($awx_origin_denied) { return 403; }
+if ($awx_login_denied) { return 403; }
+if ($awx_waf_action = block) { return 403; }
+if ($awx_body_too_large) { return 413; }
+
+limit_req zone=awx_api burst=60 nodelay;
+limit_req zone=awx_ajax burst=60 nodelay;
+limit_req zone=awx_comment burst=5 nodelay;
+limit_req_status 429;
+limit_conn awx_conn 60;
+limit_conn_status 429;
+```
 
 ### 2.6 FastCGI Cache Purging
 PHP can't purge the cache itself: cache files belong to `www-data` in `0700` directories, and `open_basedir` keeps PHP out of `/var/cache/nginx` anyway. So purging is split in two:
@@ -466,7 +563,26 @@ The distro's default `www` pool (`pool.d/www.conf`) is removed, because it would
 Environment=MALLOC_ARENA_MAX=2
 # If the kernel OOM killer runs anyway, it takes a PHP worker before MariaDB
 OOMScoreAdjust=300
+
+# What a hacked site can do to the rest of the server
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_SYS_NICE CAP_SYS_RESOURCE
+ProtectSystem=full
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+InaccessiblePaths=-/etc/awxops -/var/lib/awxops/awxops.db -/var/backups/awxops
 ```
+`NoNewPrivileges` is left out if the server's mail program needs its setuid or setgid bit, because PHP's `mail()` would stop working.
 
 ---
 
@@ -555,6 +671,25 @@ activedefrag yes                      # Prevents jemalloc memory fragmentation o
 
 ---
 
+### 5.1 One Instance per Site (`/etc/awxops-redis/<site user>.conf`)
+WordPress sites with `--redis-isolation` (05 §1, layer 3) use their own instance, started by `awxops-redis@<site user>.service`. The config isn't in `/etc/redis`, because that folder is closed to other users:
+```conf
+# Managed by awxops: object cache of one site. Only its own Linux users can open the socket.
+port 0
+unixsocket /run/awxops-redis/awx_example_com/redis.sock
+unixsocketperm 770
+supervised systemd
+dir /run/awxops-redis/awx_example_com
+maxmemory {{ maxmemory_mb }}mb
+maxmemory-policy allkeys-lru
+save ""
+appendonly no
+timeout 300
+databases 64
+```
+
+---
+
 ## 6. Logrotate & System WP-Cron (1 GB Hygiene)
 
 ### 6.1 Logrotate (`/etc/logrotate.d/awxops`)
@@ -567,6 +702,23 @@ Prevents Nginx, PHP slow logs, MariaDB slow logs, and `awxops` logs from exhaust
     notifempty
     compress
     delaycompress
+    sharedscripts
+    postrotate
+        [ -s /run/nginx.pid ] && kill -USR1 $(cat /run/nginx.pid) || true
+    endscript
+}
+```
+
+`/etc/logrotate.d/awxops-waf`, for the request filter's log:
+```conf
+# The awxops monitor also runs this between the daily rotations once the log passes maxsize
+/var/log/awxops/waf/*.log {
+    daily
+    maxsize 10M
+    rotate 7
+    missingok
+    notifempty
+    compress
     sharedscripts
     postrotate
         [ -s /run/nginx.pid ] && kill -USR1 $(cat /run/nginx.pid) || true
@@ -666,6 +818,24 @@ backend = auto
 ignoreip = %(default/ignoreip)s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
 logpath = /var/log/nginx/access.log
           /var/www/*/logs/access.log
+
+# Requests that the request filter blocked: a visitor may trip a rule once, a scanner keeps going
+[awxops-waf]
+enabled = true
+filter = awxops-waf
+port = http,https
+backend = auto
+ignoreip = %(default/ignoreip)s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
+logpath = /var/log/awxops/waf/waf.log
+findtime = 10m
+maxretry = 10
+```
+`/etc/fail2ban/filter.d/awxops-waf.conf`:
+```ini
+[Definition]
+# Only blocked requests count. In log-only mode a site is still finding out which rules fit.
+failregex = ^\s*<HOST> site=\S+ action=block rule=
+ignoreregex =
 ```
 `/etc/fail2ban/jail.d/00-awxops.conf`:
 ```ini

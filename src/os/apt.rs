@@ -110,6 +110,41 @@ pub fn apt_remove(packages: &[&str], purge: bool) -> Result<()> {
     run_apt(&args)
 }
 
+const AUTO_UPGRADES_CONF: &str = "/etc/apt/apt.conf.d/52awxops-auto-upgrades";
+
+/// APT's own setting for daily security updates: `None` if nothing sets it.
+fn periodic_setting() -> Option<String> {
+    let out = Command::new("apt-config")
+        .args(["shell", "v", "APT::Periodic::Unattended-Upgrade"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value = text
+        .trim()
+        .strip_prefix("v=")?
+        .trim_matches('\'')
+        .to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+pub fn automatic_updates_enabled() -> bool {
+    Path::new("/usr/bin/unattended-upgrade").exists()
+        && periodic_setting().is_some_and(|v| v != "0")
+}
+
+/// Turn on daily security updates, unless an administrator turned them off explicitly.
+/// Returns whether they are on.
+pub fn ensure_automatic_updates() -> Result<bool> {
+    if periodic_setting().is_none() {
+        crate::util::tx::atomic_write_file(
+            Path::new(AUTO_UPGRADES_CONF),
+            b"// Written by awxops. To turn automatic updates off, set these to \"0\" in a file that sorts later.\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n",
+            0o644,
+        )?;
+    }
+    Ok(automatic_updates_enabled())
+}
+
 pub fn apt_upgrade(security_only: bool) -> Result<()> {
     apt_update()?;
     if security_only {
@@ -177,7 +212,10 @@ pub fn sync_upstream_repos(
             "Types: deb\nURIs: {suite_prefix}/{distro}\nSuites: {codename}\nComponents: nginx\nArchitectures: {arch}\nSigned-By: {keyring}\n"
         );
         if !dry_run {
-            fetch_dearmor_key("https://nginx.org/keys/nginx_signing.key", Path::new(&keyring))?;
+            fetch_dearmor_key(
+                "https://nginx.org/keys/nginx_signing.key",
+                Path::new(&keyring),
+            )?;
             atomic_write_file(Path::new(&sources_path), content.as_bytes(), 0o644)?;
         }
         generated.push((sources_path, content));
@@ -251,10 +289,7 @@ pub fn sync_upstream_repos(
             "Types: deb\nURIs: https://packages.redis.io/deb\nSuites: {codename}\nComponents: main\nArchitectures: {arch}\nSigned-By: {keyring}\n"
         );
         if !dry_run {
-            fetch_dearmor_key(
-                "https://packages.redis.io/keys/deb",
-                Path::new(&keyring),
-            )?;
+            fetch_dearmor_key("https://packages.redis.io/keys/deb", Path::new(&keyring))?;
             atomic_write_file(Path::new(&sources_path), content.as_bytes(), 0o644)?;
         }
         generated.push((sources_path, content));
@@ -356,10 +391,30 @@ mod tests {
     #[test]
     fn php_repo_has_packages_for_each_release() {
         for (distro, version_id, codename, uri) in [
-            (Distro::Ubuntu, "22.04", "jammy", "https://ppa.launchpadcontent.net/ondrej/php/ubuntu"),
-            (Distro::Ubuntu, "24.04", "noble", "https://ppa.launchpadcontent.net/ondrej/php/ubuntu"),
-            (Distro::Ubuntu, "26.04", "resolute", "https://packages.sury.org/php"),
-            (Distro::Debian, "13", "trixie", "https://packages.sury.org/php"),
+            (
+                Distro::Ubuntu,
+                "22.04",
+                "jammy",
+                "https://ppa.launchpadcontent.net/ondrej/php/ubuntu",
+            ),
+            (
+                Distro::Ubuntu,
+                "24.04",
+                "noble",
+                "https://ppa.launchpadcontent.net/ondrej/php/ubuntu",
+            ),
+            (
+                Distro::Ubuntu,
+                "26.04",
+                "resolute",
+                "https://packages.sury.org/php",
+            ),
+            (
+                Distro::Debian,
+                "13",
+                "trixie",
+                "https://packages.sury.org/php",
+            ),
         ] {
             let os = OsRelease {
                 distro,
@@ -373,7 +428,10 @@ mod tests {
                 .find(|(p, _)| p.ends_with("awxops-php.sources"))
                 .unwrap()
                 .1;
-            assert!(php.contains(&format!("URIs: {uri}\nSuites: {codename}\n")), "{php}");
+            assert!(
+                php.contains(&format!("URIs: {uri}\nSuites: {codename}\n")),
+                "{php}"
+            );
         }
     }
 }

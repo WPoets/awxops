@@ -1,3 +1,5 @@
+mod daily;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -20,7 +22,9 @@ use crate::error::{AwxError, Result};
 use crate::os::apt::{apt_upgrade, sync_upstream_repos};
 use crate::os::release::detect_os_release;
 use crate::os::users::require_root;
+use crate::security::baseline;
 use crate::site::handle_sync;
+use crate::site::harden;
 use crate::util::output::OutputContext;
 
 #[derive(Debug, Serialize)]
@@ -82,6 +86,9 @@ pub fn handle_maintenance(
     global: &GlobalOpts,
     out: &mut OutputContext,
 ) -> Result<()> {
+    if args.daily {
+        return daily::handle_daily(global, out);
+    }
     if !global.dry_run {
         require_root()?;
     }
@@ -286,7 +293,11 @@ pub fn handle_info(args: InfoArgs, global: &GlobalOpts, out: &mut OutputContext)
     if show_all || args.mysql {
         out.info(format!(
             "DB:    {} (InnoDB pool {}M)",
-            report.versions.mariadb.as_deref().unwrap_or("not installed"),
+            report
+                .versions
+                .mariadb
+                .as_deref()
+                .unwrap_or("not installed"),
             report.profile.innodb_buffer_pool_size_mb
         ));
     }
@@ -357,6 +368,7 @@ pub fn handle_log(args: LogArgs, global: &GlobalOpts, out: &mut OutputContext) -
 /// Archive a site's `htdocs` and a fresh database dump into `/var/www/<domain>/backups`.
 /// `label` is appended to the file name. Returns the archive path.
 pub fn backup_site(db: &StateDb, site: &SiteRecord, dest: &str, label: &str) -> Result<String> {
+    let _lock = crate::util::lock::site_data(&site.slug)?;
     let site_base = PathBuf::from(format!("/var/www/{}", site.domain));
     let backup_dir = site_base.join("backups");
     fs::create_dir_all(&backup_dir)?;
@@ -445,10 +457,7 @@ fn backup_sql_rel_path(archive: &Path) -> Option<String> {
 
 fn import_mariadb_dump(db_name: &str, sql_path: &Path) -> Result<()> {
     let file = fs::File::open(sql_path)?;
-    let out = Command::new("mariadb")
-        .arg(db_name)
-        .stdin(file)
-        .output()?;
+    let out = Command::new("mariadb").arg(db_name).stdin(file).output()?;
     if !out.status.success() {
         return Err(AwxError::ExternalCommandFailed {
             cmd: format!("mariadb {db_name}"),
@@ -500,6 +509,26 @@ fn restore_backup_archive(
     Ok(true)
 }
 
+/// Unpack only the database dump of a local archive into `dir`.
+pub fn extract_archive_sql(archive: &Path, dir: &Path) -> Result<PathBuf> {
+    let rel = backup_sql_rel_path(archive)
+        .ok_or_else(|| AwxError::NotFound(format!("No dump in {}", archive.display())))?;
+    let out = Command::new("tar")
+        .args(["--zstd", "-xf"])
+        .arg(archive)
+        .arg("-C")
+        .arg(dir)
+        .arg(&rel)
+        .output()?;
+    if !out.status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: "tar --zstd -xf".to_string(),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(dir.join(rel))
+}
+
 pub const CONFIG_BACKUP_DIR: &str = "/var/backups/awxops";
 pub const MANAGED_CONFIG_DIRS: &[&str] = &[
     "/etc/awxops",
@@ -542,20 +571,37 @@ fn backup_managed_configs(backup_root: &Path, sources: &[&Path]) -> Result<PathB
 
 pub fn validate_backup_dest(dest: &str) -> Result<()> {
     match dest.to_ascii_lowercase().as_str() {
-        "local" => Ok(()),
+        "local" | "b2" => Ok(()),
         "s3" => Err(AwxError::InvalidArgs(
-            "S3 backups are not implemented".to_string(),
+            "Archiving to S3 is not implemented; use --dest=b2 for off-site backups".to_string(),
         )),
         _ => Err(AwxError::InvalidArgs(format!(
-            "Unknown backup destination '{dest}'; supported values: local"
+            "Unknown backup destination '{dest}'; supported values: local, b2"
         ))),
     }
 }
 
 pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    let dest = match &args.command {
+        BackupSubcommand::Create { dest, .. } | BackupSubcommand::List { dest, .. } => dest,
+        BackupSubcommand::Restore(r) => &r.dest,
+        _ => "b2",
+    };
+    validate_backup_dest(dest)?;
+    if dest.eq_ignore_ascii_case("b2") {
+        return crate::backup::handle(args.command, global, out);
+    }
     match args.command {
-        BackupSubcommand::Create { domain, dest } => {
-            validate_backup_dest(&dest)?;
+        BackupSubcommand::Create {
+            domain,
+            dest,
+            protect,
+        } => {
+            if protect {
+                return Err(AwxError::InvalidArgs(
+                    "--protect needs --dest=b2".to_string(),
+                ));
+            }
             if !global.dry_run {
                 require_root()?;
             }
@@ -594,7 +640,7 @@ pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputCont
             }
             Ok(())
         }
-        BackupSubcommand::List { domain } => {
+        BackupSubcommand::List { domain, .. } => {
             let db = StateDb::open_default()?;
             let site_id = if let Some(ref d) = domain {
                 Some(db.get_site_required(d)?.id)
@@ -614,7 +660,18 @@ pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputCont
             }
             Ok(())
         }
-        BackupSubcommand::Restore { domain, file } => {
+        BackupSubcommand::Restore(args) => {
+            let (domain, file) = (args.domain, args.file);
+            if args.snapshot.is_some()
+                || args.files
+                || args.db
+                || args.target.is_some()
+                || args.force
+            {
+                return Err(AwxError::InvalidArgs(
+                    "--snapshot, --files, --db, --target and --force need --dest=b2".to_string(),
+                ));
+            }
             if !global.dry_run {
                 require_root()?;
             }
@@ -636,7 +693,11 @@ pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputCont
             let sql_rel = backup_sql_rel_path(&archive);
             if global.dry_run {
                 let mut steps = vec![crate::util::output::PlanStep::Run {
-                    command: format!("tar --zstd -xf {} -C {}", archive.display(), site_base.display()),
+                    command: format!(
+                        "tar --zstd -xf {} -C {}",
+                        archive.display(),
+                        site_base.display()
+                    ),
                 }];
                 if let Some(ref db_name) = site.db_name {
                     let sql_disp = sql_rel
@@ -651,12 +712,24 @@ pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputCont
                 return Ok(());
             }
 
-            let imported_db = restore_backup_archive(
-                &archive,
-                &site_base,
-                site.db_name.as_deref(),
-                import_mariadb_dump,
-            )?;
+            let _lock = crate::util::lock::site_data(&site.slug)?;
+            let imported_db = baseline::accept_changes_of(&site, || {
+                harden::with_code_unlocked(&site, || {
+                    restore_backup_archive(
+                        &archive,
+                        &site_base,
+                        site.db_name.as_deref(),
+                        import_mariadb_dump,
+                    )
+                })
+            })?;
+            // The archive may be older than the site's current settings
+            let cfg = AwxConfig::load_default_path()?;
+            harden::apply_permissions(&site)?;
+            if crate::wp::is_wordpress(&site) {
+                baseline::accept_changes_of(&site, || harden::apply(&site, &cfg))?;
+                crate::wp::refresh_site_caches(&site, &cfg, out);
+            }
 
             if global.json {
                 out.print_json_ok(&serde_json::json!({
@@ -674,6 +747,7 @@ pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputCont
             }
             Ok(())
         }
+        _ => crate::backup::handle(args.command, global, out),
     }
 }
 
@@ -734,8 +808,8 @@ pub fn handle_self_update(
     }
 
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let exe_path = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/awxops"));
+    let exe_path =
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/awxops"));
     let asset_name = format!("awxops-linux-{arch}");
 
     if global.dry_run {
@@ -747,7 +821,9 @@ pub fn handle_self_update(
         };
         out.print_dry_run(&[
             crate::util::output::PlanStep::Run {
-                command: format!("download {base}/{asset_name} + SHA256SUMS.txt and verify SHA-256"),
+                command: format!(
+                    "download {base}/{asset_name} + SHA256SUMS.txt and verify SHA-256"
+                ),
             },
             crate::util::output::PlanStep::Write {
                 path: exe_path.display().to_string(),
@@ -775,22 +851,27 @@ pub fn handle_self_update(
     };
 
     let release: serde_json::Value = rt.block_on(async {
-        let resp = client.get(&api_url).send().await.map_err(|e| {
-            AwxError::ExternalCommandFailed {
-                cmd: format!("GET {api_url}"),
-                detail: e.to_string(),
-            }
-        })?;
+        let resp =
+            client
+                .get(&api_url)
+                .send()
+                .await
+                .map_err(|e| AwxError::ExternalCommandFailed {
+                    cmd: format!("GET {api_url}"),
+                    detail: e.to_string(),
+                })?;
         if !resp.status().is_success() {
             return Err(AwxError::ExternalCommandFailed {
                 cmd: format!("GET {api_url}"),
                 detail: format!("HTTP {}", resp.status()),
             });
         }
-        resp.json().await.map_err(|e| AwxError::ExternalCommandFailed {
-            cmd: format!("parse release JSON from {api_url}"),
-            detail: e.to_string(),
-        })
+        resp.json()
+            .await
+            .map_err(|e| AwxError::ExternalCommandFailed {
+                cmd: format!("parse release JSON from {api_url}"),
+                detail: e.to_string(),
+            })
     })?;
 
     let target_tag = release["tag_name"]
@@ -855,43 +936,51 @@ pub fn handle_self_update(
     });
 
     let (sums_text, bin_bytes) = rt.block_on(async {
-        let sums_resp = client.get(&sums_url).send().await.map_err(|e| {
-            AwxError::ExternalCommandFailed {
-                cmd: format!("GET {sums_url}"),
-                detail: e.to_string(),
-            }
-        })?;
+        let sums_resp =
+            client
+                .get(&sums_url)
+                .send()
+                .await
+                .map_err(|e| AwxError::ExternalCommandFailed {
+                    cmd: format!("GET {sums_url}"),
+                    detail: e.to_string(),
+                })?;
         if !sums_resp.status().is_success() {
             return Err(AwxError::ExternalCommandFailed {
                 cmd: format!("GET {sums_url}"),
                 detail: format!("HTTP {}", sums_resp.status()),
             });
         }
-        let sums_text = sums_resp.text().await.map_err(|e| {
-            AwxError::ExternalCommandFailed {
+        let sums_text = sums_resp
+            .text()
+            .await
+            .map_err(|e| AwxError::ExternalCommandFailed {
                 cmd: format!("read {sums_url}"),
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
 
-        let bin_resp = client.get(&bin_url).send().await.map_err(|e| {
-            AwxError::ExternalCommandFailed {
-                cmd: format!("GET {bin_url}"),
-                detail: e.to_string(),
-            }
-        })?;
+        let bin_resp =
+            client
+                .get(&bin_url)
+                .send()
+                .await
+                .map_err(|e| AwxError::ExternalCommandFailed {
+                    cmd: format!("GET {bin_url}"),
+                    detail: e.to_string(),
+                })?;
         if !bin_resp.status().is_success() {
             return Err(AwxError::ExternalCommandFailed {
                 cmd: format!("GET {bin_url}"),
                 detail: format!("HTTP {}", bin_resp.status()),
             });
         }
-        let bin_bytes = bin_resp.bytes().await.map_err(|e| {
-            AwxError::ExternalCommandFailed {
+        let bin_bytes = bin_resp
+            .bytes()
+            .await
+            .map_err(|e| AwxError::ExternalCommandFailed {
                 cmd: format!("read {bin_url}"),
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
         Ok((sums_text, bin_bytes))
     })?;
 
@@ -1095,7 +1184,11 @@ fn collect_php_limits(php_ver: &str) -> Option<PhpLimits> {
             return Some(lim);
         }
     }
-    for bin in [format!("php-fpm{php_ver}"), format!("php{php_ver}"), "php".to_string()] {
+    for bin in [
+        format!("php-fpm{php_ver}"),
+        format!("php{php_ver}"),
+        "php".to_string(),
+    ] {
         if let Ok(out) = Command::new(&bin).arg("-i").output() {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -1201,8 +1294,10 @@ mod tests {
     #[test]
     fn test_backup_sql_rel_path_and_restore_archive() {
         assert_eq!(
-            backup_sql_rel_path(Path::new("/var/www/ex.com/backups/ex_com-20261227-120000.tar.zst"))
-                .as_deref(),
+            backup_sql_rel_path(Path::new(
+                "/var/www/ex.com/backups/ex_com-20261227-120000.tar.zst"
+            ))
+            .as_deref(),
             Some("backups/ex_com-20261227-120000.sql")
         );
         assert_eq!(
@@ -1212,10 +1307,7 @@ mod tests {
             .as_deref(),
             Some("backups/ex_com-20261227-120000-pre-update.sql")
         );
-        assert_eq!(
-            backup_sql_rel_path(Path::new("/tmp/not-zstd.tar.gz")),
-            None
-        );
+        assert_eq!(backup_sql_rel_path(Path::new("/tmp/not-zstd.tar.gz")), None);
 
         let zstd_ok = Command::new("zstd").arg("--version").output().is_ok();
         if !zstd_ok {

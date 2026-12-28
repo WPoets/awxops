@@ -241,7 +241,7 @@ sudo awxops update example.com --core                  # WordPress core only (ad
 ```
 Backups go to `/var/www/<domain>/backups/*-preupdate.tar.zst`. The newest 3 are kept (`--keep-backups=N`); backups made with `awxops backup create` are never deleted. Use `--no-backup` to skip.
 
-If WordPress no longer loads after an update, the command stops on that site and prints the `awxops backup restore` command that puts the old files back. Restoring does not import the database; its dump is unpacked to `/var/www/<domain>/backups/*.sql` in case you need it.
+If WordPress no longer loads after an update, the command stops on that site and prints the `awxops backup restore` command that puts the old files back. Restoring also puts the database back, so anything written since the backup is lost.
 
 Plugins installed from GitHub appear here only if they include their own updater. Otherwise re-apply their collection, or reinstall the release zip with `awxops wp <domain> plugin install <zip-url> --force`.
 
@@ -279,6 +279,12 @@ sudo awxops secure --wp-admin example.com --user=wpoetsops --pass='StrongPass!'
 # Audit one site: permissions, changed core files, PHP in uploads, suspicious code (exits 7 on problems)
 sudo awxops secure --wp-audit example.com
 
+# Accept changes you made yourself to wp-config.php, must-use plugins, drop-ins or administrators
+sudo awxops secure --wp-audit example.com --accept-changes
+
+# Look up known vulnerabilities, abandoned and unused plugins (exits 7 if any is vulnerable)
+sudo awxops secure --vuln-check example.com
+
 # Re-apply webroot (user:user 2750/0640), wp-config.php (0600), tmp/, and Nginx group access
 sudo awxops secure --fix-perms example.com   # or omit domain for all sites
 
@@ -289,9 +295,54 @@ sudo awxops monitor audit                     # The same audit for every WordPre
 sudo awxops monitor test-alert                # Uses /etc/awxops/monitor.env (mode 0600)
 ```
 
-**Blocked files.** Nginx answers `403` for database dumps (`.sql`, `.sql.gz`) and backup copies (`.bak`, `.old`, `.orig`, `.save`, `.swp`, `~`). On WordPress sites it also blocks copies of `wp-config.php` and `.log`, `.conf`, `.ini`, `.inc`, `.dist` and `.sh` files. To offer one for download, add `location = /path/file.sh { }` to a `.conf` file in `/var/www/<domain>/conf/nginx/`, then run `sudo nginx -t && sudo systemctl reload nginx`.
+**What new sites start with.** Since v0.2.0, a new WordPress site is created with these protections. Older sites keep working as before until you turn them on:
+```bash
+sudo awxops site update old.example.com --waf=log          # 1. watch what the filter would block (the default for older sites)
+sudo grep 'site=old.example.com ' /var/log/awxops/waf/waf.log
+sudo awxops site update old.example.com --waf=block        # 2. then block it
+sudo awxops site update old.example.com --hide-users=on --admin-alerts=on --require-2fa=on
+sudo awxops site update old.example.com --egress-filter=on --readonly-code=on
+```
 
-**Bans.** Fail2Ban blocks an address on ports 80 and 443 for an hour after 8 failed WordPress logins in 2 minutes, 5 wrong `--wp-admin` passwords in 10 minutes, or 5 scans for tools such as phpMyAdmin in 10 minutes.
+| Protection | What you notice | Turn it off |
+| :--- | :--- | :--- |
+| PHP can't change the site's code | WP Admin can't install, update or delete plugins and themes. Use `awxops update` and `awxops wp <domain> plugin install …` | `--readonly-code=off` |
+| Two-factor login | Administrators and editors must set it up at their next login | `--require-2fa=off` |
+| Request filter | Requests that look like attacks get `403` | `--waf=log` |
+| Outgoing filter | PHP can't reach private addresses. Allow one with `egress_allow` in `config.toml`, then run `awxops sync` | `--egress-filter=off` |
+
+To change what new sites start with, edit `[security]` in `/etc/awxops/config.toml`. Optional extras:
+```bash
+sudo awxops site update example.com --login-ip=198.51.100.7,203.0.113.0/24   # who can open the login page
+sudo awxops site update example.com --cloudflare-only=on                     # refuse visitors who bypass Cloudflare
+sudo awxops site update example.com --auto-update=all --auto-update-exclude=woocommerce   # nightly, after a backup
+sudo awxops site update example.com --app-passwords=administrator            # or off
+sudo awxops site update example.com --csp=enforce                            # after checking the browser console
+sudo awxops site update example.com --redis-isolation=on                     # own Redis instance, so other sites can't read its cache
+```
+All flags are in [04 §2.2](04-CLI-SPEC.md).
+
+**A plugin is blocked by the filter?** Find the rule in the log, then make an exception for it, or for one path:
+```bash
+sudo grep 'site=example.com ' /var/log/awxops/waf/waf.log | tail
+sudo awxops site update example.com --waf-skip=sqli
+sudo awxops site update example.com --waf-skip-path=/wp-json/my-plugin/
+```
+Each of these flags replaces the site's earlier list.
+
+**A plugin must write somewhere else?** With read-only code, PHP can write to uploads, cache folders and the folders of some known plugins. Add others with `--writable=wp-content/my-plugin-data`.
+
+**The nightly check** runs at about 04:00: WordPress audits, vulnerabilities, automatic updates, and operating system updates. Results go to your alert channels and `awxops monitor status`. Run it by hand with `sudo awxops maintenance --daily`.
+
+**Alerts.** Turn on a channel in `/etc/awxops/config.toml` and put its secret in `/etc/awxops/monitor.env` (mode `0600`). For Microsoft Teams, see [05 §2.4.1](05-SECURITY-MONITORING.md#241-microsoft-teams-adaptive-cards). Then:
+```bash
+sudo systemctl restart awxops-monitor
+sudo awxops monitor test-alert
+```
+
+**Blocked files.** Nginx answers `403` for database dumps (`.sql`, `.sql.gz`) and backup copies (`.bak`, `.old`, `.orig`, `.save`, `.swp`, `~`). On WordPress sites it also blocks copies of `wp-config.php`, database files, archives of the whole site, backup plugins' folders, and `.log`, `.conf`, `.cfg`, `.ini`, `.inc`, `.dist` and `.sh` files. To offer one for download, add `location = /path/file.sh { }` to a `.conf` file in `/var/www/<domain>/conf/nginx/`, then run `sudo nginx -t && sudo systemctl reload nginx`. Uploaded HTML files are downloaded instead of opened. If you host HTML courses in `uploads`, add `location ^~ /wp-content/uploads/courses/ { }` the same way.
+
+**Bans.** Fail2Ban blocks an address on ports 80 and 443 for an hour after 8 failed WordPress logins in 2 minutes, 5 wrong `--wp-admin` passwords in 10 minutes, 5 scans for tools such as phpMyAdmin in 10 minutes, or 10 requests blocked by the filter in 10 minutes.
 ```bash
 sudo fail2ban-client status awxops-wplogin    # Who is banned
 sudo fail2ban-client unban 198.51.100.7       # Lift a ban
@@ -360,6 +411,26 @@ sudo awxops backup create example.com         # Low-I/O MariaDB dump + tar.zst a
 sudo awxops sync                              # Re-render Nginx rules, vhosts and pools, and apply [general].timezone (run after self-update)
 sudo awxops cron resume example.com           # Start WP-Cron on a migrated site
 ```
+
+#### Off-site backups (Backblaze B2)
+Encrypted backups to a bucket of your own. New in v0.2.0 and **not yet tested against a real bucket**, so start with an unimportant server. What works and what doesn't is in [08](08-BACKUPS.md).
+```bash
+awxops backup b2-template                                     # 1. the bucket and key to create at Backblaze
+sudo awxops backup init --bucket=my-bucket --kit-out=/root/recovery-kit.txt   # 2. asks for the key, makes the first backup
+# 3. Copy the recovery kit to another computer. Without it, nobody can read the backups if the server is lost.
+sudo awxops backup confirm-kit
+```
+From then on, a timer backs up every site daily and WooCommerce databases every 6 hours, keeps backups for 180 days, checks them weekly and test-restores every site monthly.
+```bash
+sudo awxops backup status
+sudo awxops backup policy example.com --every 4h --retention 365d
+sudo awxops backup list example.com --dest=b2
+sudo awxops backup restore example.com --dest=b2 [--snapshot=<run-id>] [--files | --db]
+sudo awxops backup restore example.com --dest=b2 --target=/root/look        # only unpack it
+```
+**If the server is lost:** install awxops and its stack on a fresh server, create a new key, then run `sudo awxops backup recover --bucket=my-bucket` with the recovery kit at hand. Point DNS at the new server, then run `sudo awxops cron resume <domain>` for each site and `sudo systemctl enable --now awxops-backup.timer`.
+
+To hear about a server that is down, put the URL of a dead-man's-switch service in `AWXOPS_BACKUP_HEARTBEAT_URL` in `/etc/awxops/monitor.env`.
 
 ### 3.9 Migrating from WordOps
 Sites are copied from the WordOps server to a **new** server over SSH. The WordOps server is only read, so its sites stay live until you switch DNS. awxops and WordOps can't share a server, because both manage the same Nginx, PHP, MariaDB and Redis setup. Never run `awxops stack install` on the WordOps server.
@@ -464,11 +535,13 @@ It is removed again from the new server and the others continue. Sites already o
 
 | Path | Purpose |
 | :--- | :--- |
-| `/etc/awxops/config.toml` | Global profile, Nginx, PHP, MariaDB, Redis, SSL, monitor & alert settings |
+| `/etc/awxops/config.toml` | Global profile, Nginx, PHP, MariaDB, Redis, SSL, security, backup, monitor & alert settings |
+| `/etc/awxops/monitor.env` | Secrets of the alert channels and heartbeats (`0600`) |
+| `/etc/awxops/secrets/backup-b2.env`, `backup-repo.key` | Key and password of the off-site backups (`0600`) |
 | `/etc/awxops/ssl/<domain>/` | Issued `fullchain.pem` and `key.pem` (`0600`) |
 | `/etc/awxops/secrets/<slug>.toml` | Per-site MariaDB credentials (`0600`) |
 | `/etc/awxops/secrets/dns-<provider>.env` | DNS-01 provider API credentials (`0600`) |
-| `/var/lib/awxops/awxops.db` | SQLite inventory (`meta`, `sites`, `backups`, `alerts_log`) |
+| `/var/lib/awxops/awxops.db` | SQLite inventory (`meta`, `sites`, `backups`, `backup_runs`, `backup_policies`, `alerts_log`) |
 | `/var/www/<domain>/htdocs/` | Site webroot, owned by the site user (`2750` dirs, `0640` files, `0600` `wp-config.php`); Nginx reads it through the site's group |
 | `/var/www/<domain>/conf/nginx/*.conf` | User-preserved custom Nginx includes |
-| `/var/log/awxops/` | `awxops.log` (CLI actions; `awxops log show`) and `monitor.log` |
+| `/var/log/awxops/` | `awxops.log` (CLI actions; `awxops log show`), `monitor.log` (alerts) and `waf/waf.log` (request filter) |

@@ -1,4 +1,8 @@
 pub mod audit;
+pub mod baseline;
+pub mod log_forward;
+pub mod policy;
+pub mod vulns;
 
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
@@ -16,10 +20,8 @@ use crate::error::{AwxError, Result};
 use crate::os::firewall::{allow_backend_port_for_cidrs, run_ufw};
 use crate::os::release::detect_nginx_capabilities;
 use crate::os::systemd::{daemon_reload, is_active, is_enabled, reload, restart};
-use crate::os::users::{
-    enforce_webroot_permissions, ensure_site_tmp_permissions, give_nginx_htpasswd_access,
-    require_root,
-};
+use crate::os::users::{ensure_site_tmp_permissions, give_nginx_htpasswd_access, require_root};
+use crate::site::harden;
 use crate::stack::fail2ban_configs;
 use crate::templates::{render_site_vhost, SshdConfTemplate, VhostBackendTemplate};
 use crate::util::output::{OutputContext, PlanStep};
@@ -29,7 +31,16 @@ use crate::util::tx::{atomic_write_file, ConfigTransaction, ValidationTarget};
 pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     if let Some(ref target) = args.wp_audit {
         let domain = Some(target.as_str()).filter(|d| !d.is_empty());
-        return audit::handle_audit(domain, global, out);
+        return audit::handle_audit(domain, args.accept_changes, global, out);
+    }
+    if args.vuln_check.is_some() {
+        return handle_vuln_check(args.vuln_check.as_deref(), global, out);
+    }
+    if let Some(ref domain) = args.reset_2fa {
+        return reset_two_factor(domain, args.user.as_deref(), global, out);
+    }
+    if let Some(ref target) = args.log_forward {
+        return handle_log_forward(target, &args, global, out);
     }
     if !global.dry_run {
         require_root()?;
@@ -206,7 +217,7 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
             let webroot = Path::new(&site.webroot);
             let site_base = PathBuf::from(format!("/var/www/{}", site.domain));
             if webroot.exists() {
-                enforce_webroot_permissions(webroot, user)?;
+                harden::apply_permissions(site)?;
             }
             if site.pool_mode == "isolated" && site_base.exists() {
                 ensure_site_tmp_permissions(&site_base, user)?;
@@ -281,10 +292,9 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
                     )
                 })?;
             let user = validate_wp_username(raw_user)?;
-            let pass = args
-                .pass
-                .as_deref()
-                .ok_or_else(|| AwxError::InvalidArgs("--wp-admin requires --pass=<password>".into()))?;
+            let pass = args.pass.as_deref().ok_or_else(|| {
+                AwxError::InvalidArgs("--wp-admin requires --pass=<password>".into())
+            })?;
             let line = format_htpasswd_apr1(&user, pass);
             site.wp_admin_auth = true;
             tx.write_file(
@@ -328,6 +338,157 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
     Ok(())
 }
 
+fn handle_log_forward(
+    target: &str,
+    args: &SecureArgs,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    let file = |f: &Option<String>| f.clone().unwrap_or_default();
+    let forward = if target == "off" {
+        None
+    } else {
+        let f = crate::config::LogForwardConfig {
+            target: target.to_string(),
+            ca_file: file(&args.log_ca),
+            cert_file: file(&args.log_cert),
+            key_file: file(&args.log_key),
+        };
+        log_forward::validate(&f)?;
+        Some(f)
+    };
+    let action = match forward {
+        Some(_) => format!("Security logs are sent to {target} over TLS"),
+        None => "Security logs stay on this server".to_string(),
+    };
+    if global.dry_run {
+        out.print_dry_run(&[PlanStep::Run {
+            command: format!("configure rsyslog: {action}"),
+        }]);
+        return Ok(());
+    }
+    require_root()?;
+    match forward {
+        Some(ref f) => log_forward::enable(f)?,
+        None => log_forward::disable()?,
+    }
+    let mut cfg = AwxConfig::load_default_path()?;
+    cfg.security.log_forward = forward.unwrap_or_default();
+    cfg.save_to(Path::new(CONFIG_PATH))?;
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "actions": [action] }));
+    } else {
+        out.info(action);
+    }
+    Ok(())
+}
+
+fn handle_vuln_check(
+    domain: Option<&str>,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    if global.dry_run {
+        out.print_dry_run(&[PlanStep::Run {
+            command: "look up WordPress, plugins and themes on wpvulnerability.net (read-only)"
+                .to_string(),
+        }]);
+        return Ok(());
+    }
+    require_root()?;
+    let db = StateDb::open_default()?;
+    let sites = match domain.filter(|d| !d.is_empty()) {
+        Some(d) => vec![crate::wp::require_wordpress(&db, d)?],
+        None => db
+            .list_sites()?
+            .into_iter()
+            .filter(crate::wp::is_wordpress)
+            .collect(),
+    };
+    let mut lookup = vulns::Lookup::default();
+    let mut reports = Vec::new();
+    for site in &sites {
+        reports.push(vulns::check_site(site, &mut lookup, chrono::Utc::now())?);
+    }
+    let bad = reports
+        .iter()
+        .any(|r| !r.vulnerable.is_empty() || !r.errors.is_empty());
+    if global.json {
+        out.print_json_ok(&reports);
+    } else {
+        for r in &reports {
+            out.info(format!("{}:", r.domain));
+            for (title, items) in [
+                ("Known vulnerabilities", &r.vulnerable),
+                ("Abandoned", &r.abandoned),
+                ("Inactive; delete what you don't need", &r.unused),
+                ("Could not be checked", &r.errors),
+            ] {
+                if items.is_empty() {
+                    continue;
+                }
+                out.info(format!("  {title}:"));
+                for item in items {
+                    out.info(format!("    {item}"));
+                }
+            }
+            if r.vulnerable.is_empty() && r.errors.is_empty() {
+                out.info("  No known vulnerabilities.");
+            }
+        }
+    }
+    if bad {
+        std::process::exit(crate::error::AUDIT_PROBLEMS_EXIT_CODE);
+    }
+    Ok(())
+}
+
+/// Let a user who lost their second factor log in with only a password once more.
+fn reset_two_factor(
+    domain: &str,
+    user: Option<&str>,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    let user = user.ok_or_else(|| {
+        AwxError::InvalidArgs("--reset-2fa needs --user=<WordPress username>".to_string())
+    })?;
+    // WP-CLI would read it as an option
+    if user.starts_with('-') {
+        return Err(AwxError::InvalidArgs(format!("Invalid username '{user}'")));
+    }
+    if global.dry_run {
+        out.print_dry_run(&[PlanStep::Run {
+            command: format!("remove the two-factor settings of {user} on {domain}"),
+        }]);
+        return Ok(());
+    }
+    require_root()?;
+    let site = crate::wp::require_wordpress(&StateDb::open_default()?, domain)?;
+    let wp = crate::wp::SiteWp::prepare(&site)?;
+    wp.run(&["user", "get", user, "--field=ID"])?;
+    for key in [
+        "_two_factor_enabled_providers",
+        "_two_factor_provider",
+        "_two_factor_totp_key",
+        "_two_factor_totp_last_successful_login",
+        "_two_factor_backup_codes",
+        "_two_factor_nonce",
+    ] {
+        // Fails when the user doesn't have this one
+        let _ = wp.run(&["user", "meta", "delete", user, key]);
+    }
+    let _ = wp.run(&["user", "session", "destroy", user, "--all"]);
+    if global.json {
+        out.print_json_ok(&serde_json::json!({ "domain": domain, "user": user, "reset": true }));
+    } else {
+        out.info(format!(
+            "{user} can log in to {domain} with only a password now. Set up two-factor login again right away."
+        ));
+    }
+    Ok(())
+}
+
 pub fn backend_htpasswd_path(port: u16) -> PathBuf {
     PathBuf::from(format!("/etc/awxops/htpasswd/{port}"))
 }
@@ -352,8 +513,9 @@ pub fn ensure_backend_self_signed_cert(cert_path: &Path, key_path: &Path) -> Res
     if cert_path.is_file() && key_path.is_file() {
         return Ok(());
     }
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-        .map_err(|e| AwxError::Runtime(format!("Failed generating backend TLS certificate: {e}")))?;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).map_err(|e| {
+        AwxError::Runtime(format!("Failed generating backend TLS certificate: {e}"))
+    })?;
     atomic_write_file(cert_path, cert.cert.pem().as_bytes(), 0o644)?;
     atomic_write_file(key_path, cert.key_pair.serialize_pem().as_bytes(), 0o600)?;
     Ok(())
@@ -441,7 +603,10 @@ pub fn has_nonempty_authorized_keys() -> bool {
     }
     candidates.into_iter().any(|p| {
         fs::read_to_string(p)
-            .map(|c| c.lines().any(|l| !l.trim().is_empty() && !l.trim().starts_with('#')))
+            .map(|c| {
+                c.lines()
+                    .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+            })
             .unwrap_or(false)
     })
 }
@@ -615,6 +780,8 @@ server {
         ensure_backend_self_signed_cert(&cert, &key).unwrap();
         assert!(cert.is_file());
         assert!(key.is_file());
-        assert!(fs::read_to_string(&cert).unwrap().contains("BEGIN CERTIFICATE"));
+        assert!(fs::read_to_string(&cert)
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
     }
 }

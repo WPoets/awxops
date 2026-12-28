@@ -5,6 +5,7 @@
 set -u
 site=hard-e2e.test other=soft-e2e.test
 root=/var/www/$site/htdocs
+login_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d " \n")
 fail=0 total=0
 ok() { total=$((total + 1)); if "${@:2}" >/dev/null 2>&1; then :; else echo "FAIL $1"; fail=$((fail + 1)); fi; }
 no() { total=$((total + 1)); if "${@:2}" >/dev/null 2>&1; then echo "FAIL $1 (was possible)"; fail=$((fail + 1)); fi; }
@@ -13,7 +14,7 @@ wp() { awxops wp "$site" -- "$@" 2>/dev/null; }
 code() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 -H "Host: $site" "$@"; }
 
 for s in $site $other; do
-    awxops site create "$s" --wpfc --user=ops_e2e --email="ops@$s" --pass=Passw0rd-e2e-1 >"/tmp/$s.log" 2>&1 || { cat "/tmp/$s.log"; exit 1; }
+    awxops site create "$s" --wpfc --user=ops_e2e --email="ops@$s" --pass="$login_pw" >"/tmp/$s.log" 2>&1 || { cat "/tmp/$s.log"; exit 1; }
 done
 has "new sites share Redis" /run/redis/redis-server.sock "$(grep WP_REDIS_PATH $root/wp-config.php)"
 awxops site update $site --redis-isolation=on >/dev/null || exit 1
@@ -71,7 +72,7 @@ has "author page" 200 "$(code http://127.0.0.1/author/ops_e2e/)"
 wp option update siteurl http://$site >/dev/null
 login() { # login <domain>: prints the dashboard's status and location
     local jar; jar=$(mktemp)
-    curl -s -o /dev/null -c "$jar" -H "Host: $1" -d "log=ops_e2e&pwd=Passw0rd-e2e-1" http://127.0.0.1/wp-login.php
+    curl -s -o /dev/null -c "$jar" -H "Host: $1" -d "log=ops_e2e&pwd=$login_pw" http://127.0.0.1/wp-login.php
     sed -i "s/127.0.0.1/$1/" "$jar"
     curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -b "$jar" --resolve "$1:80:127.0.0.1" "http://$1/wp-admin/plugins.php"
     rm -f "$jar"

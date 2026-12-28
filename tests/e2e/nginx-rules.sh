@@ -47,7 +47,7 @@ mkdir -p "$root/.well-known/acme-challenge" && echo ok >"$root/.well-known/acme-
 chmod -R a+rX "$root/.well-known"
 
 files plain
-awxops secure --wp-admin="$site" --user=e2e --pass=e2e-pass-1 >/dev/null; sleep 1
+awxops secure --wp-admin="$site" --user=e2e --pass="$(od -An -N12 -tx1 /dev/urandom | tr -d " \n")" >/dev/null; sleep 1
 check 401 "Basic Auth on WP Admin" "$b/wp-admin/"
 files auth
 check '400|200' "admin-ajax without Basic Auth" "$b/wp-admin/admin-ajax.php"

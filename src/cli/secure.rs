@@ -43,6 +43,34 @@ pub struct SecureArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub wp_audit: Option<String>,
 
+    /// With --wp-audit: accept the current wp-config.php, must-use plugins, drop-ins and administrators
+    #[arg(long, requires = "wp_audit")]
+    pub accept_changes: bool,
+
+    /// Look for known vulnerabilities, abandoned and unused plugins and themes on one site or all (exits 7 if any are vulnerable)
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    pub vuln_check: Option<String>,
+
+    /// Remove a WordPress user's two-factor settings after they lost their device (with --user)
+    #[arg(long = "reset-2fa", value_name = "DOMAIN")]
+    pub reset_2fa: Option<String>,
+
+    /// Send the security logs to another server's syslog over TLS; `off` stops it
+    #[arg(long, value_name = "HOST:PORT")]
+    pub log_forward: Option<String>,
+
+    /// With --log-forward: PEM file of the authority that signed the log server's certificate
+    #[arg(long, requires = "log_forward", value_name = "FILE")]
+    pub log_ca: Option<String>,
+
+    /// With --log-forward: this server's own certificate, if the log server asks for one
+    #[arg(long, requires = "log_key", value_name = "FILE")]
+    pub log_cert: Option<String>,
+
+    /// Private key of --log-cert
+    #[arg(long, requires = "log_cert", value_name = "FILE")]
+    pub log_key: Option<String>,
+
     /// Fix site permissions (webroot user:user 2750/0640, wp-config.php 0600, tmp/, WP_TEMP_DIR, and Nginx group access)
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub fix_perms: Option<String>,

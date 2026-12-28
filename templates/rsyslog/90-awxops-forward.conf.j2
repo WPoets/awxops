@@ -1,0 +1,38 @@
+# Written by `awxops secure --log-forward`; `--log-forward=off` removes it.
+module(load="imfile")
+
+ruleset(name="awxops_forward") {
+    action(
+        name="awxops_forward"
+        type="omfwd"
+        target="{{ host }}"
+        port="{{ port }}"
+        protocol="tcp"
+        template="RSYSLOG_SyslogProtocol23Format"
+        TCP_Framing="octet-counted"
+        StreamDriver="gtls"
+        StreamDriverMode="1"
+        StreamDriverAuthMode="x509/name"
+        StreamDriverPermittedPeers="{{ host }}"
+        StreamDriver.CAFile="{{ dir }}/ca.pem"
+{%- if client_cert %}
+        StreamDriver.CertFile="{{ dir }}/cert.pem"
+        StreamDriver.KeyFile="{{ dir }}/key.pem"
+{%- endif %}
+        # Kept on disk while the other server is away, at most 50 MB
+        queue.type="LinkedList"
+        queue.size="2000"
+        queue.filename="awxops_forward"
+        queue.maxDiskSpace="50m"
+        queue.saveOnShutdown="on"
+        action.resumeRetryCount="-1"
+        action.resumeInterval="30"
+    )
+}
+
+input(type="imfile" File="/var/log/awxops/waf/waf.log" Tag="awxops-waf:" Severity="warning" Facility="local6" ruleset="awxops_forward")
+input(type="imfile" File="/var/log/awxops/monitor.log" Tag="awxops-monitor:" Severity="notice" Facility="local6" ruleset="awxops_forward")
+input(type="imfile" File="/var/log/fail2ban.log" Tag="fail2ban:" Severity="notice" Facility="local6" ruleset="awxops_forward")
+
+# Logins and sudo
+auth,authpriv.* call awxops_forward

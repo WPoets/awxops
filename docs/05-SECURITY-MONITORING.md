@@ -12,14 +12,32 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
 - Backend port `22222/tcp`: **Closed by default** unless `adminer` / `phpmyadmin` / `phpredisadmin` is explicitly installed. The vhost enables TLS (self-signed cert in `/etc/awxops/ssl/backend/`), emits `deny all` until both **IP allowlist + HTTP Basic Auth** are configured, preserves the existing allowlist on `secure --auth`/`--port`, and tracks the configured `tools_port` across vhost, listen port, and htpasswd paths.
 - The exact UFW rules, Fail2Ban jails and sshd drop-in are in [03 §7](03-CONFIGS-1GB.md).
 
+- **Outgoing connections of site users** (`--egress-filter`, on for new sites): an `nftables` table owned by `awxops` stops a site's PHP from reaching cloud metadata services, private networks and services on the server itself. MariaDB, the site's Redis socket, DNS, the server's own web ports and the public internet stay reachable. List exceptions, such as a database on a private address, in `[security].egress_allow`. `awxops-egress.service` loads the rules at boot.
+- **Cloudflare only** (`--cloudflare-only`, off by default): Nginx answers `403` to anyone who doesn't come through Cloudflare, except for certificate challenges. The nightly job keeps the list of Cloudflare addresses current. This is per site and in Nginx, because the firewall can't tell two sites on one address apart.
+
 ### Layer 2: Brute-Force & Scanner Mitigation
+- **Request filter** (`--waf`; `block` for new sites, `log` for older ones): Nginx `map` rules check the URL and the user agent before the page cache and PHP. Adapted from the ideas in [BBQ Firewall](https://github.com/WPPlugins/block-bad-queries).
+
+  | Rule | Matches |
+  | :--- | :--- |
+  | `sqli` | SQL injection: `UNION SELECT`, delay functions, writing query results to files |
+  | `xss` | Script tags, event handlers and `javascript:` links, encoded or not |
+  | `traversal` | `../` in query strings |
+  | `nullbyte`, `linebreak` | Encoded null bytes and line breaks |
+  | `sysfile` | `/etc/passwd`, `/proc/self/environ`, `wp-config.php` as a parameter |
+  | `rce` | PHP stream wrappers, PHP code and remote file inclusion; parameters with a normal `https://` URL are fine |
+  | `scanner` | User agents of tools such as `sqlmap`, `nikto` and `masscan` |
+
+  Matches go to `/var/log/awxops/waf/waf.log` with the time, address, site, rule, method and path. The query string is left out, because it can hold passwords and tokens. The log rotates daily or at 10 MB, and 7 files are kept. If a rule gets in the way of a plugin, use `--waf-skip=<rule>` or `--waf-skip-path=<path>`. The filter doesn't read POST bodies.
 - **Nginx Edge Rate Limiting (`limit_req_zone`)**:
   - `/wp-login.php`: `1 req/sec`, `burst=5`, returning HTTP `429` before touching PHP-FPM or MariaDB (stops credential stuffing with near-zero CPU/RAM).
   - `/xmlrpc.php`: Denied (`403`/`444`) by default.
+  - REST API and `admin-ajax.php`: 10 requests a second each, with a burst of 60. Comments: 6 a minute, with a burst of 5. At most 60 connections per address, not counting images, scripts and other files. `--rate-limits=off` turns these four off for a site. Private addresses are exempt, because a load balancer there stands for many visitors.
+  - Requests that declare more than about 100 KB for login, 1 MB for comments or 10 MB for the REST API are refused. Media uploads keep the site's upload limit.
   - Sites behind Cloudflare are limited by the visitor's own IP (03 §2.5).
 - **Fail2Ban (Minimal Footprint Mode)**:
   - Uses `nftables` sets (`banaction = nftables-multiport`) instead of legacy `iptables` chains.
-  - Enabled jails: `sshd`, `nginx-http-auth`, `awxops-wplogin` (bans IPs after 8 failed/429 `wp-login.php` hits in 2m), `nginx-botsearch` (bans IPs after 5 `404`s in 10m on phpMyAdmin, webmail, `cgi-bin` or missing `wp-login.php` URLs).
+  - Enabled jails: `sshd`, `nginx-http-auth`, `awxops-wplogin` (bans IPs after 8 failed/429 `wp-login.php` hits in 2m), `nginx-botsearch` (bans IPs after 5 `404`s in 10m on phpMyAdmin, webmail, `cgi-bin` or missing `wp-login.php` URLs), `awxops-waf` (bans IPs after 10 requests blocked by the filter in 10m; matches on log-only sites don't count).
   - The website jails never ban private addresses, where load balancers usually sit. Behind Cloudflare or another proxy, a ban can't stop the visitor, because connections come from the proxy; the login limit still applies.
   - Servers behind a proxy other than Cloudflare need setup first: [USAGE §3.7](USAGE.md#cloudflare-load-balancers-and-other-proxies).
 
@@ -29,6 +47,10 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
 - Site files belong to `awx_<slug>:awx_<slug>` (`2750`/`0640`). Nginx reads them because `www-data` is a member of each site's group; other site users are not.
 - `php_admin_value[open_basedir]` restricts PHP file access to `/var/www/<domain>/htdocs:/var/www/<domain>/tmp:/usr/share/php`. Shared `/tmp` is excluded. Sessions use `/var/www/<domain>/tmp` (`0700`); uploads and PHP temp files use `/var/www/<domain>/tmp/wp`.
 - `disable_functions` blocks the common shell-execution functions (`exec,passthru,shell_exec,system,popen,proc_open,pcntl_exec,show_source`). It is set per pool, so one site can be relaxed alone, and WP-CLI is unaffected (it uses the CLI `php.ini`). Treat it as a speed bump: the per-site Linux user is the real boundary.
+- **Read-only code** (`--readonly-code`, on for new isolated WordPress sites): WordPress, plugins, themes and `wp-config.php` belong to a second Linux user, `awc_<slug>`, so PHP can run them but not change them. PHP can write only to uploads, cache folders and a few folders that well-known plugins need; `--writable` adds more. Installing, updating and deleting in WP Admin is therefore off. Use `awxops update`, `awxops wp <domain> plugin install …` or `--auto-update`.
+- **Redis** is shared by all sites, each with its own database. That keeps caches apart, but it isn't a security boundary: a hacked site can read or change the others' cache (06 §3.1). For a site that needs more, `--redis-isolation=on` starts `awxops-redis@<user>.service`, with a socket in a folder that only that site's user can open.
+- **PHP-FPM service**: systemd takes away what PHP never needs, such as writing to system folders, loading kernel modules and reading `/etc/awxops` or `/home` (03 §3.3).
+- A site without its own user (`--pool=shared`) can't use read-only code, its own Redis or the outgoing filter.
 
 ### Layer 4: WordPress Application Hardening (`awxops site create` defaults)
 When installing WordPress via WP-CLI, `awxops` automatically configures:
@@ -37,7 +59,18 @@ When installing WordPress via WP-CLI, `awxops` automatically configures:
 3. Strong auto-generated 64-char WP salts.
 4. `wp-content/uploads/*.php` execution blocked in Nginx.
 5. **FastCGI + Redis Object Cache hygiene**: Installs the `awxops-purge` mu-plugin on `--wpfc` sites, which queues changed URLs for a root-side purge (03 §2.6), and `redis-cache` on every WordPress site, pointed at `/run/redis/redis-server.sock` and the site's own Redis database.
-6. **System WP-Cron**: Sets `DISABLE_WP_CRON = true` in `wp-config.php` and schedules `wp cron event run --due-now` via `awxops-wpcron.timer`, running as the site's own user, never root (see 03 §6.2).
+6. **Accounts**, through the `awxops-security` must-use plugin (each per site, for new and existing sites):
+   - `--require-2fa`: administrators and editors must set up two-factor login before they can use WP Admin. `awxops` installs the Two Factor plugin. If someone loses their device, run `awxops secure --reset-2fa <domain> --user=<user>`.
+   - `--hide-users`: the REST API, `?author=N` and the sitemap don't reveal usernames to visitors. Author pages keep working.
+   - `--app-passwords`: application passwords for everyone, nobody or some roles. They stay on by default, because integrations such as MCP use them.
+   - `--admin-alerts`: an alert when an administrator is added, a user becomes one, or an administrator's email or password changes. The nightly audit also finds administrators that were added directly in the database.
+   - `--login-ip`: only the listed addresses can open `wp-login.php` and `/wp-admin/`, enforced in Nginx. `admin-ajax.php` and `admin-post.php` stay public. The password form of protected posts uses `wp-login.php`, so it stops working for other visitors.
+7. **Files that Nginx never serves**: database files and dumps, credentials, logs, copies of `wp-config.php`, archives of the whole site, backup plugins' folders, other PHP extensions such as `.phtml`, and PHP in `uploads`, `cache` and `upgrade`. The exact rules are in 03 §2.4.
+8. **Browser protection**:
+   - Uploaded SVG files can't run scripts, and uploaded HTML files are downloaded instead of opened.
+   - `--csp`: a Content Security Policy that starts in report-only mode, where browsers only list violations in their console. Change it with `--csp-policy` and switch to `--csp=enforce` when the console is clean.
+   - HSTS is on for new sites with a certificate, without subdomains (`--hsts=off` to leave it out). Existing sites don't change.
+9. **System WP-Cron**: Sets `DISABLE_WP_CRON = true` in `wp-config.php` and schedules `wp cron event run --due-now` via `awxops-wpcron.timer`, running as the site's own user, never root (see 03 §6.2).
 
 ---
 
@@ -48,8 +81,20 @@ When installing WordPress via WP-CLI, `awxops` automatically configures:
 - Expected steady-state RSS: **4 MB – 9 MB**.
 - Polling cadence:
   - Fast loop (`15s`): Memory/Swap/ZRAM pressure, load average, critical service liveness (`nginx`, `php*-fpm`, `mariadb`, `redis-server`).
-  - Medium loop (`5m`): Disk space usage, Nginx `stub_status` active connections & request rate, PHP-FPM pool `active/idle/listen queue` depth, MariaDB active threads, and, once off-site backups are set up, the age of each site's last good backup ([08 §7](08-BACKUPS.md); planned).
-  - Slow loop (`6h` / daily): SSL certificate expiry check (`< 14 days` warn, `< 5 days` critical), APT pending security updates, WordPress integrity audit.
+  - Medium loop (`5m`): Disk space usage, Nginx `stub_status` active connections & request rate, PHP-FPM pool `active/idle/listen queue` depth, MariaDB active threads, administrator changes and, once off-site backups are set up, the age of each site's last good backup ([08 §7](08-BACKUPS.md)).
+  - Slow loop (`6h`): SSL certificate expiry check (`< 14 days` warn, `< 5 days` critical).
+  - Nightly (`awxops-daily.timer`, §2.3): pending operating system security updates and WordPress audits. They run outside the daemon, so it stays small.
+- What raises an alert:
+
+  | Check | Alert |
+  | :--- | :--- |
+  | RAM + ZRAM | Above `ram_warn_percent` or `ram_critical_percent` |
+  | Swap | Above `swap_warn_percent` for more than 60 s |
+  | Load | 5-minute average above `load_warn_per_core` × CPU cores |
+  | Services | `nginx`, `mariadb`, `redis-server`, every PHP version in use or a site's own Redis isn't running |
+  | Disk | Above `disk_warn_percent` |
+  | PHP-FPM | 5 or more requests waiting for a worker, or the pool doesn't answer |
+  | MariaDB | 90% or more of `max_connections` in use |
 
 ### 2.2 OOM-Prevention Watchdog (Smart 1 GB Guard)
 Instead of waiting for the Linux kernel OOM killer to kill MariaDB randomly:
@@ -60,23 +105,33 @@ Instead of waiting for the Linux kernel OOM killer to kill MariaDB randomly:
   - Nothing else. Nginx's cache manager already keeps the FastCGI cache under `max_size`, and the kernel frees page cache on its own under pressure, so the daemon touches neither.
 
 ### 2.3 Security & Integrity Audits (`awxops monitor audit` / `awxops secure --wp-audit`)
-Runs on demand, as root, without ClamAV's 1 GB RAM signature database:
+Runs every night and on demand, as root, without ClamAV's 1 GB RAM signature database:
 1. **WP Core Integrity**: Runs `wp core verify-checksums` as the site user (never with `--allow-root`) and lists changed, missing and unexpected core files. WP-CLI's cache and config are ignored, because the site could have written them. `readme.html` and `license.txt` are skipped.
-2. **Suspicious File Detection**: Lists `.php` / `.phtml` / `.phar` files in `wp-content/uploads/` (except the empty `index.php` files plugins add), and PHP files changed in the last 24 hours that `eval` decoded text or visitor input. `eval` or a decoder alone is normal plugin code and isn't reported.
-3. **Permission Drift Check**: Flags world-writable (`o+w`) files/dirs, and any `wp-config.php` whose mode isn't `0600`.
+2. **Plugin Integrity**: Compares plugins from WordPress.org with their published checksums. Other plugins are only named, because nobody publishes checksums for them.
+3. **Changes to key files**: Reports changes to `wp-config.php`, must-use plugins, drop-ins such as `object-cache.php`, and the list of administrators since they were last accepted. The first audit of a site accepts what it finds. Accept later changes with `awxops secure --wp-audit <domain> --accept-changes`. Changes that `awxops` makes itself are accepted automatically.
+4. **Suspicious File Detection**: Lists `.php` / `.phtml` / `.phar` files in `wp-content/uploads/` (except the empty `index.php` files plugins add), and PHP files changed in the last 24 hours that `eval` decoded text or visitor input. `eval` or a decoder alone is normal plugin code and isn't reported.
+5. **Permission Drift Check**: Flags world-writable (`o+w`) files/dirs, and any `wp-config.php` whose mode isn't `0600`.
 
 The command exits `7` if it finds a problem or can't finish a check, so a failed checksum download never looks like a clean site. An enabled file editor (`DISALLOW_FILE_EDIT`) is only noted.
 
-**Not implemented yet:** scheduled audits with alerts, and a digest of blocked scanner IPs, `wp-login.php` 429 bursts and failed SSH logins.
+**The nightly job.** `awxops-daily.timer` runs `awxops maintenance --daily` at about 04:00:
+- **Audit** of every WordPress site (`[security].scheduled_audit`).
+- **Vulnerabilities** (`[security].vulnerability_check`): looks up installed plugins and themes on [wpvulnerability.net](https://www.wpvulnerability.net/). It sends the slugs of plugins and themes, custom ones included, and the WordPress version, but never the site's name or plugin versions. As with any request, the service sees the server's IP address. The answers only produce alerts; they never install, update or remove anything. Vulnerable extensions are `critical`, abandoned ones `warn` and unused ones `info`. `awxops secure --vuln-check [<domain>]` does the same on demand.
+- **WordPress updates** for sites with `--auto-update`, after a backup, and with an alert if one fails.
+- **Operating system**: alerts about pending security updates and a needed restart. With automatic updates on, it waits 2 days for them. `stack install` and `sync` install `unattended-upgrades` and turn it on, unless the server explicitly has it turned off.
+- **Cloudflare addresses** for visitor IPs and `--cloudflare-only`.
+- **Daily summary** (`[security].daily_digest`, off by default): blocked requests, limited logins and failed SSH logins, with the addresses that tried most.
+
+A finding that stays the same is reported again after a week, not every night. The job takes the same locks as `awxops update` and `backup`, so they never overlap.
 
 ### 2.4 Alerting Channels (`/etc/awxops/config.toml`)
 Thresholds and channels live in the `[monitor]` and `[alerts]` sections of `/etc/awxops/config.toml`. [02 §4.5](02-ARCHITECTURE.md) owns the keys and defaults; they aren't repeated here, so the two docs can't drift apart.
 
-- **Thresholds:** RAM warn and critical, disk warn, SSL days left. The PHP-FPM relief action (§2.2) is off by default.
-- **Channels:** Telegram, Slack, Microsoft Teams (§2.4.1; planned), a generic JSON webhook (Discord or custom endpoints), and an SMTP relay. Secrets (`AWXOPS_TG_TOKEN`, `AWXOPS_SLACK_WEBHOOK`, `AWXOPS_TEAMS_WEBHOOK`, `AWXOPS_SMTP_PASSWORD`) go in `/etc/awxops/monitor.env` (mode `0600`), loaded by both `awxops-monitor.service` (`EnvironmentFile=-/etc/awxops/monitor.env`) and `awxops monitor test-alert`. Enabled channels missing a secret produce a warning.
+- **Thresholds:** RAM warn and critical, swap, load per core, disk warn, SSL days left. The PHP-FPM relief action (§2.2) is off by default.
+- **Channels:** Telegram, Slack, Microsoft Teams (§2.4.1), a generic JSON webhook (Discord or custom endpoints), and an SMTP relay. Secrets (`AWXOPS_TG_TOKEN`, `AWXOPS_SLACK_WEBHOOK`, `AWXOPS_TEAMS_WEBHOOK`, `AWXOPS_SMTP_PASSWORD`) go in `/etc/awxops/monitor.env` (mode `0600`), loaded by both `awxops-monitor.service` (`EnvironmentFile=-/etc/awxops/monitor.env`) and `awxops monitor test-alert`. Enabled channels missing a secret produce a warning. Known secrets are removed from messages and warnings before they are sent or logged.
 - **Storm control:** the same alert isn't repeated within `cooldown_secs`.
 
-#### 2.4.1 Microsoft Teams Adaptive Cards (planned)
+#### 2.4.1 Microsoft Teams Adaptive Cards
 
 Microsoft Teams is an independent alert channel configured under `[alerts.teams]` ([02 §4.5](02-ARCHITECTURE.md)). It is disabled by default, including when an existing configuration omits this section.
 
@@ -200,6 +255,17 @@ critical_mentions = [
 
 ### 2.5 CLI Observability Commands
 - `awxops monitor status` (or `--json`): Current health summary, RAM breakdown per stack service, SSL countdowns, recent alerts.
-- `awxops monitor top`: Live terminal dashboard (lightweight `ratatui` or ANSI refresh loop) showing CPU, RAM/ZRAM, Nginx req/s, FastCGI cache hit ratio, PHP-FPM active/queued workers, and MariaDB connections.
+- `awxops monitor top`: Live terminal dashboard (until Ctrl-C) showing CPU, RAM/ZRAM, Nginx req/s, FastCGI cache hit ratio, PHP-FPM active/queued workers, and MariaDB connections. Prints one sample with `--json` or when the output isn't a terminal.
 - `awxops monitor audit`: On-demand security & WP checksum audit across all sites.
-- `awxops monitor test-alert`: Sends a synthetic alert to verify Telegram/Slack/Microsoft Teams (planned)/Webhook/SMTP delivery.
+- `awxops monitor test-alert`: Sends a synthetic alert to verify Telegram/Slack/Microsoft Teams/Webhook/SMTP delivery.
+
+### 2.6 Sending Security Logs to Another Server
+A hacker with root access can erase local logs, so copies on another server are worth having. `awxops` uses the `rsyslog` that Ubuntu and Debian provide:
+```bash
+sudo awxops secure --log-forward logs.example.com:6514 --log-ca /root/ca.pem \
+  --log-cert /root/web-01.pem --log-key /root/web-01.key
+```
+- **Sent:** requests that the filter matched, `awxops` alerts, Fail2Ban bans, and logins and `sudo` use.
+- **Encrypted and checked in both directions:** TLS only. The other server must show a certificate for the given host name, signed by `--log-ca`. With `--log-cert` and `--log-key`, this server proves who it is; have the log server require that.
+- While the other server is away, up to 50 MB waits on disk.
+- `--log-forward=off` stops it.

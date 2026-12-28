@@ -17,7 +17,8 @@ use crate::os::systemd::reload;
 use crate::os::users::{
     ensure_nginx_site_access, ensure_site_tmp_permissions, require_root, run_as_user,
 };
-use crate::site::purge_site_fastcgi_cache;
+use crate::security::baseline;
+use crate::site::{harden, purge_site_fastcgi_cache};
 use crate::util::output::{OutputContext, PlanStep};
 
 const PRE_UPDATE_LABEL: &str = "-preupdate";
@@ -40,7 +41,7 @@ pub fn require_wordpress(db: &StateDb, domain: &str) -> Result<SiteRecord> {
 /// WP-CLI bound to one site: its Linux user, private temp directories and webroot.
 pub struct SiteWp<'a> {
     site: &'a SiteRecord,
-    user: &'a str,
+    user: String,
     tmp_dir: String,
 }
 
@@ -55,17 +56,58 @@ impl<'a> SiteWp<'a> {
         }
         Ok(Self {
             site,
-            user,
+            user: user.to_string(),
             tmp_dir: format!("{site_base}/tmp"),
         })
     }
 
-    fn env(&self) -> [(&'static str, String); 3] {
-        [
+    /// For commands that change files in the webroot. While the site's code is read-only, that
+    /// is its code user, with temp folders that the site's PHP can't reach.
+    pub fn for_code(site: &'a SiteRecord) -> Result<Self> {
+        let wp = Self::prepare(site)?;
+        if !harden::is_readonly(site) {
+            return Ok(wp);
+        }
+        Ok(Self {
+            user: harden::code_user(&site.slug),
+            tmp_dir: harden::code_tmp_dir(&site.slug),
+            ..wp
+        })
+    }
+
+    /// As whoever owns `file` now, which can differ from the settings while they change.
+    pub fn as_owner_of(site: &'a SiteRecord, file: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let wp = Self::prepare(site)?;
+        let uid = fs::symlink_metadata(file)?.uid();
+        let code = harden::code_user(&site.slug);
+        let is_code_user = nix::unistd::User::from_name(&code)
+            .ok()
+            .flatten()
+            .is_some_and(|u| u.uid.as_raw() == uid);
+        if is_code_user {
+            return Ok(Self {
+                user: code,
+                tmp_dir: harden::code_tmp_dir(&site.slug),
+                ..wp
+            });
+        }
+        Ok(wp)
+    }
+
+    fn env(&self) -> Vec<(&'static str, String)> {
+        let mut env = vec![
             ("HOME", self.tmp_dir.clone()),
-            ("TMPDIR", format!("{}/wp", self.tmp_dir)),
             ("WP_CLI_CACHE_DIR", format!("{}/wp-cli", self.tmp_dir)),
-        ]
+        ];
+        if self.user == harden::code_user(&self.site.slug) {
+            env.push(("TMPDIR", self.tmp_dir.clone()));
+            // Read by WP_TEMP_DIR in wp-config.php
+            env.push((harden::TMP_MARKER, self.tmp_dir.clone()));
+        } else {
+            env.push(("TMPDIR", format!("{}/wp", self.tmp_dir)));
+        }
+        env
     }
 
     fn path_flag(&self) -> String {
@@ -79,14 +121,14 @@ impl<'a> SiteWp<'a> {
         let path_flag = self.path_flag();
         let mut full = vec![path_flag.as_str()];
         full.extend_from_slice(args);
-        let output = run_as_user(self.user, &env, "wp", &full)?;
+        let output = run_as_user(&self.user, &env, "wp", &full)?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// Run WP-CLI attached to the caller's terminal and return its exit code.
     fn run_interactive(&self, args: &[String]) -> Result<i32> {
         let status = Command::new("runuser")
-            .args(["-u", self.user, "--", "env"])
+            .args(["-u", &self.user, "--", "env"])
             .args(self.env().iter().map(|(k, v)| format!("{k}={v}")))
             .arg("wp")
             .arg(self.path_flag())
@@ -102,7 +144,7 @@ impl<'a> SiteWp<'a> {
 
 /// Load changed files, then drop cached pages. In this order, so pages rendered by the old code
 /// are not cached again: OPcache and Nginx's `open_file_cache` recheck files only every 60 s.
-fn refresh_site_caches(site: &SiteRecord, cfg: &AwxConfig, out: &mut OutputContext) {
+pub fn refresh_site_caches(site: &SiteRecord, cfg: &AwxConfig, out: &mut OutputContext) {
     let php_ver = site
         .php_version
         .as_deref()
@@ -140,6 +182,25 @@ fn changes_site_code(args: &[String]) -> bool {
     }
 }
 
+/// Whether a WP-CLI command writes to the site's code, so that it must run as the code's owner.
+/// Activating a plugin is not one: that runs the plugin, which belongs to the site's user.
+fn writes_site_code(args: &[String]) -> bool {
+    let mut words = args.iter().filter(|a| !a.starts_with('-'));
+    let (Some(group), Some(action)) = (words.next(), words.next()) else {
+        return false;
+    };
+    let third = words.next().map_or("", String::as_str);
+    match (group.as_str(), action.as_str()) {
+        ("plugin" | "theme", a) => matches!(a, "install" | "update" | "uninstall" | "delete"),
+        ("core", a) => matches!(a, "update" | "download"),
+        ("config", a) => matches!(a, "create" | "set" | "delete" | "edit" | "shuffle-salts"),
+        ("redis", a) => matches!(a, "enable" | "disable" | "update-dropin"),
+        ("language", _) => matches!(third, "install" | "update" | "uninstall"),
+        ("scaffold", _) => true,
+        _ => false,
+    }
+}
+
 pub fn handle_wp(args: WpArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     if global.dry_run {
         out.print_dry_run(&[PlanStep::Run {
@@ -154,10 +215,29 @@ pub fn handle_wp(args: WpArgs, global: &GlobalOpts, out: &mut OutputContext) -> 
     require_root()?;
     let cfg = AwxConfig::load_default_path()?;
     let site = require_wordpress(&StateDb::open_default()?, &args.domain)?;
-    let code = SiteWp::prepare(&site)?.run_interactive(&args.args)?;
+    let writes = writes_site_code(&args.args);
+    let run = || -> Result<i32> {
+        if !writes {
+            return SiteWp::prepare(&site)?.run_interactive(&args.args);
+        }
+        let _lock = crate::util::lock::site_data(&site.slug)?;
+        let code = SiteWp::for_code(&site)?.run_interactive(&args.args)?;
+        if harden::is_readonly(&site) {
+            // Files that the command made in uploads belong to the site's user
+            harden::apply_permissions(&site)?;
+        }
+        Ok(code)
+    };
+    let changes_accounts = args.args.iter().any(|a| a == "user" || a == "super-admin");
+    let code = if writes || changes_accounts {
+        // The administrator runs this, so the audit should not report it
+        baseline::accept_changes_of(&site, run)?
+    } else {
+        run()?
+    };
 
     // Also after a failure: `plugin update --all` can fail for one plugin and update the rest
-    if changes_site_code(&args.args) {
+    if writes || changes_site_code(&args.args) {
         refresh_site_caches(&site, &cfg, out);
     }
     if code != 0 {
@@ -208,7 +288,7 @@ struct WpCoreRow {
 }
 
 /// Parse WP-CLI `--format=json` output, skipping PHP notices printed before it.
-fn parse_wp_json<T: serde::de::DeserializeOwned>(stdout: &str) -> Result<Vec<T>> {
+pub fn parse_wp_json<T: serde::de::DeserializeOwned>(stdout: &str) -> Result<Vec<T>> {
     let Some(line) = stdout
         .lines()
         .rev()
@@ -341,9 +421,7 @@ fn install_updates(wp: &SiteWp, report: &mut SiteUpdateReport) {
             wp.run(&args).map(|_| ())
         };
         if let Err(e) = res {
-            report
-                .errors
-                .push(format!("{kind} update: {}", brief(&e)));
+            report.errors.push(format!("{kind} update: {}", brief(&e)));
         }
 
         // WP-CLI's summary isn't enough: compare versions. This also loads WordPress with the
@@ -460,14 +538,30 @@ fn update_site(
         return report;
     }
 
+    let _lock = match crate::util::lock::site_data(&site.slug) {
+        Ok(lock) => lock,
+        Err(e) => {
+            report.errors.push(e.to_string());
+            return report;
+        }
+    };
     if !args.no_backup {
         out.info(format!("{}: backing up...", site.domain));
         match backup_site(db, site, "local", PRE_UPDATE_LABEL) {
             Ok(loc) => report.backup = Some(loc),
             Err(e) => {
-                report
-                    .errors
-                    .push(format!("nothing was updated because the backup failed: {e}"));
+                report.errors.push(format!(
+                    "nothing was updated because the backup failed: {e}"
+                ));
+                return report;
+            }
+        }
+        if crate::backup::is_enabled(cfg) {
+            out.info(format!("{}: backing up off-site...", site.domain));
+            if let Err(e) = crate::backup::before_update(site) {
+                report.errors.push(format!(
+                    "nothing was updated because the {e}. --no-backup skips backups"
+                ));
                 return report;
             }
         }
@@ -484,9 +578,53 @@ fn update_site(
         site.domain,
         report.items.len()
     ));
-    install_updates(&wp, &mut report);
+    baseline::accept_changes_of(site, || match SiteWp::for_code(site) {
+        Ok(wp) => install_updates(&wp, &mut report),
+        Err(e) => report.errors.push(e.to_string()),
+    });
+    if harden::is_readonly(site) {
+        if let Err(e) = harden::apply_permissions(site) {
+            report
+                .errors
+                .push(format!("file permissions: {}", brief(&e)));
+        }
+    }
     refresh_site_caches(site, cfg, out);
     report
+}
+
+/// Install the updates that a site's settings allow, for the nightly job.
+/// Returns what was updated and what went wrong.
+pub fn auto_update_site(
+    db: &StateDb,
+    cfg: &AwxConfig,
+    site: &SiteRecord,
+    out: &mut OutputContext,
+) -> (Vec<String>, Vec<String>) {
+    let wants = |kind: &str| site.security.auto_update.iter().any(|k| k == kind);
+    let args = UpdateArgs {
+        domain: Some(site.domain.clone()),
+        all_sites: false,
+        check: false,
+        plugins: wants("plugins"),
+        themes: wants("themes"),
+        core: wants("core"),
+        exclude: site.security.auto_update_exclude.clone(),
+        no_backup: false,
+        keep_backups: 3,
+    };
+    let report = update_site(db, cfg, site, &args, out);
+    let mut updated = Vec::new();
+    let mut problems = report.errors;
+    for i in &report.items {
+        let text = format!("{} {} {} -> {}", i.kind, i.name, i.from, i.to);
+        match i.status {
+            ItemStatus::Updated => updated.push(text),
+            ItemStatus::Failed => problems.push(format!("{text} failed")),
+            ItemStatus::Available => {}
+        }
+    }
+    (updated, problems)
 }
 
 fn print_report(report: &SiteUpdateReport, out: &OutputContext) {
@@ -524,7 +662,9 @@ pub fn handle_update(args: UpdateArgs, global: &GlobalOpts, out: &mut OutputCont
                 ));
             }
             commands.push(format!("install updates ({scope}) on {target}"));
-            commands.push(format!("reload PHP-FPM and Nginx, and purge the page cache of {target}"));
+            commands.push(format!(
+                "reload PHP-FPM and Nginx, and purge the page cache of {target}"
+            ));
         }
         let steps: Vec<PlanStep> = commands
             .into_iter()
@@ -556,9 +696,7 @@ pub fn handle_update(args: UpdateArgs, global: &GlobalOpts, out: &mut OutputCont
 
     let failed: Vec<&str> = reports
         .iter()
-        .filter(|r| {
-            !r.errors.is_empty() || r.items.iter().any(|i| i.status == ItemStatus::Failed)
-        })
+        .filter(|r| !r.errors.is_empty() || r.items.iter().any(|i| i.status == ItemStatus::Failed))
         .map(|r| r.domain.as_str())
         .collect();
     if !failed.is_empty() {
@@ -617,7 +755,8 @@ mod tests {
     fn test_brief_drops_stack_trace() {
         let e = AwxError::ExternalCommandFailed {
             cmd: "wp".to_string(),
-            detail: "Error: critical\n\nUncaught Error: x in a.php:1\nStack trace:\n#0 b".to_string(),
+            detail: "Error: critical\n\nUncaught Error: x in a.php:1\nStack trace:\n#0 b"
+                .to_string(),
         };
         assert_eq!(brief(&e), "Error: critical Uncaught Error: x in a.php:1");
         assert_eq!(brief(&AwxError::Runtime("plain".into())), "plain");

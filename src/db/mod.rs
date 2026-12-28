@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AwxError, Result};
+use crate::security::policy::SiteSecurity;
 
 pub const DB_PATH: &str = "/var/lib/awxops/awxops.db";
 
@@ -40,6 +41,8 @@ pub struct SiteRecord {
     pub is_enabled: bool,
     pub proxy_target: Option<String>,
     pub alias_target: Option<String>,
+    #[serde(default)]
+    pub security: SiteSecurity,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -75,6 +78,7 @@ pub struct NewSite {
     pub is_enabled: bool,
     pub proxy_target: Option<String>,
     pub alias_target: Option<String>,
+    pub security: SiteSecurity,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +98,37 @@ pub struct AlertLogRecord {
     pub category: String,
     pub message: String,
     pub created_at: String,
+}
+
+/// Differences from the server's backup settings, and the schedule of one site.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BackupPolicy {
+    pub site_key: String,
+    pub domain: String,
+    pub frequency: Option<String>,
+    pub retention_days: Option<i64>,
+    pub keep_all: Option<bool>,
+    pub heartbeat_url_env: Option<String>,
+    pub next_run_at: Option<String>,
+    pub failures: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BackupRun {
+    pub id: String,
+    pub site_key: String,
+    pub domain: String,
+    /// `full`, `db`, `server` or `test_restore`
+    pub kind: String,
+    /// `running`, `ok` or `failed`
+    pub status: String,
+    pub files: i64,
+    pub bytes: i64,
+    pub db_bytes: i64,
+    pub bytes_added: i64,
+    pub error: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
 }
 
 pub struct StateDb {
@@ -163,6 +198,7 @@ impl StateDb {
                 is_enabled        INTEGER NOT NULL DEFAULT 1,
                 proxy_target      TEXT,
                 alias_target      TEXT,
+                security          TEXT NOT NULL DEFAULT '{}',
                 created_at        TEXT NOT NULL,
                 updated_at        TEXT NOT NULL
             );
@@ -176,6 +212,33 @@ impl StateDb {
                 created_at  TEXT NOT NULL
             );
 
+            -- Not tied to `sites`, so the history of a deleted site stays
+            CREATE TABLE IF NOT EXISTS backup_runs (
+                id          TEXT PRIMARY KEY,
+                site_key    TEXT NOT NULL,
+                domain      TEXT NOT NULL,
+                kind        TEXT NOT NULL,
+                status      TEXT NOT NULL,
+                files       INTEGER NOT NULL DEFAULT 0,
+                bytes       INTEGER NOT NULL DEFAULT 0,
+                db_bytes    INTEGER NOT NULL DEFAULT 0,
+                bytes_added INTEGER NOT NULL DEFAULT 0,
+                error       TEXT,
+                started_at  TEXT NOT NULL,
+                finished_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS backup_policies (
+                site_key          TEXT PRIMARY KEY,
+                domain            TEXT NOT NULL,
+                frequency         TEXT,
+                retention_days    INTEGER,
+                keep_all          INTEGER,
+                heartbeat_url_env TEXT,
+                next_run_at       TEXT,
+                failures          INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS alerts_log (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 severity    TEXT NOT NULL,
@@ -185,6 +248,16 @@ impl StateDb {
             );
             "#,
         )?;
+        // Databases from before v0.2.0 don't have this column
+        let has_security = self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info('sites') WHERE name = 'security'")?
+            .exists([])?;
+        if !has_security {
+            self.conn.execute_batch(
+                "ALTER TABLE sites ADD COLUMN security TEXT NOT NULL DEFAULT '{}'",
+            )?;
+        }
         Ok(())
     }
 
@@ -207,11 +280,9 @@ impl StateDb {
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let val = self
             .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![key],
-                |r| r.get(0),
-            )
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
             .optional()?;
         Ok(val)
     }
@@ -226,9 +297,9 @@ impl StateDb {
     }
 
     pub fn allocate_redis_db(&self) -> Result<i64> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT redis_db FROM sites WHERE redis_db IS NOT NULL ORDER BY redis_db ASC")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT redis_db FROM sites WHERE redis_db IS NOT NULL ORDER BY redis_db ASC",
+        )?;
         let used: Vec<i64> = stmt
             .query_map([], |r| r.get(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -252,14 +323,14 @@ impl StateDb {
                 woo_profile, linux_user, webroot, db_name, db_user, db_host,
                 ssl_enabled, ssl_provider, ssl_client, dns_provider, ssl_expires_at,
                 hsts_enabled, xmlrpc_enabled, wp_admin_auth, is_enabled,
-                proxy_target, alias_target, created_at, updated_at
+                proxy_target, alias_target, created_at, updated_at, security
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17, ?18,
                 ?19, ?20, ?21, ?22, ?23,
                 ?24, ?25, ?26, ?27,
-                ?28, ?29, ?30, ?31
+                ?28, ?29, ?30, ?31, ?32
             )
             "#,
             params![
@@ -294,6 +365,7 @@ impl StateDb {
                 s.alias_target,
                 now,
                 now,
+                security_json(&s.security)?,
             ],
         )?;
         self.get_site_required(&s.domain)
@@ -331,8 +403,9 @@ impl StateDb {
                 is_enabled = ?25,
                 proxy_target = ?26,
                 alias_target = ?27,
-                updated_at = ?28
-            WHERE id = ?29
+                updated_at = ?28,
+                security = ?29
+            WHERE id = ?30
             "#,
             params![
                 s.site_type,
@@ -363,6 +436,7 @@ impl StateDb {
                 s.proxy_target,
                 s.alias_target,
                 now,
+                security_json(&s.security)?,
                 s.id,
             ],
         )?;
@@ -378,7 +452,7 @@ impl StateDb {
                         woo_profile, linux_user, webroot, db_name, db_user, db_host,
                         ssl_enabled, ssl_provider, ssl_client, dns_provider, ssl_expires_at,
                         hsts_enabled, xmlrpc_enabled, wp_admin_auth, is_enabled,
-                        proxy_target, alias_target, created_at, updated_at
+                        proxy_target, alias_target, created_at, updated_at, security
                  FROM sites WHERE domain = ?1",
                 params![domain],
                 Self::map_site_row,
@@ -399,7 +473,7 @@ impl StateDb {
                     woo_profile, linux_user, webroot, db_name, db_user, db_host,
                     ssl_enabled, ssl_provider, ssl_client, dns_provider, ssl_expires_at,
                     hsts_enabled, xmlrpc_enabled, wp_admin_auth, is_enabled,
-                    proxy_target, alias_target, created_at, updated_at
+                    proxy_target, alias_target, created_at, updated_at, security
              FROM sites ORDER BY domain ASC",
         )?;
         let rows = stmt
@@ -479,6 +553,150 @@ impl StateDb {
         Ok(out)
     }
 
+    pub fn get_backup_policy(&self, site_key: &str) -> Result<Option<BackupPolicy>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT site_key, domain, frequency, retention_days, keep_all, heartbeat_url_env, next_run_at, failures
+                 FROM backup_policies WHERE site_key = ?1",
+                params![site_key],
+                |r| {
+                    Ok(BackupPolicy {
+                        site_key: r.get(0)?,
+                        domain: r.get(1)?,
+                        frequency: r.get(2)?,
+                        retention_days: r.get(3)?,
+                        keep_all: r.get(4)?,
+                        heartbeat_url_env: r.get(5)?,
+                        next_run_at: r.get(6)?,
+                        failures: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn save_backup_policy(&self, p: &BackupPolicy) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO backup_policies
+             (site_key, domain, frequency, retention_days, keep_all, heartbeat_url_env, next_run_at, failures)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                p.site_key,
+                p.domain,
+                p.frequency,
+                p.retention_days,
+                p.keep_all,
+                p.heartbeat_url_env,
+                p.next_run_at,
+                p.failures
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Insert or update a run. Old finished runs are dropped after two years.
+    pub fn save_backup_run(&self, r: &BackupRun) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO backup_runs
+             (id, site_key, domain, kind, status, files, bytes, db_bytes, bytes_added, error, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                r.id,
+                r.site_key,
+                r.domain,
+                r.kind,
+                r.status,
+                r.files,
+                r.bytes,
+                r.db_bytes,
+                r.bytes_added,
+                r.error,
+                r.started_at,
+                r.finished_at
+            ],
+        )?;
+        let old = (Utc::now() - chrono::Duration::days(730)).to_rfc3339();
+        self.conn.execute(
+            "DELETE FROM backup_runs WHERE started_at < ?1",
+            params![old],
+        )?;
+        Ok(())
+    }
+
+    fn find_backup_run(
+        &self,
+        condition: &str,
+        site_key: &str,
+        kind: &str,
+    ) -> Result<Option<BackupRun>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT id, site_key, domain, kind, status, files, bytes, db_bytes, bytes_added, error, started_at, finished_at
+                     FROM backup_runs WHERE site_key = ?1 AND {condition} ORDER BY started_at DESC LIMIT 1"
+                ),
+                params![site_key, kind],
+                |r| {
+                    Ok(BackupRun {
+                        id: r.get(0)?,
+                        site_key: r.get(1)?,
+                        domain: r.get(2)?,
+                        kind: r.get(3)?,
+                        status: r.get(4)?,
+                        files: r.get(5)?,
+                        bytes: r.get(6)?,
+                        db_bytes: r.get(7)?,
+                        bytes_added: r.get(8)?,
+                        error: r.get(9)?,
+                        started_at: r.get(10)?,
+                        finished_at: r.get(11)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// The newest good run of a kind. Without `kind`, any that saved the database.
+    pub fn last_backup_run(&self, site_key: &str, kind: Option<&str>) -> Result<Option<BackupRun>> {
+        match kind {
+            Some(k) => self.find_backup_run("status = 'ok' AND kind = ?2", site_key, k),
+            None => self.find_backup_run(
+                "status = 'ok' AND kind IN ('full', 'db') AND ?2 = ''",
+                site_key,
+                "",
+            ),
+        }
+    }
+
+    /// The newest run, if it failed.
+    pub fn last_failed_backup_run(&self, site_key: &str) -> Result<Option<BackupRun>> {
+        Ok(self
+            .find_backup_run("status IN ('ok', 'failed') AND ?2 = ''", site_key, "")?
+            .filter(|r| r.status == "failed"))
+    }
+
+    /// Write a consistent copy of this database to a new file.
+    pub fn copy_to(&self, path: &Path) -> Result<()> {
+        self.conn
+            .execute("VACUUM INTO ?1", params![path.display().to_string()])?;
+        Ok(())
+    }
+
+    /// Finish all writes to the file.
+    pub fn close(self) -> Result<()> {
+        self.conn
+            .close()
+            .map_err(|(_, e)| crate::error::AwxError::from(e))
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn log_alert(&self, severity: &str, category: &str, message: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -540,8 +758,19 @@ impl StateDb {
             alias_target: r.get(29)?,
             created_at: r.get(30)?,
             updated_at: r.get(31)?,
+            security: serde_json::from_str(&r.get::<_, String>(32)?).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    32,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
         })
     }
+}
+
+fn security_json(s: &SiteSecurity) -> Result<String> {
+    Ok(serde_json::to_string(s)?)
 }
 
 fn cron_paused_key(domain: &str) -> String {
@@ -551,6 +780,26 @@ fn cron_paused_key(domain: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_from_before_v0_2_is_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        StateDb::open(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE sites DROP COLUMN security;
+             INSERT INTO sites (domain, slug, site_type, webroot, created_at, updated_at)
+             VALUES ('old.com', 'old_com', 'wp', '/var/www/old.com/htdocs', '', '');",
+        )
+        .unwrap();
+        drop(conn);
+        let db = StateDb::open(&path).unwrap();
+        assert_eq!(
+            db.get_site_required("old.com").unwrap().security,
+            SiteSecurity::default()
+        );
+    }
 
     #[test]
     fn test_sqlite_schema_and_redis_db_allocation() {
@@ -588,8 +837,22 @@ mod tests {
                 is_enabled: true,
                 proxy_target: None,
                 alias_target: None,
+                security: SiteSecurity {
+                    waf: "block".to_string(),
+                    ..Default::default()
+                },
             })
             .unwrap();
+        assert_eq!(s1.security.waf, "block");
+        let mut changed = s1.clone();
+        changed.security.readonly_code = true;
+        db.update_site(&changed).unwrap();
+        assert!(
+            db.get_site_required("example.com")
+                .unwrap()
+                .security
+                .readonly_code
+        );
         assert_eq!(s1.domain, "example.com");
         assert_eq!(db.allocate_redis_db().unwrap(), 2);
 

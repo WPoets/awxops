@@ -310,6 +310,8 @@ fn plan_site(
 ) -> std::result::Result<PlannedSite, String> {
     validate_domain(&wo.domain).map_err(|e| e.to_string())?;
     let mut flags = SiteMutateFlags {
+        // It worked without these protections so far, so nothing is blocked before a review
+        base_security: Some(Default::default()),
         domain: wo.domain.clone(),
         vhostonly: true,
         no_collection: true,
@@ -374,7 +376,10 @@ fn plan_site(
     };
 
     if matches!(wo.site_type.as_str(), "mysql" | "wp") {
-        if !matches!(wo.db_host.as_deref(), None | Some("" | "localhost" | "127.0.0.1")) {
+        if !matches!(
+            wo.db_host.as_deref(),
+            None | Some("" | "localhost" | "127.0.0.1")
+        ) {
             return Err("its database is on another server".to_string());
         }
         flags.db_credentials = Some(db_credentials(&wo)?);
@@ -404,10 +409,14 @@ fn db_credentials(wo: &WoSite) -> std::result::Result<DbCredentials, String> {
     {
         return Err("its database name, user or password has unsupported characters".to_string());
     }
-    if matches!(name.as_str(), "mysql" | "sys" | "information_schema" | "performance_schema")
-        || matches!(user.as_str(), "root" | "mysql" | "mariadb-sys")
+    if matches!(
+        name.as_str(),
+        "mysql" | "sys" | "information_schema" | "performance_schema"
+    ) || matches!(user.as_str(), "root" | "mysql" | "mariadb-sys")
     {
-        return Err(format!("it uses the system database or user '{name}'/'{user}'"));
+        return Err(format!(
+            "it uses the system database or user '{name}'/'{user}'"
+        ));
     }
     Ok(DbCredentials {
         name: name.clone(),
@@ -788,6 +797,8 @@ fn install_certificate(
     let mut updated = site.clone();
     updated.ssl_enabled = true;
     updated.hsts_enabled = hsts;
+    // Browsers remember WordOps' header, which covers subdomains
+    updated.security.hsts_subdomains = hsts;
     if cert_path.starts_with("/etc/letsencrypt/") {
         updated.ssl_provider = Some("letsencrypt".to_string());
         updated.ssl_client = Some("native".to_string());
@@ -820,7 +831,11 @@ fn certificate_paths(ssl_conf: &str, domain: &str) -> (String, String) {
             (words.next() == Some(name))
                 .then(|| words.next())
                 .flatten()
-                .map(|v| v.trim_end_matches(';').trim_matches(['"', '\'']).to_string())
+                .map(|v| {
+                    v.trim_end_matches(';')
+                        .trim_matches(['"', '\''])
+                        .to_string()
+                })
         })
     };
     let live = format!("/etc/letsencrypt/live/{domain}");
@@ -834,7 +849,15 @@ fn certificate_paths(ssl_conf: &str, domain: &str) -> (String, String) {
 fn http_status(domain: &str, https: bool) -> Option<u16> {
     let (scheme, port) = if https { ("https", 443) } else { ("http", 80) };
     let out = Command::new("curl")
-        .args(["-ksS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "30"])
+        .args([
+            "-ksS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            "30",
+        ])
         .args(["--resolve", &format!("{domain}:{port}:127.0.0.1")])
         .arg(format!("{scheme}://{domain}/"))
         .output()
@@ -1071,16 +1094,31 @@ mod tests {
         assert_eq!(p.flags.db_credentials.unwrap().name, "example_com_AbCd1234");
 
         // An installed version wins over --php; anything else needs it
-        let p = plan_site(wo_site("wp", "basic", "8.3"), &["8.3", "8.4"], Some("8.4"), false);
+        let p = plan_site(
+            wo_site("wp", "basic", "8.3"),
+            &["8.3", "8.4"],
+            Some("8.4"),
+            false,
+        );
         assert!(p.unwrap().flags.php83);
-        let p = plan_site(wo_site("mysql", "basic", "7.4"), &["8.4"], Some("8.4"), false).unwrap();
+        let p = plan_site(
+            wo_site("mysql", "basic", "7.4"),
+            &["8.4"],
+            Some("8.4"),
+            false,
+        )
+        .unwrap();
         assert!(p.flags.mysql && p.flags.php84);
-        assert!(plan_site(wo_site("php", "basic", "8.1"), &["8.4"], None, false)
-            .unwrap_err()
-            .contains("--php=8.4"));
-        assert!(plan_site(wo_site("php", "basic", "8.3"), &["8.4"], None, false)
-            .unwrap_err()
-            .contains("--php83"));
+        assert!(
+            plan_site(wo_site("php", "basic", "8.1"), &["8.4"], None, false)
+                .unwrap_err()
+                .contains("--php=8.4")
+        );
+        assert!(
+            plan_site(wo_site("php", "basic", "8.3"), &["8.4"], None, false)
+                .unwrap_err()
+                .contains("--php83")
+        );
 
         // WordOps records PHP 8.1 for static sites too
         let p = plan_site(wo_site("html", "basic", "8.1"), &["8.4"], None, false).unwrap();
@@ -1090,7 +1128,10 @@ mod tests {
     #[test]
     fn refuses_sites_it_cannot_copy() {
         for t in ["wpsubdir", "wpsubdomain", "proxy", "alias", "subsite"] {
-            assert!(plan_site(wo_site(t, "", "8.4"), &["8.4"], None, false).is_err(), "{t}");
+            assert!(
+                plan_site(wo_site(t, "", "8.4"), &["8.4"], None, false).is_err(),
+                "{t}"
+            );
         }
         let refused = |change: fn(&mut WoSite)| {
             let mut s = wo_site("wp", "wpfc", "8.4");
@@ -1111,7 +1152,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conf = dir.path().join("nginx.conf");
         assert!(check_this_server(dir.path()).is_err());
-        fs::write(&conf, "limit_req_zone $binary_remote_addr zone=wp_login:10m rate=1r/s;").unwrap();
+        fs::write(
+            &conf,
+            "limit_req_zone $binary_remote_addr zone=wp_login:10m rate=1r/s;",
+        )
+        .unwrap();
         assert!(check_this_server(dir.path()).is_ok());
         fs::create_dir(dir.path().join("common")).unwrap();
         fs::write(dir.path().join("common/locations-wo.conf"), "").unwrap();
@@ -1189,7 +1234,10 @@ mod tests {
         .unwrap();
         let sites = parse_wordops_db(file.path()).unwrap();
         assert_eq!(sites.len(), 2);
-        assert_eq!((sites[0].domain.as_str(), sites[0].enabled, sites[0].ssl), ("a.com", false, false));
+        assert_eq!(
+            (sites[0].domain.as_str(), sites[0].enabled, sites[0].ssl),
+            ("a.com", false, false)
+        );
         assert_eq!(sites[0].path, "/var/www/a.com");
         assert!(sites[1].ssl && sites[1].enabled);
         assert_eq!(sites[1].db_password.as_deref(), Some("pw"));
@@ -1207,7 +1255,10 @@ mod tests {
     #[test]
     fn remote_scripts_work_in_a_real_shell() {
         let sh = |script: &str| Command::new("sh").args(["-c", script]).output().unwrap();
-        assert_eq!(sh(&format!("printf %s {}", sh_quote("a'b $x"))).stdout, b"a'b $x");
+        assert_eq!(
+            sh(&format!("printf %s {}", sh_quote("a'b $x"))).stdout,
+            b"a'b $x"
+        );
 
         let src = tempfile::tempdir().unwrap();
         let root = src.path().join("it's");

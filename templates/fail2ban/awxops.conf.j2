@@ -41,3 +41,14 @@ backend = auto
 ignoreip = %(default/ignoreip)s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
 logpath = /var/log/nginx/access.log
           /var/www/*/logs/access.log
+
+# Requests that the request filter blocked: a visitor may trip a rule once, a scanner keeps going
+[awxops-waf]
+enabled = true
+filter = awxops-waf
+port = http,https
+backend = auto
+ignoreip = %(default/ignoreip)s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
+logpath = /var/log/awxops/waf/waf.log
+findtime = 10m
+maxretry = 10

@@ -22,7 +22,7 @@
 | `4` | Pre-flight or config validation failed (`nginx -t`, `php-fpm -t`, insufficient RAM/disk) |
 | `5` | Target resource not found (site/stack/service missing) |
 | `6` | External command failure (`apt-get`, `wp`, `acme.sh`, `systemctl`) |
-| `7` | A WordPress audit ran, but found problems or could not finish a check. With `--json`, `status` is still `ok` and each site has its own `ok` field |
+| `7` | A WordPress audit or vulnerability check ran, but found problems or could not finish a check. With `--json`, `status` is still `ok` and each site has its own `ok` field |
 
 ### `--json` Output Shape
 Success:
@@ -130,8 +130,37 @@ Every WordPress type (`--wp`, `--wpfc`, `--wpredis`, `--wprocket`, `--wpce`, `--
 - `-le` / `--letsencrypt` : Issue Let's Encrypt TLS cert (`www` + apex SANs) via HTTP-01 with the native client (`--force` forces reissue).
 - `--letsencrypt=wildcard` / `--le=wildcard` : Issue wildcard cert via DNS-01. `--dns=dns_cf` uses the native client and the Cloudflare API; any other acme.sh provider name (`--dns=dns_hetzner`, `--dns=dns_aws`, …) installs the pinned `acme.sh` on first use (02 §4.7). Without `--dns`, exits `2`.
 - `--le=purge` / `--le=clean` : Remove Let's Encrypt cert & revert vhost cleanly to HTTP.
-- `--hsts` : Enable `Strict-Transport-Security` header.
+- `--hsts[=<on|off|subdomains>]` : `Strict-Transport-Security` header for one year. New sites with a certificate get it by default, without subdomains; `--hsts=off` leaves it out, and `--hsts=subdomains` adds `includeSubDomains`. Sites created before v0.2.0 keep what they had.
 - `--xmlrpc=<on|off>` : Default `off` (blocked in Nginx).
+
+**Hardening Flags (`site create` and `site update`):**
+
+What each one does is in [05 §1](05-SECURITY-MONITORING.md). New sites start from `[security]` in `config.toml` (02 §4.5). Sites created before v0.2.0 start with `--waf=log`, rate limits on, `--csp=report` and everything else off.
+
+| Flag | Values | New site | Effect |
+| :--- | :--- | :--- | :--- |
+| `--waf` | `block`, `log`, `off` | `block` | Request filter for attacks in URLs and for scanners |
+| `--waf-skip` | `sqli,xss,traversal,nullbyte,linebreak,sysfile,rce,scanner` or `none` | `none` | Rules that don't apply to this site |
+| `--waf-skip-path` | URL path prefixes or `none` | `none` | Paths that the filter ignores |
+| `--rate-limits` | `on`, `off` | `on` | Limits on the REST API, `admin-ajax.php`, comments and connections |
+| `--login-ip` | addresses, CIDRs or `off` | `off` | Only these addresses can open the login page and WP Admin |
+| `--hide-users` | `on`, `off` | `on` | No usernames for visitors who aren't logged in |
+| `--app-passwords` | `on`, `off` or roles | `on` | WordPress application passwords |
+| `--require-2fa` | `on`, `off` | `on` | Administrators and editors must set up two-factor login |
+| `--admin-alerts` | `on`, `off` | `on` | Alert when an administrator is added or changed |
+| `--readonly-code` | `on`, `off` | `on` | PHP can't change WordPress, plugins or themes |
+| `--writable` | directories below `htdocs` or `none` | `none` | Exceptions to `--readonly-code` |
+| `--egress-filter` | `on`, `off` | `on` | PHP can't reach cloud metadata, private networks or local services |
+| `--redis-isolation` | `on`, `off` | `off` | The site has its own Redis instance |
+| `--csp` | `report`, `enforce`, `off` | `report` | Content Security Policy |
+| `--csp-policy` | a policy or `default` | `default` | The policy itself |
+| `--cloudflare-only` | `on`, `off` | `off` | Refuse visitors who don't come through Cloudflare |
+| `--auto-update` | `off`, `all` or `core,plugins,themes` | `off` | Nightly updates after a backup |
+| `--auto-update-exclude` | slugs or `none` | `none` | Plugins and themes that nightly updates leave alone |
+
+- `--readonly-code`, `--egress-filter` and `--redis-isolation` need the site's own Linux user, so with `--pool=shared` they are off by default and exit `2` when turned on.
+- `--readonly-code`, `--redis-isolation`, `--hide-users`, `--app-passwords`, `--require-2fa`, `--admin-alerts` and `--auto-update` apply to WordPress sites only.
+- `site clone` copies the settings. `site info` shows them.
 
 **WordPress Provisioning Flags:**
 - `--user=<username>` : WordPress administrator login. Required on a non-interactive create, unless `[wordpress].default_user` is set. Usernames equal to, starting with, or ending with `admin` are refused. On an interactive TTY, `awxops` prompts.
@@ -174,36 +203,42 @@ awxops secure [FLAGS]
 - `--sshport <port>` : Change SSH port and update firewall rules atomically before restarting `sshd`.
 - `--allowpassword` : Keep SSH password authentication enabled during `--ssh` hardening.
 - `--wp-admin [<domain>] [--user=<u_name> --pass=<p_word>] [--off]` : Add/remove optional HTTP Basic Auth gate in front of `wp-login.php` & `/wp-admin/` (excluding `admin-ajax.php`), following `wo secure --auth` syntax.
-- `--wp-audit [<domain>]` : Audit one WordPress site, or all (05 §2.3). Exits `7` if it finds problems.
+- `--wp-audit [<domain>] [--accept-changes]` : Audit one WordPress site, or all (05 §2.3). Exits `7` if it finds problems. `--accept-changes` records the current `wp-config.php`, must-use plugins, drop-ins and administrators as correct.
+- `--vuln-check [<domain>]` : Look up the installed plugins and themes of one site, or all, on wpvulnerability.net (05 §2.3). Exits `7` if any is vulnerable.
+- `--reset-2fa <domain> --user=<user>` : Remove a WordPress user's two-factor settings after they lost their device.
+- `--log-forward <host:port> --log-ca <file> [--log-cert <file> --log-key <file>]` : Send the security logs to another server over TLS (05 §2.6). `--log-forward=off` stops it.
+- `--fix-perms [<domain>]` : Restore the ownership and modes of a site's files, or of every site.
 
 ---
 
 ### 2.5 `awxops maintenance`, `info`, `log`, `sync`, `db`, `ssl`, `cron`, `monitor`, `backup`
 All extensions strictly follow WordOps's `<noun> <verb> [<target>] [--flags]` convention:
-- `awxops maintenance [--security-only] [--sync-repos]`: Snapshots managed configs (`/etc/awxops`, `/etc/nginx`, `/etc/php`, `/etc/mysql`, `/etc/redis`) to `/var/backups/awxops/pre-upgrade-<timestamp>.tar.zst` (mode `0600`), then runs safe non-interactive `apt update && apt dist-upgrade` (`--force-confold`), `autoremove`, and `autoclean` (log rotation/purging is handled by the installed logrotate rules); `--sync-repos` refreshes upstream Nginx/PHP/MariaDB/Redis APT GPG keys and source lists (`amd64` & `arm64`).
+- `awxops maintenance [--security-only] [--sync-repos] [--daily]`: Snapshots managed configs (`/etc/awxops`, `/etc/nginx`, `/etc/php`, `/etc/mysql`, `/etc/redis`) to `/var/backups/awxops/pre-upgrade-<timestamp>.tar.zst` (mode `0600`), then runs safe non-interactive `apt update && apt dist-upgrade` (`--force-confold`), `autoremove`, and `autoclean` (log rotation/purging is handled by the installed logrotate rules); `--sync-repos` refreshes upstream Nginx/PHP/MariaDB/Redis APT GPG keys and source lists (`amd64` & `arm64`). `--daily` runs the nightly checks, automatic WordPress updates and reports instead (05 §2.3); `awxops-daily.timer` starts it at about 04:00.
 - `awxops info [--nginx] [--php] [--mysql] [--redis] [--ram] [--arch] [--json]`: Snapshot of architecture (`amd64`/`arm64`), page size, versions, RAM usage per service, PHP limits, InnoDB pool, cache hit stats.
 - `awxops log show [<domain>] [--nginx] [--php] [--mysql] [--error] [--access] [--lines=100] [--follow]`: Tail or inspect logs cleanly. With no domain or service flags, shows `/var/log/awxops/awxops.log` (CLI action audit log; passwords are redacted).
-- `awxops sync`: Synchronize SQLite site/SSL state with Nginx vhosts and issued certificates (WordOps `wo sync` parity), refresh the shared Nginx files (`common/`, `snippets/`, `conf.d/`) after a self-update, and apply `[general].timezone` to the OS and PHP.
+- `awxops sync`: Synchronize SQLite site/SSL state with Nginx vhosts and issued certificates (WordOps `wo sync` parity), refresh the shared Nginx files (`common/`, `snippets/`, `conf.d/`), timers, jails and the monitor after a self-update, and apply `[general].timezone` to the OS and PHP.
 - `awxops db tune [--apply] [--strict-acid] [--json]`: Analyzes live MariaDB runtime metrics (InnoDB buffer-pool hit rate, tmp disk tables, max connections) and applies hardware-scaled best-practice tuning.
 - `awxops db optimize [<domain>] [--convert-innodb] [--clean-transients] [--json]`: Audits `wp_options` autoload bloat, checks indexes, converts MyISAM -> InnoDB, and runs `mariadb-check --optimize`.
 - `awxops db slowlog [<domain>] [--lines=50]`: Summarizes slowest queries from MariaDB slow query log.
 - `awxops ssl renew [<domain>] [--force]`: Automated renewal entrypoint invoked twice daily by `awxops-ssl-renew.timer` (reloads Nginx atomically when certs renew).
 - `awxops cron run [<domain>]`: Runs due WP-Cron events for every active WordPress site (or one), one site at a time, each as its own site user. Invoked every 5 minutes by `awxops-wpcron.timer`; safe to run by hand.
 - `awxops monitor <status|top|daemon|test-alert|audit>`: Live resource dashboard, background watchdog daemon control, and security audit.
-  - `awxops monitor test-alert`: Sends a synthetic alert to every enabled alert channel. With Microsoft Teams enabled ([05 §2.4.1](05-SECURITY-MONITORING.md#241-microsoft-teams-adaptive-cards-planned); planned), it sends an Adaptive Card and includes `teams` in the `--json` output's `delivered_channels` when the webhook accepts it. A Teams failure adds a redacted warning to `warnings`.
-- `awxops backup <create|list|restore> [<domain>]`: Low-I/O `nice -n 19 ionice -c3` DB dump + `zstd` archive in `/var/www/<domain>/backups`. S3 upload is not implemented: `--dest=s3` only labels the record. Until it is, it must exit `2` instead.
-- **Off-site backups** *(planned; design in [08](08-BACKUPS.md))*: Initial uploads go to Backblaze B2; older backups move to Amazon S3 when cost-effective. `--dest=b2` covers both providers, and `--dest=s3` is an alias.
+  - `awxops monitor test-alert`: Sends a synthetic alert to every enabled alert channel. With Microsoft Teams enabled ([05 §2.4.1](05-SECURITY-MONITORING.md#241-microsoft-teams-adaptive-cards)), it sends an Adaptive Card and includes `teams` in the `--json` output's `delivered_channels` when the webhook accepts it. A Teams failure adds a redacted warning to `warnings`.
+- `awxops backup <create|list|restore> [<domain>]`: Low-I/O `nice -n 19 ionice -c3` DB dump + `zstd` archive in `/var/www/<domain>/backups`.
+- **Off-site backups** (design and what is built so far: [08](08-BACKUPS.md)): Encrypted backups to Backblaze B2 with `--dest=b2`. Moving older backups to Amazon S3 is not implemented, so `--dest=s3` exits `2`.
   - `awxops backup b2-template`: Prints the B2 bucket settings, lifecycle rules and restricted application-key settings.
-  - `awxops backup aws-template`: Prints a CloudFormation template for the S3 archive bucket, lifecycle rules and limited IAM user.
-  - `awxops backup init --bucket=<b2-bucket> --kit-out=<path>`: Checks the B2 bucket and key, creates the repository, runs the first backup and writes the recovery kit to a protected file. Exits `4` if the key can permanently delete old versions.
-  - `awxops backup archive enable --bucket=<s3-bucket> --region=<region> --archive-recipient=<public-key> --kit-out=<path>`: Checks the S3 archive bucket and key, enables migration and issues an updated recovery kit.
-  - `awxops backup policy <domain> [--every <frequency>] [--retention <days>d] [--archive-storage deep-archive|glacier-ir|none] [--keep-all[=true|false]] [--wordpress-mode minimal|full] [--heartbeat-url-env <name>] [--show] [--reset] [--dry-run]`: Shows or changes a site's backup policy. Frequencies: `2h`, `4h`, `6h`, `12h`, `1d`, `7d`, `15d`, `30d`. Retention: 180–365 days.
+  - `awxops backup aws-template` *(planned)*: Prints a CloudFormation template for the S3 archive bucket, lifecycle rules and limited IAM user.
+  - `awxops backup init --bucket=<b2-bucket> --kit-out=<path>`: Checks the B2 bucket and key, creates the repository, runs the first backup and writes the recovery kit to a protected file. Exits `4` if the key can permanently delete old versions. Reads the key from `B2_ACCOUNT_ID` and `B2_ACCOUNT_KEY`, or asks for it.
+  - `awxops backup confirm-kit`: Confirms that the recovery kit is stored somewhere else.
+  - `awxops backup archive enable --bucket=<s3-bucket> --region=<region> --archive-recipient=<public-key> --kit-out=<path>` *(planned)*: Checks the S3 archive bucket and key, enables migration and issues an updated recovery kit.
+  - `awxops backup policy <domain> [--every <frequency>] [--retention <days>d] [--keep-all[=true|false]] [--heartbeat-url-env <name>] [--show] [--reset] [--dry-run]`: Shows or changes a site's backup policy. Frequencies: `2h`, `4h`, `6h`, `12h`, `1d`, `7d`, `15d`, `30d`. Retention: 180–365 days. *(Planned: `--archive-storage`, `--wordpress-mode`.)*
   - `awxops backup create [<domain>] --dest=b2 [--protect]`: Backs up now to B2. `--protect` keeps the backup for at least 30 days.
-  - `awxops backup run`: Does whatever is due (backups, retention, migration, checks, test restore). Started by `awxops-backup.timer` every 15 minutes.
-  - `awxops backup list [<domain>] --dest=b2`: Lists runs from the B2 repository and S3 manifests, with location and storage class, so it is right even if SQLite is lost.
-  - `awxops backup restore <domain> --dest=b2 [--snapshot=<run-id>] [--files | --db] [--target=<dir>] [--retrieval standard|bulk] [--archive-key-file=<path>] [--isolated] [--force]`: Restores files and database (newest `ok` run by default). Deep Archive retrieval runs in the background; rerun the command when notified. `--force` continues when the pre-restore backup fails.
+  - `awxops backup run`: Does whatever is due (backups, retention, checks, test restore). Started by `awxops-backup.timer` every 15 minutes.
+  - `awxops backup list [<domain>] --dest=b2`: Lists runs from the B2 repository itself, so it is right even if SQLite is lost.
+  - `awxops backup restore <domain> --dest=b2 [--snapshot=<run-id>] [--files | --db] [--target=<dir>] [--force]`: Restores files and database (newest `ok` run by default). `--target` only writes the backup to a folder. `--force` continues when the pre-restore backup fails.
   - `awxops backup verify [<domain>]`: Runs the integrity check and a test restore now.
-  - `awxops backup status [--json]`: Last good run and next run per site, size and estimated monthly cost per provider, migration decisions, last check and test restore, and whether the recovery kit was confirmed.
+  - `awxops backup status [--json]`: Last good run and next run per site, last check and test restore, anything that is paused, and whether the recovery kit was confirmed.
+  - `awxops backup resume [<domain>]`: Deletes expired backups again after a warning paused that (08 §4).
   - `awxops backup recover --bucket=<b2-bucket> [--site=<domain>] [--before=<date>]`: Rebuilds sites on a fresh server from the recovery kit.
 - `awxops shell-init`: Outputs a POSIX/bash/zsh shell function (`wo()`/`awxops()`) so `awxops site cd <domain>` can change the parent shell's directory (since a child binary cannot `chdir` its parent shell).
 - `awxops import --from-wordops --ssh=<user@host> [--ssh-port=<n>] [--ssh-key=<path>] [--site=<domain>]... [--php=<ver>] [--force]`: Runs on a new awxops server and copies sites from a WordOps server, which is only read. Without `--ssh`, or on a server that runs WordOps, it exits `4` before changing anything.
@@ -246,6 +281,7 @@ CREATE TABLE IF NOT EXISTS sites (
     ssl_expires_at    TEXT,                         -- ISO-8601 timestamp
     hsts_enabled      INTEGER NOT NULL DEFAULT 0,
     xmlrpc_enabled    INTEGER NOT NULL DEFAULT 0,
+    security          TEXT NOT NULL DEFAULT '{}',   -- hardening flags (§2.2) as JSON; a missing key has its pre-0.2.0 default
     wp_admin_auth     INTEGER NOT NULL DEFAULT 0,   -- 1 if HTTP Basic Auth active on wp-admin
     is_enabled        INTEGER NOT NULL DEFAULT 1,
     proxy_target      TEXT,
@@ -257,48 +293,39 @@ CREATE TABLE IF NOT EXISTS sites (
 CREATE TABLE IF NOT EXISTS backups (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     site_id     INTEGER REFERENCES sites(id) ON DELETE CASCADE,
-    dest_type   TEXT NOT NULL,                      -- local | s3
+    dest_type   TEXT NOT NULL,                      -- local
     location    TEXT NOT NULL,
     size_bytes  INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL
 );
 
--- Planned with off-site backups (08). Keyed by domain, not site_id, so history outlives `site delete`.
--- The B2 restic repository and S3 manifests are the source of truth; these tables drive scheduling, status and alerts.
+-- Off-site backups (08). Keyed by a stable site id, so history outlives `site delete`, and a domain
+-- that is created again starts its own. The restic repository is the source of truth; these tables
+-- drive scheduling, status and alerts.
 CREATE TABLE IF NOT EXISTS backup_runs (
-    id             TEXT PRIMARY KEY,               -- run id, also the restic tag run:<id>
-    domain         TEXT,                           -- NULL for server config and repository-wide jobs
-    kind           TEXT NOT NULL,                  -- full | db | server | prune | check | test_restore | migrate
-    status         TEXT NOT NULL,                  -- running | ok | partial | failed
-    bytes_added    INTEGER NOT NULL DEFAULT 0,     -- new data uploaded after deduplication
-    error          TEXT,
-    started_at     TEXT NOT NULL,
-    finished_at    TEXT
+    id          TEXT PRIMARY KEY,                  -- run id, also the restic tag run:<id>
+    site_key    TEXT NOT NULL,
+    domain      TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    status      TEXT NOT NULL,                     -- running | ok | partial | failed
+    files       INTEGER NOT NULL DEFAULT 0,
+    bytes       INTEGER NOT NULL DEFAULT 0,
+    db_bytes    INTEGER NOT NULL DEFAULT 0,
+    bytes_added INTEGER NOT NULL DEFAULT 0,        -- new data uploaded after deduplication
+    error       TEXT,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS backup_policies (
-    site_key        TEXT PRIMARY KEY,              -- stable identifier, distinct if a domain is recreated
-    domain          TEXT NOT NULL,
-    frequency       TEXT,                          -- NULL = global default
-    retention_days  INTEGER CHECK (retention_days BETWEEN 180 AND 365),
-    archive_storage TEXT,                          -- deep-archive | glacier-ir | none
-    keep_all        INTEGER,
-    wordpress_mode  TEXT CHECK (wordpress_mode IN ('minimal', 'full')), -- NULL = global default
-    next_run_at     TEXT,
-    deleted_at      TEXT
-);
-
-CREATE TABLE IF NOT EXISTS backup_archives (
-    run_id          TEXT PRIMARY KEY,
-    site_key        TEXT NOT NULL,
-    status          TEXT NOT NULL,                 -- pending | uploaded | complete | failed
-    object_key      TEXT,
-    manifest_key    TEXT,
-    storage_class   TEXT,
-    size_bytes      INTEGER,
-    checksum        TEXT,
-    estimated_savings_usd REAL,
-    updated_at      TEXT NOT NULL
+    site_key          TEXT PRIMARY KEY,
+    domain            TEXT NOT NULL,
+    frequency         TEXT,                        -- NULL = global default, as in the next two
+    retention_days    INTEGER,
+    keep_all          INTEGER,
+    heartbeat_url_env TEXT,
+    next_run_at       TEXT,
+    failures          INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS alerts_log (

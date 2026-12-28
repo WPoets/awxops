@@ -1,4 +1,4 @@
-{%- if ssl_enabled %}
+{{ guard_http }}{%- if ssl_enabled %}
 server {
     listen 80;
     listen [::]:80;
@@ -39,6 +39,8 @@ server {
     set $awx_hsts    "{{ hsts_value }}";
     set $awx_alt_svc '{{ alt_svc_value }}';
 
+{{ guard }}
+
     include /etc/nginx/snippets/security-headers.conf;
 
     location / {
@@ -70,6 +72,8 @@ server {
 
     set $awx_hsts    "";
     set $awx_alt_svc "";
+
+{{ guard }}
 
     include /etc/nginx/snippets/security-headers.conf;
 

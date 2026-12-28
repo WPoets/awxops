@@ -33,41 +33,62 @@ pub fn user_exists(username: &str) -> bool {
 /// and is a member of the `redis` group so it can connect to `/run/redis/redis-server.sock`.
 pub fn ensure_site_user(username: &str) -> Result<()> {
     if !user_exists(username) {
-        let mut cmd = Command::new("useradd");
-        cmd.args([
-            "--system",
-            "--no-create-home",
-            "--shell",
-            "/usr/sbin/nologin",
-        ]);
-        // `--user-group` fails if a group of that name was left behind by an earlier site
-        if group_id(username).is_some() {
-            cmd.args(["--gid", username]);
-        } else {
-            cmd.arg("--user-group");
-        }
-        let out = cmd
-            .arg(username)
-            .output()
-            .map_err(|e| AwxError::ExternalCommandFailed {
-                cmd: format!("useradd {username}"),
-                detail: e.to_string(),
-            })?;
-        if !out.status.success() {
-            return Err(AwxError::ExternalCommandFailed {
-                cmd: format!("useradd {username}"),
-                detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
-        }
+        create_system_user(username)?;
     }
     add_user_to_group(username, "redis");
     Ok(())
 }
 
+/// Create a user that can't log in, with a private group of the same name.
+pub fn create_system_user(username: &str) -> Result<()> {
+    let mut cmd = Command::new("useradd");
+    cmd.args([
+        "--system",
+        "--no-create-home",
+        "--shell",
+        "/usr/sbin/nologin",
+    ]);
+    // `--user-group` fails if a group of that name was left behind by an earlier site
+    if group_id(username).is_some() {
+        cmd.args(["--gid", username]);
+    } else {
+        cmd.arg("--user-group");
+    }
+    let out = cmd
+        .arg(username)
+        .output()
+        .map_err(|e| AwxError::ExternalCommandFailed {
+            cmd: format!("useradd {username}"),
+            detail: e.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: format!("useradd {username}"),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub fn in_group(username: &str, group: &str) -> bool {
+    nix::unistd::Group::from_name(group)
+        .ok()
+        .flatten()
+        .is_some_and(|g| g.mem.iter().any(|m| m == username))
+}
+
+pub fn remove_from_group(username: &str, group: &str) {
+    let _ = Command::new("gpasswd")
+        .args(["-d", username, group])
+        .output();
+}
+
 pub fn add_user_to_group(username: &str, group: &str) {
-    let _ = Command::new("usermod")
-        .args(["-aG", group, username])
-        .status();
+    if !in_group(username, group) {
+        let _ = Command::new("usermod")
+            .args(["-aG", group, username])
+            .status();
+    }
 }
 
 fn group_id(name: &str) -> Option<u32> {
@@ -107,12 +128,7 @@ pub fn ensure_nginx_site_access(username: &str) -> Result<()> {
     if username == NGINX_USER {
         return Ok(());
     }
-    let is_member = || {
-        nix::unistd::Group::from_name(username)
-            .ok()
-            .flatten()
-            .is_some_and(|g| g.mem.iter().any(|m| m == NGINX_USER))
-    };
+    let is_member = || in_group(NGINX_USER, username);
     if !is_member() {
         add_user_to_group(NGINX_USER, username);
         if !is_member() {
@@ -171,6 +187,23 @@ pub fn run_as_user(
     program: &str,
     args: &[&str],
 ) -> Result<std::process::Output> {
+    let out = run_as_user_any_status(username, env_vars, program, args)?;
+    if !out.status.success() {
+        return Err(AwxError::ExternalCommandFailed {
+            cmd: format!("runuser -u {username} -- {program} {}", args.join(" ")),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Like [`run_as_user`], for programs whose output matters when they fail too.
+pub fn run_as_user_any_status(
+    username: &str,
+    env_vars: &[(&str, &str)],
+    program: &str,
+    args: &[&str],
+) -> Result<std::process::Output> {
     let mut cmd = Command::new("runuser");
     cmd.args(["-u", username, "--", "env"]);
     for (k, v) in env_vars {
@@ -179,17 +212,10 @@ pub fn run_as_user(
     cmd.arg(program);
     cmd.args(args);
 
-    let out = cmd.output().map_err(|e| AwxError::ExternalCommandFailed {
+    cmd.output().map_err(|e| AwxError::ExternalCommandFailed {
         cmd: format!("runuser -u {username} -- {program} {}", args.join(" ")),
         detail: e.to_string(),
-    })?;
-    if !out.status.success() {
-        return Err(AwxError::ExternalCommandFailed {
-            cmd: format!("runuser -u {username} -- {program} {}", args.join(" ")),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    Ok(out)
+    })
 }
 
 /// Let Nginx's workers read the HTTP Basic Auth files; without this every protected page is a 500.
@@ -253,6 +279,11 @@ pub fn ensure_site_tmp_permissions(site_base: &Path, owner: &str) -> Result<()> 
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Folders 2750 and files 0640.
+pub fn set_webroot_modes(webroot: &Path) -> Result<()> {
+    walk_set_modes(webroot)
 }
 
 fn walk_set_modes(dir: &Path) -> Result<()> {

@@ -2,9 +2,29 @@
 
 This document owns the design of `awxops backup --dest=b2`: what is copied, how it is stored, what it costs, and how it is restored. Every new off-site backup is uploaded to Backblaze B2. Older backups move to Amazon S3 when doing so reduces the total cost. Commands are in [04 §2.5](04-CLI-SPEC.md), config keys in [02 §4.5](02-ARCHITECTURE.md).
 
-> **Status: specified, not implemented.** Today only local archives work, and `--dest=s3` writes a local archive that is merely labelled `s3`. Until this spec is built, `--dest=b2` and `--dest=s3` must exit `2` with "Off-site backups are not implemented", so nobody believes they have an off-site copy.
+> **Status: backups to Backblaze B2 work since v0.2.0; the rest of this document is still a plan.**
+>
+> | Works | Not implemented yet |
+> | :--- | :--- |
+> | `b2-template`, `init` with its safety checks, recovery kit | Archives in Amazon S3 and everything about moving backups there: `aws-template`, `archive enable`, `--archive-storage`, `--retrieval`, cost estimates |
+> | Per-site schedule, retention, protected pre-update backups | The independent copy and its receipts (§3). `backup status` says that it's missing |
+> | Restore of a site, only its files or only its database; recovery of a lost server | `wordpress_mode = "minimal"`: WordPress, plugins and themes are always backed up in full |
+> | Weekly integrity check, monthly test restore, freshness alerts, heartbeats | `--isolated` restores, binary-log shipping, filesystem snapshots, and the check that every upload the database refers to is in the backup |
+> | Pause of all deleting after suspicious changes | Detecting a clock that jumped forward |
+>
+> **Try it on a throwaway B2 bucket before you rely on it.** So far it was tested against a local folder only, which can't prove key permissions, versioning or lifecycle rules. The steps are in §8.
+>
+> `--dest=s3` exits `2`, so nobody believes they have a copy there.
 
-**Scope:** Backblaze B2 for initial backups and Amazon S3 for optional long-term archives. Other S3-compatible providers are out of scope for now, because their versioning, lifecycle and pricing rules differ. `--dest=b2` addresses the whole off-site system, including backups already moved to S3. `--dest=s3` is an alias for the same system.
+**Where it differs from the plan below:**
+- Files are read as root. Links are stored as links and never followed.
+- Policies aren't in a catalog of their own. They are in `awxops.db`, which is part of every server backup.
+- A restore first saves the current site as a local archive in `/var/www/<domain>/backups` and keeps it, instead of keeping the old files and database for 24 hours.
+- `backup resume [<domain>]` ends a pause after you have checked the backups.
+- After `backup recover`, WP-Cron stays paused for each site until `awxops cron resume <domain>`, and the schedule stays off until `sudo systemctl enable --now awxops-backup.timer`.
+- `--bucket` also takes an absolute path, such as a mounted disk. It is meant for tests: `awxops` warns that a folder on the same server is not an off-site copy.
+
+**Scope:** Backblaze B2 for initial backups and Amazon S3 for optional long-term archives. Other S3-compatible providers are out of scope for now, because their versioning, lifecycle and pricing rules differ. `--dest=b2` addresses the whole off-site system, including backups already moved to S3 once that is built.
 
 ---
 
@@ -464,6 +484,18 @@ Don't restore with the hacked server's keys. From a clean machine with admin acc
 - Failures use the normal alert channels (05 §2.4) under the category `backup`.
 
 ## 8. Acceptance Tests
+
+**What runs today:** `tests/e2e/backups.sh` covers the parts that don't need a real bucket, on a throwaway server and against a local folder. It deletes every site on that server.
+
+**Manual test with a real B2 bucket**, on a throwaway server with two small sites:
+1. Run `awxops backup b2-template` and create the bucket and key it describes.
+2. Run `awxops backup init --bucket=<bucket> --kit-out=/root/kit.txt`. Then create a second key that also has `deleteFiles`: `init` must refuse it with exit `4`.
+3. Run `awxops backup create --dest=b2`, `awxops backup verify` and `awxops backup status`. Each must succeed.
+4. Delete a page and an upload, then run `awxops backup restore <domain> --dest=b2`. Both must be back.
+5. Copy the kit to another computer, run `awxops backup confirm-kit`, and turn the server off. On a fresh server with a new key, run `awxops stack install` and `awxops backup recover --bucket=<bucket>`. Both sites must be back.
+6. With your own Backblaze login, check that deleted files are still there as hidden versions, and that the lifecycle rules remove them after 30 days.
+
+**The full list**, including parts that aren't built yet:
 
 Run against real, throwaway B2 and S3 buckets; emulators don't reproduce permissions and versioning faithfully. Use a simulated clock for scheduling and retention tests.
 1. A 1 GB server backs up a 5 GB site while serving traffic, with no OOM kill.

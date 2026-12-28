@@ -5,11 +5,37 @@ location ~ /\.(?!well-known).* {
     log_not_found off;
 }
 
-# Block database dumps & backup copies of files
-location ~* (?:\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?)|~)$ {
+# Block database files, credentials & backup copies of files
+location ~* (?:/error_log|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|db|sqlite3?|mysql|cfg|pass|pwd)|~)$ {
     deny all;
     access_log off;
     log_not_found off;
+}
+
+# Block copies of the whole site or its database left in the web root
+location ~* ^/(?:db|database|mysql|sql|dump|wp|wordpress|www|web|website|site|html|htdocs|public_html|backups?|full)(?:[-_.]?[0-9][-_.0-9]*)?\.(?:zip|rar|7z|tar|tgz|tbz2?|txz|(?:tar\.)?(?:gz|bz2|xz|zst))$ {
+    deny all;
+    access_log off;
+    log_not_found off;
+}
+
+# PHP under another extension: never run by awxops, so it would be shown as text
+location ~* \.(?:phtml|phar|pht|phps|php[0-9]+)(?:/|$) {
+    deny all;
+}
+
+# Scripts inside an uploaded SVG or HTML file would run as part of this site
+location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\.svgz?$ {
+    access_log off;
+    log_not_found off;
+    include /etc/nginx/snippets/security-headers-base.conf;
+    add_header Content-Security-Policy "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; sandbox" always;
+    add_header Cache-Control "public, max-age=15552000, immutable";
+}
+location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\.(?:html?|xhtml|shtml|xht|mht(?:ml)?)$ {
+    include /etc/nginx/snippets/security-headers-base.conf;
+    add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+    add_header Content-Disposition "attachment" always;
 }
 
 # Static asset caching + suppress noisy logs

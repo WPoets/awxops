@@ -1,0 +1,14 @@
+[Unit]
+Description=awxops off-site backups: whatever is due
+After=network-online.target mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/awxops backup run
+Nice=19
+IOSchedulingClass=idle
+# Slowed down under memory pressure, and stopped before MariaDB or PHP
+MemoryHigh=200M
+OOMScoreAdjust=800
+TimeoutStartSec=24h

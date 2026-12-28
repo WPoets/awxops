@@ -93,9 +93,7 @@ pub fn validate_domain(domain: &str) -> crate::error::Result<()> {
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     });
     if !valid || !domain.contains('.') {
         return Err(crate::error::AwxError::InvalidArgs(format!(
@@ -258,7 +256,11 @@ pub fn apr1_md5(password: &[u8], salt: &[u8]) -> String {
     ));
     encoded.push_str(&to64(b[11] as u32, 2));
 
-    format!("$apr1${}${}", std::str::from_utf8(salt).unwrap_or(""), encoded)
+    format!(
+        "$apr1${}${}",
+        std::str::from_utf8(salt).unwrap_or(""),
+        encoded
+    )
 }
 
 #[cfg(test)]

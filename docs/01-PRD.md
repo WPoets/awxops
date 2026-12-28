@@ -92,15 +92,15 @@ Target server: **1 vCPU / 1024 MiB RAM / 20+ GB SSD** running 1–3 WordPress si
 | ID | Feature | WordOps Parity | Enhancement Over WordOps |
 | :--- | :--- | :--- | :--- |
 | F2.1 | **`secure` Command Suite** | Yes | SSH hardening, backend port/auth/IP allowlist, `wp-login.php` rate-limit, XML-RPC block |
-| F2.2 | **Best-Practice Nginx Security Layer** | Partial | Snippet-included headers in all location blocks (fixes Nginx `add_header` inheritance bug), bad-bot/scanner rules, `uploads/*.php` deny |
+| F2.2 | **Best-Practice Nginx Security Layer** | Partial | Snippet-included headers in all location blocks (fixes Nginx `add_header` inheritance bug), request filter with log-only mode, scanner rules, rate and size limits, `uploads/*.php` deny, CSP |
 | F2.3 | **`awxops monitor` (Telemetry & Watchdog)** | Replaces Netdata | <10 MB RSS daemon/cron: CPU/RAM/Swap/Disk, PHP-FPM/Nginx/MariaDB health, SSL expiry, OOM early-warning |
-| F2.4 | **WordPress Security & Integrity Checks** | No | Automated WP core checksum verification, `wp-config.php` permission audit, outdated/vulnerable plugin check, file-change alert |
-| F2.5 | **Alerting Hooks** | No | Webhook, Telegram, Slack, Microsoft Teams (Adaptive Cards; [05 §2.4.1](05-SECURITY-MONITORING.md#241-microsoft-teams-adaptive-cards-planned); planned), or SMTP relay alerts on high RAM (warn 82%, critical 92%, set in `config.toml`), service down, brute-force spike, or checksum mismatch |
+| F2.4 | **WordPress Security & Integrity Checks** | No | Nightly core and plugin checksum verification, `wp-config.php` permission audit, vulnerable/abandoned/unused plugin check, alerts for changed key files and administrators |
+| F2.5 | **Alerting Hooks** | No | Webhook, Telegram, Slack, Microsoft Teams (Adaptive Cards; [05 §2.4.1](05-SECURITY-MONITORING.md#241-microsoft-teams-adaptive-cards)), or SMTP relay alerts on high RAM (warn 82%, critical 92%, set in `config.toml`), service down, brute-force spike, or checksum mismatch |
 
 ### Phase 3 — Backups, Cloning & Agent Ecosystem
 | ID | Feature | WordOps Parity | Enhancement Over WordOps |
 | :--- | :--- | :--- | :--- |
-| F3.1 | **`awxops backup` / `restore`** | No | Local `mariadb-dump` + `zstd` archives (done). Off-site: deduplicated, encrypted `restic` backups to Backblaze B2, with per-site frequency and retention, cost-based migration to Amazon S3, tamper protection and scheduled test restores ([08](08-BACKUPS.md); not implemented yet) |
+| F3.1 | **`awxops backup` / `restore`** | No | Local `mariadb-dump` + `zstd` archives (done). Off-site: deduplicated, encrypted `restic` backups to Backblaze B2, with per-site frequency and retention, tamper protection and scheduled test restores ([08](08-BACKUPS.md); done). Cost-based migration to Amazon S3, the independent copy and minimal WordPress backups are not implemented yet |
 | F3.2 | **Staging & Cloning (`site clone`)** | No | Clone production site -> staging subdomain with automatic WP search-replace and `noindex` header |
 | F3.3 | **Profile Tuning (`awxops stack tune --profile=auto\|1gb\|2gb\|4gb\|8gb\|16gb`)** | No | Recomputes PHP-FPM `max_children`, MariaDB `innodb_buffer_pool_size`, Redis `maxmemory`, and Nginx workers on VPS resize |
 | F3.4 | **`wo` Compatibility Shim & Migration Importer** | Partial | `awxops import --from-wordops --ssh <host>` copies sites from a live WordOps server to a new awxops server |

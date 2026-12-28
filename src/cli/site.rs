@@ -132,8 +132,9 @@ pub struct SiteMutateFlags {
     pub letsencrypt: Option<Option<String>>,
     #[arg(long, value_name = "PROVIDER")]
     pub dns: Option<String>,
-    #[arg(long)]
-    pub hsts: bool,
+    /// Tell browsers to always use HTTPS. On by default for new sites once they have a certificate
+    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on|off|subdomains")]
+    pub hsts: Option<String>,
     #[arg(long, value_name = "on|off")]
     pub xmlrpc: Option<String>,
     #[arg(long)]
@@ -167,9 +168,76 @@ pub struct SiteMutateFlags {
     #[arg(long)]
     pub with_imports: bool,
 
+    #[command(flatten)]
+    pub security: SecurityFlags,
+
+    /// Set by clones and migrations: start from these settings instead of `[security]`
+    #[arg(skip)]
+    pub base_security: Option<crate::security::policy::SiteSecurity>,
+
     /// Set by migrations: keep this database name and login instead of generating new ones
     #[arg(skip)]
     pub db_credentials: Option<DbCredentials>,
+}
+
+/// Per-site protections. New sites start from `[security]` in config.toml.
+#[derive(Debug, Clone, Default, Args)]
+#[command(next_help_heading = "Security options")]
+pub struct SecurityFlags {
+    /// Filter attacks in URLs and by scanner name: block them, only log them, or neither
+    #[arg(long, value_name = "block|log|off")]
+    pub waf: Option<String>,
+    /// Filter rules that don't apply to this site (or `none`)
+    #[arg(long, value_name = "RULE[,RULE...]")]
+    pub waf_skip: Option<String>,
+    /// URL paths, by their first characters, that the filter ignores (or `none`)
+    #[arg(long, value_name = "PATH[,PATH...]")]
+    pub waf_skip_path: Option<String>,
+    /// Limit how fast one visitor can use the REST API, admin-ajax and comments
+    #[arg(long, value_name = "on|off")]
+    pub rate_limits: Option<String>,
+    /// Only these addresses can open the login page and WP Admin (or `off`)
+    #[arg(long, value_name = "CIDR[,CIDR...]|off")]
+    pub login_ip: Option<String>,
+    /// Hide usernames from visitors who are not logged in
+    #[arg(long, value_name = "on|off")]
+    pub hide_users: Option<String>,
+    /// WordPress application passwords: for everyone, nobody, or only some roles
+    #[arg(long, value_name = "on|off|ROLE[,ROLE...]")]
+    pub app_passwords: Option<String>,
+    /// Administrators and editors must set up two-factor login
+    #[arg(long = "require-2fa", value_name = "on|off")]
+    pub require_2fa: Option<String>,
+    /// Alert when an administrator is added or their email or password changes
+    #[arg(long, value_name = "on|off")]
+    pub admin_alerts: Option<String>,
+    /// Stop PHP from changing the site's code; update with `awxops update` instead of WP Admin
+    #[arg(long, value_name = "on|off")]
+    pub readonly_code: Option<String>,
+    /// More directories below htdocs that PHP can write to with --readonly-code (or `none`)
+    #[arg(long, value_name = "DIR[,DIR...]")]
+    pub writable: Option<String>,
+    /// Keep the site's PHP away from cloud metadata, private networks and local services
+    #[arg(long, value_name = "on|off")]
+    pub egress_filter: Option<String>,
+    /// Give the site its own Redis instance, so other sites can't read its cache
+    #[arg(long, value_name = "on|off")]
+    pub redis_isolation: Option<String>,
+    /// Content Security Policy: only report violations, enforce it, or send none
+    #[arg(long, value_name = "report|enforce|off")]
+    pub csp: Option<String>,
+    /// The policy itself (or `default`)
+    #[arg(long, value_name = "POLICY")]
+    pub csp_policy: Option<String>,
+    /// Refuse visitors who don't come through Cloudflare
+    #[arg(long, value_name = "on|off")]
+    pub cloudflare_only: Option<String>,
+    /// Install updates every night, after a backup
+    #[arg(long, value_name = "off|all|core,plugins,themes")]
+    pub auto_update: Option<String>,
+    /// Plugin or theme slugs that nightly updates leave alone (or `none`)
+    #[arg(long, value_name = "SLUG[,SLUG...]")]
+    pub auto_update_exclude: Option<String>,
 }
 
 #[derive(Clone)]

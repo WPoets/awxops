@@ -1,0 +1,14 @@
+[Unit]
+Description=awxops outgoing connection rules for website users
+After=network-pre.target ufw.service nftables.service
+ConditionPathExists=/etc/awxops/egress.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/awxops/egress.nft
+ExecReload=/usr/sbin/nft -f /etc/awxops/egress.nft
+ExecStop=/usr/sbin/nft delete table inet awxops_egress
+
+[Install]
+WantedBy=multi-user.target

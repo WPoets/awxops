@@ -102,7 +102,7 @@ pub enum Commands {
     /// Lightweight telemetry daemon, live top, and security audit
     Monitor(monitor::MonitorArgs),
 
-    /// Low-I/O local or S3 backups and restores
+    /// Local and off-site backups, and restores
     Backup(backup::BackupArgs),
 
     /// Output shell wrapper function enabling `awxops site cd <domain>`
@@ -224,8 +224,7 @@ mod tests {
         assert!(help.contains("Usage: wo site create"), "got: {help}");
         assert!(!help.contains("Usage: awxops"), "got: {help}");
 
-        let path_err =
-            parse_cli(&normalize_argv(["/usr/local/bin/wo", "--help"])).unwrap_err();
+        let path_err = parse_cli(&normalize_argv(["/usr/local/bin/wo", "--help"])).unwrap_err();
         let path_help = path_err.to_string();
         assert!(path_help.contains("Usage: wo "), "got: {path_help}");
     }

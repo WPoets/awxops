@@ -2,6 +2,35 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.2.0] - Unreleased
+
+**After upgrading, run `sudo awxops sync` once.** It adds the new Nginx rules, Fail2Ban jail, timers and PHP-FPM limits. Your existing sites keep working as before: they get rate limits, a report-only Content Security Policy and more blocked files, and the request filter only logs. [Turn on the rest per site](https://github.com/WPoets/awxops/blob/main/docs/USAGE.md#37-security-hardening--monitoring).
+
+### Changes for New Sites
+- **WP Admin can't install, update or delete plugins and themes** on new WordPress sites, because PHP can no longer change the site's code. Use `awxops update`, `awxops wp <domain> plugin install …` or `--auto-update`. `--readonly-code=off` restores the old behaviour.
+- **Administrators and editors must set up two-factor login** (`--require-2fa=off` to skip).
+- **HSTS is on** for new sites with a certificate, without subdomains (`--hsts=off` to skip). `--hsts` no longer includes subdomains on new sites; use `--hsts=subdomains`.
+- **PHP can't reach private networks, cloud metadata or local services** (`--egress-filter=off`, or list exceptions in `[security].egress_allow`).
+- To change these defaults, edit `[security]` in `/etc/awxops/config.toml`.
+
+### What Changed
+- **Request filter and limits** (#40): Blocks SQL injection, cross-site scripting, path traversal, code execution attempts and known scanners before they reach the page cache or PHP, with a log-only mode and per-site exceptions (`--waf`, `--waf-skip`, `--waf-skip-path`). Also limits the REST API, `admin-ajax.php`, comments, connections and request sizes.
+- **More blocked files** (#39): Database files, credentials, whole-site archives, backup plugins' folders, `.phtml` and similar files, PHP in cache and upgrade folders, and internal WordPress scripts.
+- **Accounts** (#41): `--require-2fa`, `--login-ip`, `--hide-users`, `--app-passwords` and `--admin-alerts` per site, and `secure --reset-2fa` for a lost device.
+- **Isolation** (#42): Read-only code, an outgoing connection filter, a systemd sandbox for PHP-FPM, and optionally a Redis instance of its own for a site (`--redis-isolation=on`). Redis stays shared by default.
+- **Browser protection and Cloudflare** (#43): Content Security Policy (`--csp`, `--csp-policy`), safe SVG and HTML uploads, and `--cloudflare-only`. Cloudflare's address ranges are refreshed every night.
+- **Nightly job** (#44): WordPress updates after a backup (`--auto-update`), a lookup of vulnerable, abandoned and unused plugins and themes on wpvulnerability.net, and alerts about operating system updates and restarts. `unattended-upgrades` is installed and turned on, unless the server has it explicitly turned off.
+- **Logs, bans and audits** (#45): Matched requests go to `/var/log/awxops/waf/waf.log`, and Fail2Ban bans repeat offenders. Audits run every night and also check plugin checksums, `wp-config.php`, must-use plugins, drop-ins and administrators. `secure --log-forward` sends security logs to another server over TLS.
+- **Monitoring** (#32): Swap, load, every PHP version in use, PHP-FPM queues, MariaDB connections and Nginx status. `monitor top` shows CPU, requests per second, cache hits, PHP workers and database connections until you press Ctrl-C.
+- **Microsoft Teams alerts**, with mentions for critical ones.
+- **Off-site backups to Backblaze B2** (#33): Encrypted, with a schedule and retention per site, weekly checks, monthly test restores, `backup restore --dest=b2`, and `backup recover` for a lost server. **Not yet tested against a real bucket**: follow the manual test in [08 §8](https://github.com/WPoets/awxops/blob/main/docs/08-BACKUPS.md) before you rely on it. Archives in Amazon S3 are not implemented.
+- **`site info` shows the security settings.**
+
+### Fixes
+- **Fixed `stack install`, `sync` and `site create` failing with `Health check failed for http://127.0.0.1/`** on v0.1.24 with the default Nginx setup.
+- **Release binaries now start on Ubuntu 22.04 and Debian 12.** Earlier ones needed glibc 2.39 and stopped with `version 'GLIBC_2.39' not found`.
+- **The SMTP password is no longer visible** in the process list while an alert email is sent, and secrets are removed from alert messages and warnings.
+
 ## [v0.1.24] - 2026-12-27
 
 ### What Changed

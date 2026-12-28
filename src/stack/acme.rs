@@ -30,8 +30,7 @@ pub const ACME_SH_DIR: &str = "/var/lib/awxops/acme.sh";
 pub const ACME_SH_VERSION: &str = "3.1.0";
 pub const ACME_SH_URL: &str =
     "https://github.com/acmesh-official/acme.sh/archive/refs/tags/3.1.0.tar.gz";
-pub const ACME_SH_SHA256: &str =
-    "d3f5e4222845d05a7d79f2e1f1c5f0b6137f8c3a5cb0a0db4c8309a3c4dc43c3";
+pub const ACME_SH_SHA256: &str = "d3f5e4222845d05a7d79f2e1f1c5f0b6137f8c3a5cb0a0db4c8309a3c4dc43c3";
 
 #[derive(Debug, Clone)]
 pub struct IssuedCert {
@@ -79,12 +78,7 @@ pub fn issue_certificate(
         }
     } else {
         let owner = site.linux_user.as_deref().unwrap_or("www-data");
-        run_async(issue_native_http01(
-            &site.domain,
-            &site.webroot,
-            owner,
-            cfg,
-        ))?;
+        run_async(issue_native_http01(&site.domain, &site.webroot, owner, cfg))?;
         let expires_at = read_cert_expiry(&cert_path(&site.domain));
         Ok(IssuedCert {
             ssl_provider: "letsencrypt".to_string(),
@@ -170,11 +164,7 @@ pub fn renew_certificates(
         for domain in &renewed {
             if let Ok(s) = db.get_site_required(domain) {
                 let vhost = render_site_vhost(&s, caps.http2_modern, caps.has_quic)?;
-                tx.write_file(
-                    format!("/etc/nginx/sites-available/{domain}"),
-                    vhost,
-                    0o644,
-                );
+                tx.write_file(format!("/etc/nginx/sites-available/{domain}"), vhost, 0o644);
             }
         }
         tx.add_validator(ValidationTarget::Nginx);
@@ -227,8 +217,7 @@ struct AriWindow {
 }
 
 fn base64url_encode_nopad(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -251,12 +240,14 @@ fn base64url_encode_nopad(input: &[u8]) -> String {
 fn build_ari_cert_id(pem_bytes: &[u8]) -> Option<String> {
     let (_, pem) = x509_parser::pem::parse_x509_pem(pem_bytes).ok()?;
     let (_, parsed) = X509Certificate::from_der(&pem.contents).ok()?;
-    let aki = parsed.iter_extensions().find_map(|ext| match ext.parsed_extension() {
-        ParsedExtension::AuthorityKeyIdentifier(aki) => {
-            aki.key_identifier.as_ref().map(|ki| ki.0)
-        }
-        _ => None,
-    })?;
+    let aki = parsed
+        .iter_extensions()
+        .find_map(|ext| match ext.parsed_extension() {
+            ParsedExtension::AuthorityKeyIdentifier(aki) => {
+                aki.key_identifier.as_ref().map(|ki| ki.0)
+            }
+            _ => None,
+        })?;
     if aki.is_empty() {
         return None;
     }
@@ -305,10 +296,7 @@ async fn fetch_ari_window(cert: &Path, cfg: &AwxConfig) -> Option<AriWindow> {
         return None;
     }
     let dir_json: serde_json::Value = dir_resp.json().await.ok()?;
-    let renewal_info_url = dir_json
-        .get("renewalInfo")?
-        .as_str()?
-        .trim_end_matches('/');
+    let renewal_info_url = dir_json.get("renewalInfo")?.as_str()?.trim_end_matches('/');
     let ari_url = format!("{renewal_info_url}/{cert_id}");
     let ari_resp = client.get(&ari_url).send().await.ok()?;
     if !ari_resp.status().is_success() {
@@ -342,7 +330,10 @@ fn decide_renewal(
             (false, "outside_ari_window")
         }
     } else {
-        (needs_renewal_by_days(cert, renew_before_days, now), "expiry_fallback")
+        (
+            needs_renewal_by_days(cert, renew_before_days, now),
+            "expiry_fallback",
+        )
     }
 }
 
@@ -439,12 +430,14 @@ async fn issue_native_http01(
     let _ = fs::set_permissions(&challenge_dir, fs::Permissions::from_mode(0o2750));
 
     let mut written_tokens = Vec::new();
-    let authorizations = order.authorizations().await.map_err(|e| {
-        AwxError::ExternalCommandFailed {
-            cmd: "acme authorizations".to_string(),
-            detail: e.to_string(),
-        }
-    })?;
+    let authorizations =
+        order
+            .authorizations()
+            .await
+            .map_err(|e| AwxError::ExternalCommandFailed {
+                cmd: "acme authorizations".to_string(),
+                detail: e.to_string(),
+            })?;
 
     for auth in authorizations {
         if let Some(ch) = auth
@@ -463,7 +456,13 @@ async fn issue_native_http01(
                     site_user,
                     &[],
                     "sh",
-                    &["-c", script, "--", &token_path.to_string_lossy(), key_auth.as_str()],
+                    &[
+                        "-c",
+                        script,
+                        "--",
+                        &token_path.to_string_lossy(),
+                        key_auth.as_str(),
+                    ],
                 )?;
                 let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o640));
             }
@@ -477,12 +476,8 @@ async fn issue_native_http01(
         }
     }
 
-    let finalize_res = finalize_order_and_write_cert(
-        &mut order,
-        &[domain.to_string(), www],
-        domain,
-    )
-    .await;
+    let finalize_res =
+        finalize_order_and_write_cert(&mut order, &[domain.to_string(), www], domain).await;
 
     for p in written_tokens {
         let _ = fs::remove_file(p);
@@ -512,12 +507,14 @@ async fn issue_native_cf_wildcard(domain: &str, cf_token: &str, cfg: &AwxConfig)
     let zone_id = cf_find_zone_id(&client, cf_token, domain).await?;
     let mut created_records = Vec::new();
 
-    let authorizations = order.authorizations().await.map_err(|e| {
-        AwxError::ExternalCommandFailed {
-            cmd: "acme authorizations".to_string(),
-            detail: e.to_string(),
-        }
-    })?;
+    let authorizations =
+        order
+            .authorizations()
+            .await
+            .map_err(|e| AwxError::ExternalCommandFailed {
+                cmd: "acme authorizations".to_string(),
+                detail: e.to_string(),
+            })?;
 
     for auth in authorizations {
         if let Some(ch) = auth
@@ -539,7 +536,8 @@ async fn issue_native_cf_wildcard(domain: &str, cf_token: &str, cfg: &AwxConfig)
         }
     }
 
-    let res = finalize_order_and_write_cert(&mut order, &[domain.to_string(), wildcard], domain).await;
+    let res =
+        finalize_order_and_write_cert(&mut order, &[domain.to_string(), wildcard], domain).await;
 
     for rec_id in created_records {
         let _ = cf_delete_txt(&client, cf_token, &zone_id, &rec_id).await;
@@ -555,21 +553,25 @@ async fn finalize_order_and_write_cert(
 ) -> Result<()> {
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let state = order.refresh().await.map_err(|e| {
-            AwxError::ExternalCommandFailed {
+        let state = order
+            .refresh()
+            .await
+            .map_err(|e| AwxError::ExternalCommandFailed {
                 cmd: "acme order refresh".to_string(),
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
         match state.status {
             OrderStatus::Ready => break,
             OrderStatus::Valid => {
-                if let Some(cert_pem) = order.certificate().await.map_err(|e| {
-                    AwxError::ExternalCommandFailed {
-                        cmd: "acme download cert".to_string(),
-                        detail: e.to_string(),
-                    }
-                })? {
+                if let Some(cert_pem) =
+                    order
+                        .certificate()
+                        .await
+                        .map_err(|e| AwxError::ExternalCommandFailed {
+                            cmd: "acme download cert".to_string(),
+                            detail: e.to_string(),
+                        })?
+                {
                     atomic_write_file(&cert_path(domain), cert_pem.as_bytes(), 0o644)?;
                     return Ok(());
                 }
@@ -584,31 +586,31 @@ async fn finalize_order_and_write_cert(
         }
     }
 
-    let mut params = CertificateParams::new(san_domains.to_vec()).map_err(|e| {
-        AwxError::Runtime(format!("CSR params error: {e}"))
-    })?;
+    let mut params = CertificateParams::new(san_domains.to_vec())
+        .map_err(|e| AwxError::Runtime(format!("CSR params error: {e}")))?;
     params.distinguished_name = DistinguishedName::new();
-    let key_pair = KeyPair::generate().map_err(|e| {
-        AwxError::Runtime(format!("KeyPair generation error: {e}"))
-    })?;
-    let csr = params.serialize_request(&key_pair).map_err(|e| {
-        AwxError::Runtime(format!("CSR serialize error: {e}"))
-    })?;
+    let key_pair = KeyPair::generate()
+        .map_err(|e| AwxError::Runtime(format!("KeyPair generation error: {e}")))?;
+    let csr = params
+        .serialize_request(&key_pair)
+        .map_err(|e| AwxError::Runtime(format!("CSR serialize error: {e}")))?;
 
-    order.finalize(csr.der()).await.map_err(|e| {
-        AwxError::ExternalCommandFailed {
+    order
+        .finalize(csr.der())
+        .await
+        .map_err(|e| AwxError::ExternalCommandFailed {
             cmd: "acme finalize".to_string(),
             detail: e.to_string(),
-        }
-    })?;
+        })?;
 
     let cert_pem = loop {
-        match order.certificate().await.map_err(|e| {
-            AwxError::ExternalCommandFailed {
+        match order
+            .certificate()
+            .await
+            .map_err(|e| AwxError::ExternalCommandFailed {
                 cmd: "acme fetch cert".to_string(),
                 detail: e.to_string(),
-            }
-        })? {
+            })? {
             Some(c) => break c,
             None => tokio::time::sleep(Duration::from_secs(2)).await,
         }
@@ -633,9 +635,10 @@ fn read_cloudflare_token(cfg: &AwxConfig) -> Result<String> {
     if env_file.exists() {
         let raw = fs::read_to_string(env_file)?;
         for line in raw.lines() {
-            if let Some(v) = line.strip_prefix("CF_Token=").or_else(|| {
-                line.strip_prefix(&format!("{}=", cfg.ssl.cloudflare.api_token_env))
-            }) {
+            if let Some(v) = line
+                .strip_prefix("CF_Token=")
+                .or_else(|| line.strip_prefix(&format!("{}=", cfg.ssl.cloudflare.api_token_env)))
+            {
                 return Ok(v.trim().trim_matches('"').to_string());
             }
         }
@@ -646,11 +649,7 @@ fn read_cloudflare_token(cfg: &AwxConfig) -> Result<String> {
     )))
 }
 
-async fn cf_find_zone_id(
-    client: &reqwest::Client,
-    token: &str,
-    domain: &str,
-) -> Result<String> {
+async fn cf_find_zone_id(client: &reqwest::Client, token: &str, domain: &str) -> Result<String> {
     // Walk domain labels from specific to apex to find Cloudflare zone
     let labels: Vec<&str> = domain.split('.').collect();
     for i in 0..labels.len().saturating_sub(1) {
@@ -724,9 +723,8 @@ async fn cf_delete_txt(
     zone_id: &str,
     record_id: &str,
 ) -> Result<()> {
-    let url = format!(
-        "https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records/{record_id}"
-    );
+    let url =
+        format!("https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records/{record_id}");
     let _ = client.delete(&url).bearer_auth(token).send().await;
     Ok(())
 }
@@ -999,9 +997,18 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
 
-        assert_eq!(decide_renewal(&cp, 30, before, Some(&win)), (false, "outside_ari_window"));
-        assert_eq!(decide_renewal(&cp, 30, inside, Some(&win)), (true, "ari_window"));
-        assert_eq!(decide_renewal(&cp, 30, after, Some(&win)), (true, "ari_window"));
+        assert_eq!(
+            decide_renewal(&cp, 30, before, Some(&win)),
+            (false, "outside_ari_window")
+        );
+        assert_eq!(
+            decide_renewal(&cp, 30, inside, Some(&win)),
+            (true, "ari_window")
+        );
+        assert_eq!(
+            decide_renewal(&cp, 30, after, Some(&win)),
+            (true, "ari_window")
+        );
         // Without ARI, falls back to renew_before_days check
         let (_, reason) = decide_renewal(&cp, 30, inside, None);
         assert_eq!(reason, "expiry_fallback");

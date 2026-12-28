@@ -59,13 +59,17 @@ fn backup_create_rejects_s3_and_unknown_dest() {
         .args(["backup", "create", "--dest=s3", "--json"])
         .assert()
         .code(2)
-        .stdout(predicate::str::contains("S3 backups are not implemented"));
+        .stdout(predicate::str::contains(
+            "Archiving to S3 is not implemented",
+        ));
 
     awxops()
         .args(["backup", "create", "--dest=s3", "--dry-run", "--json"])
         .assert()
         .code(2)
-        .stdout(predicate::str::contains("S3 backups are not implemented"));
+        .stdout(predicate::str::contains(
+            "Archiving to S3 is not implemented",
+        ));
 
     awxops()
         .args(["backup", "create", "--dest=gcs", "--dry-run", "--json"])
@@ -124,7 +128,7 @@ fn dry_run_wprocket_renders_rules_and_wpce_wpsc_warn() {
         "expected /etc/nginx/common/wprocket.conf write step in plan: {plan:?}"
     );
 
-    // Plain --wp does not stage wprocket.conf
+    // Every vhost needs the shared request filter, so a server without it gets it
     let wp_out = awxops()
         .args([
             "site",
@@ -141,10 +145,10 @@ fn dry_run_wprocket_renders_rules_and_wpce_wpsc_warn() {
     assert!(wp_out.status.success());
     let wp_v: serde_json::Value = serde_json::from_slice(&wp_out.stdout).unwrap();
     let wp_plan = wp_v["data"]["plan"].as_array().unwrap();
-    assert!(!wp_plan.iter().any(|step| {
+    assert!(wp_plan.iter().any(|step| {
         step["path"]
             .as_str()
-            .is_some_and(|p| p == "/etc/nginx/common/wprocket.conf")
+            .is_some_and(|p| p == "/etc/nginx/common/request-guard.conf")
     }));
 
     for flag in ["--wpce", "--wpsc"] {
@@ -250,9 +254,9 @@ fn dry_run_wp_site_create_lists_permalink_rewrite() {
     let plan = v["data"]["plan"].as_array().unwrap();
     assert!(
         plan.iter().any(|step| {
-            step["command"]
-                .as_str()
-                .is_some_and(|c| c.contains("wp rewrite structure") && c.contains("wp rewrite flush"))
+            step["command"].as_str().is_some_and(|c| {
+                c.contains("wp rewrite structure") && c.contains("wp rewrite flush")
+            })
         }),
         "expected permalink rewrite step in plan: {plan:?}"
     );

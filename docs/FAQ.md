@@ -1,6 +1,6 @@
 # Frequently Asked Questions
 
-Questions that came up while setting up and running real servers with `awxops`. Answers are for v0.1.23. Replace `example.com` with your own domain. The full guide is in [USAGE.md](USAGE.md).
+Questions that came up while setting up and running real servers with `awxops`. Answers are for v0.2.0. Replace `example.com` with your own domain. The full guide is in [USAGE.md](USAGE.md).
 
 - [Installing and updating awxops](#installing-and-updating-awxops)
 - [Stack, PHP and MariaDB versions](#stack-php-and-mariadb-versions)
@@ -100,12 +100,11 @@ sudo awxops wp example.com user list --fields=ID,user_login,user_email,roles
 # Set a new random password and show it
 sudo awxops wp example.com user reset-password USERNAME --skip-email --show-password
 
-# Turn off 2FA for this user
-sudo awxops wp example.com user meta delete USERNAME _two_factor_enabled_providers
-sudo awxops wp example.com user meta delete USERNAME _two_factor_provider
+# Remove this user's 2FA settings, for example after they lost their phone
+sudo awxops secure --reset-2fa example.com --user=USERNAME
 ```
 
-The 2FA commands are for the Two Factor plugin, which the `default` collection installs. If the user's phone was lost or stolen, also delete `_two_factor_totp_key` and `_two_factor_backup_codes` the same way. Ask the user to set up 2FA again afterwards.
+On sites that require two-factor login, administrators and editors are asked to set it up again at their next login. To stop requiring it, run `sudo awxops site update example.com --require-2fa=off`.
 
 ### How do I delete a site?
 
@@ -113,7 +112,7 @@ The 2FA commands are for the Two Factor plugin, which the `default` collection i
 sudo awxops site delete example.com
 ```
 
-**There is no confirmation prompt.** This deletes the site's files, its database, and the backups in `/var/www/example.com/backups`, so copy anything you need first. Use `--files` or `--db` to delete only one of the two. Either way, `awxops` stops managing the site.
+It lists what will be deleted and asks first; `--yes` skips the question. This deletes the site's files, its database, and the backups in `/var/www/example.com/backups`, so copy anything you need first. Off-site backups stay until their retention ends. Use `--files` or `--db` to delete only one of the two. Either way, `awxops` stops managing the site.
 
 ### How do I add constants to `wp-config.php`?
 
@@ -132,7 +131,7 @@ For every new site, list them under `[wordpress.wp_config]` in `/etc/awxops/conf
 
 ### How do I update plugins, themes and WordPress?
 
-Use WP Admin as usual, or:
+With the commands below. WP Admin can't do it on sites created since v0.2.0, so that a hacked plugin can't change the site's code. To get its buttons back, run `sudo awxops site update example.com --readonly-code=off`. To update every night after a backup, use `--auto-update=all`.
 
 ```bash
 sudo awxops update example.com --check              # list updates
@@ -246,11 +245,11 @@ Then open `http://localhost:22222/db/adminer/` or `http://localhost:22222/cache/
 
 | Constant | Value |
 | :--- | :--- |
-| `REDIS_HOST` | `/run/redis/redis-server.sock` |
+| `REDIS_HOST` | `/run/redis/redis-server.sock`, or `/run/awxops-redis/<site user>/redis.sock` on sites with `--redis-isolation=on` |
 | `REDIS_PORT` | `0` |
 | `REDIS_DATABASE_GLOBAL_CACHE`, `REDIS_DATABASE_SESSION_CACHE` | The site's own Redis database number |
 
-The `default` collection sets these for you, along with `SITE_URL` and `HOME_URL`. To see a site's number, run `sudo awxops wp example.com config get WP_REDIS_DATABASE`.
+The `default` collection sets these for you, along with `SITE_URL` and `HOME_URL`. To see a site's number, run `sudo awxops wp example.com config get WP_REDIS_DATABASE`, and for its socket, `… config get WP_REDIS_PATH`.
 
 ---
 
@@ -258,7 +257,7 @@ The `default` collection sets these for you, along with `SITE_URL` and `HOME_URL
 
 ### How is the server secured, and what should I turn on myself?
 
-**On from the start:** a firewall that opens only SSH, HTTP and HTTPS, bans for repeated failed logins, limits on login attempts, blocked `xmlrpc.php`, and a separate Linux user for each site.
+**On from the start:** a firewall that opens only SSH, HTTP and HTTPS, bans for repeated failed logins, limits on login attempts, blocked `xmlrpc.php`, and a separate Linux user for each site. Sites created since v0.2.0 also get a request filter, required two-factor login, read-only code, and no access to private networks. For older sites, see [USAGE §3.7](USAGE.md#37-security-hardening--monitoring).
 
 **You turn on:**
 
@@ -279,23 +278,28 @@ sudo awxops self-update
 sudo awxops secure --ssh --sshport=2222
 ```
 
-**Include `--sshport` every time you run `secure --ssh`.** Without it, SSH goes back to port 22, which the firewall closed when you changed the port, and you are locked out.
+Since v0.1.24, `secure --ssh` without `--sshport` keeps the port you chose. With an older version, include `--sshport` every time, or SSH goes back to port 22, which the firewall has closed.
 
 ### Does awxops monitor the server and send alerts?
 
-Partly. `awxops monitor status` and `awxops monitor top` show the server's state, and `sudo awxops monitor audit` checks every WordPress site when you run it.
+Yes. A small background service watches memory, swap, load, disk, services and certificates. A nightly job audits every WordPress site and looks for vulnerable plugins and missing updates. `awxops monitor status` and `awxops monitor top` show the current state.
 
-For alerts, use the generic webhook. Telegram, Slack and email alerts don't arrive yet, because the background service isn't given their passwords. `monitor test-alert` can still succeed for them, so don't rely on that test.
+To get alerts by Telegram, Slack, Microsoft Teams, email or webhook, [turn on a channel](USAGE.md#37-security-hardening--monitoring) and test it with `sudo awxops monitor test-alert`.
+
+### Why does a plugin or form get 403 Forbidden or 429 Too Many Requests?
+
+- **403:** the request filter may have taken it for an attack. Look for it in `/var/log/awxops/waf/waf.log`, then [make an exception](USAGE.md#37-security-hardening--monitoring).
+- **429:** one address sent too many requests, for example a whole office behind one connection. Run `sudo awxops site update example.com --rate-limits=off`.
+
+### Why can't my site reach a server on our private network?
+
+New sites can't connect to private addresses, so that a hacked site can't attack your other servers. Add the address to `egress_allow` under `[security]` in `/etc/awxops/config.toml`, for example `egress_allow = ["10.0.0.5:3306"]`, then run `sudo awxops sync`.
 
 ### Can I back up to S3?
 
-Not yet. Only backups on the server itself work. **Don't use `--dest=s3`:** it saves a local file and only labels it `s3`.
+Not to Amazon S3 yet, and `--dest=s3` refuses to run. Since v0.2.0, encrypted off-site backups go to Backblaze B2: see [Off-site backups](USAGE.md#off-site-backups-backblaze-b2). They are new and haven't been tested against a real bucket yet, so also keep the backups you have.
 
-```bash
-sudo awxops backup create example.com
-```
-
-Copy the files from `/var/www/example.com/backups` to another machine yourself. `backup restore` puts back the files but not the database, which you import from the `.sql` file it unpacks.
+`sudo awxops backup create example.com` saves an archive on the server itself, in `/var/www/example.com/backups`. `backup restore` puts back both files and database from it.
 
 ---
 

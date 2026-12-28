@@ -1,6 +1,10 @@
-use std::collections::HashMap;
+pub mod alerts;
+mod events;
+mod metrics;
+mod teams;
+
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,9 +18,10 @@ use crate::cli::GlobalOpts;
 use crate::config::AwxConfig;
 use crate::db::StateDb;
 use crate::error::Result;
-use crate::os::systemd::is_active;
+use crate::os::systemd::{is_active, is_enabled};
 use crate::security::audit::handle_audit;
 use crate::util::output::OutputContext;
+use alerts::Alerter;
 
 #[derive(Debug, Serialize)]
 pub struct MonitorStatusReport {
@@ -45,10 +50,10 @@ pub fn handle_monitor(
 ) -> Result<()> {
     match args.command {
         MonitorSubcommand::Status => monitor_status(global, out),
-        MonitorSubcommand::Top => monitor_top(out),
+        MonitorSubcommand::Top => monitor_top(global, out),
         MonitorSubcommand::Daemon => run_daemon(out),
         MonitorSubcommand::TestAlert => test_alert(global, out),
-        MonitorSubcommand::Audit => handle_audit(None, global, out),
+        MonitorSubcommand::Audit => handle_audit(None, false, global, out),
     }
 }
 
@@ -56,7 +61,7 @@ pub fn collect_status() -> Result<MonitorStatusReport> {
     let cfg = AwxConfig::load_default_path()?;
     let db = StateDb::open_default().or_else(|_| StateDb::open_in_memory())?;
 
-    let mut sys = System::new_all();
+    let mut sys = System::new();
     sys.refresh_memory();
 
     let ram_total_mb = sys.total_memory() / (1024 * 1024);
@@ -86,20 +91,37 @@ pub fn collect_status() -> Result<MonitorStatusReport> {
         .unwrap_or(0.0);
 
     let la = System::load_average();
-    let php_unit = format!("php{}-fpm.service", cfg.php.default_version);
-    let services = [
-        "nginx.service",
-        php_unit.as_str(),
-        "mariadb.service",
-        "redis-server.service",
-        "fail2ban.service",
-    ]
-    .iter()
-    .map(|u| ((*u).to_string(), is_active(u)))
-    .collect();
+    let sites = db.list_sites().unwrap_or_default();
+    let mut units = vec!["nginx.service".to_string()];
+    units.extend(
+        crate::stack::installed_php_versions()
+            .iter()
+            .map(|v| format!("php{v}-fpm.service")),
+    );
+    if units.len() == 1 {
+        units.push(format!("php{}-fpm.service", cfg.php.default_version));
+    }
+    units.extend(
+        [
+            "mariadb.service",
+            "redis-server.service",
+            "fail2ban.service",
+        ]
+        .map(String::from),
+    );
+    units.extend(crate::os::redis::site_units(&sites));
+    let services = units
+        .into_iter()
+        .map(|u| {
+            let up = is_active(&u);
+            (u, up)
+        })
+        // Not installed, or turned off on purpose
+        .filter(|(u, up)| *up || is_enabled(u))
+        .collect();
 
     let mut ssl_expiries = Vec::new();
-    for s in db.list_sites().unwrap_or_default() {
+    for s in sites {
         if let Some(exp_str) = s.ssl_expires_at {
             if let Ok(dt) = DateTime::parse_from_rfc3339(&exp_str) {
                 let days = (dt.with_timezone(&Utc) - Utc::now()).num_days();
@@ -155,181 +177,421 @@ fn monitor_status(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     Ok(())
 }
 
-fn monitor_top(_out: &mut OutputContext) -> Result<()> {
-    println!("awxops monitor top (Ctrl-C to exit)");
-    for _ in 0..120 {
-        let status = collect_status()?;
-        print!("\x1B[2J\x1B[1;1H");
-        println!(
-            "awxops top — RAM: {}/{} MB ({:.1}%) | Swap: {}/{} MB | Disk: {:.1}% | Load: {:.2}, {:.2}, {:.2}",
-            status.ram_used_mb,
-            status.ram_total_mb,
-            status.ram_used_pct,
-            status.swap_used_mb,
-            status.swap_total_mb,
-            status.disk_used_pct,
-            status.load_avg[0],
-            status.load_avg[1],
-            status.load_avg[2]
-        );
-        println!("Services:");
-        for (svc, up) in &status.services {
-            println!("  {:<24} {}", svc, if *up { "UP" } else { "DOWN" });
+#[derive(Debug, Default, Serialize)]
+struct TopSample {
+    cpu_pct: Option<f64>,
+    load_avg: [f64; 3],
+    ram_used_mb: u64,
+    ram_total_mb: u64,
+    swap_used_mb: u64,
+    swap_total_mb: u64,
+    /// What is swapped out to ZRAM, and the RAM it takes there
+    zram_mb: Option<(u64, u64)>,
+    disk_used_pct: f64,
+    nginx_connections: Option<u64>,
+    nginx_requests_per_sec: Option<f64>,
+    /// Share of cacheable requests served from the page cache, from the newest log lines
+    cache_hit_pct: Option<f64>,
+    php_pools: Vec<metrics::FpmPool>,
+    mariadb: Option<metrics::DbConnections>,
+    services: Vec<(String, bool)>,
+}
+
+struct Counters {
+    at: Instant,
+    cpu: Option<(u64, u64)>,
+    nginx: Option<metrics::NginxStatus>,
+}
+
+impl Counters {
+    fn read() -> Self {
+        Self {
+            at: Instant::now(),
+            cpu: metrics::cpu_ticks(),
+            nginx: metrics::nginx_status(),
         }
-        thread::sleep(Duration::from_secs(2));
     }
-    Ok(())
+}
+
+fn top_sample(before: &Counters, now: &Counters) -> Result<TopSample> {
+    let status = collect_status()?;
+    let logs: Vec<PathBuf> = StateDb::open_default()?
+        .list_sites()?
+        .iter()
+        .map(|s| PathBuf::from(format!("/var/www/{}/logs/access.log", s.domain)))
+        .collect();
+    let (hits, total) = metrics::cache_hits(&logs);
+    let one_decimal = |v: f64| (v * 10.0).round() / 10.0;
+    let secs = now.at.duration_since(before.at).as_secs_f64().max(0.1);
+    Ok(TopSample {
+        cpu_pct: before.cpu.zip(now.cpu).and_then(|((b0, t0), (b1, t1))| {
+            (t1 > t0).then(|| one_decimal(b1.saturating_sub(b0) as f64 * 100.0 / (t1 - t0) as f64))
+        }),
+        load_avg: status.load_avg,
+        ram_used_mb: status.ram_used_mb,
+        ram_total_mb: status.ram_total_mb,
+        swap_used_mb: status.swap_used_mb,
+        swap_total_mb: status.swap_total_mb,
+        zram_mb: metrics::zram_mb(),
+        disk_used_pct: status.disk_used_pct,
+        nginx_connections: now.nginx.as_ref().map(|n| n.active),
+        nginx_requests_per_sec: before.nginx.as_ref().zip(now.nginx.as_ref()).map(|(b, n)| {
+            // Without the monitor's own request
+            one_decimal(n.requests.saturating_sub(b.requests + 1) as f64 / secs)
+        }),
+        cache_hit_pct: (total > 0).then(|| one_decimal(hits as f64 * 100.0 / total as f64)),
+        php_pools: metrics::fpm_pools(),
+        mariadb: metrics::mariadb_connections(),
+        services: status.services,
+    })
+}
+
+fn monitor_top(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    use std::io::IsTerminal;
+    crate::os::users::require_root()?;
+    let live = std::io::stdout().is_terminal() && !global.json;
+    let mut before = Counters::read();
+    loop {
+        thread::sleep(Duration::from_secs(if live { 2 } else { 1 }));
+        let now = Counters::read();
+        let sample = top_sample(&before, &now)?;
+        before = now;
+        if global.json {
+            out.print_json_ok(&sample);
+            return Ok(());
+        }
+        if live {
+            print!("\x1B[2J\x1B[1;1H");
+        }
+        print!("{}", render_top(&sample));
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if !live {
+            return Ok(());
+        }
+    }
+}
+
+fn render_top(s: &TopSample) -> String {
+    let pct = |v: Option<f64>| v.map_or("n/a".to_string(), |v| format!("{v:.1}%"));
+    let count = |v: Option<u64>| v.map_or("n/a".to_string(), |v| v.to_string());
+    let zram = s.zram_mb.map_or(String::new(), |(orig, used)| {
+        format!("  ZRAM {orig} MB in {used} MB")
+    });
+    let mut out = format!(
+        "awxops top (Ctrl-C to exit)\n\n\
+         CPU      {}  load {:.2} {:.2} {:.2}\n\
+         Memory   {}/{} MB  swap {}/{} MB{zram}\n\
+         Disk /   {:.1}%\n\
+         Nginx    {} req/s  {} connections  page cache hits {}\n",
+        pct(s.cpu_pct),
+        s.load_avg[0],
+        s.load_avg[1],
+        s.load_avg[2],
+        s.ram_used_mb,
+        s.ram_total_mb,
+        s.swap_used_mb,
+        s.swap_total_mb,
+        s.disk_used_pct,
+        s.nginx_requests_per_sec
+            .map_or("n/a".to_string(), |v| format!("{v:.1}")),
+        count(s.nginx_connections),
+        pct(s.cache_hit_pct),
+    );
+    out.push_str(&match &s.mariadb {
+        Some(d) => format!(
+            "MariaDB  {} of {} connections  {} running\n",
+            d.connected, d.max, d.running
+        ),
+        None => "MariaDB  n/a\n".to_string(),
+    });
+    let sum = |f: fn(&metrics::FpmPool) -> u64| s.php_pools.iter().map(f).sum::<u64>();
+    out.push_str(&format!(
+        "PHP      {} active  {} idle  {} queued\n",
+        sum(|p| p.active),
+        sum(|p| p.idle),
+        sum(|p| p.queued)
+    ));
+    let mut busy: Vec<&metrics::FpmPool> = s
+        .php_pools
+        .iter()
+        .filter(|p| p.active + p.queued > 0 || p.stuck)
+        .collect();
+    busy.sort_by_key(|p| std::cmp::Reverse((p.stuck, p.queued, p.active)));
+    for p in busy.iter().take(10) {
+        out.push_str(&if p.stuck {
+            format!("  {:<30} not answering\n", p.pool)
+        } else {
+            format!(
+                "  {:<30} {} active  {} queued\n",
+                p.pool, p.active, p.queued
+            )
+        });
+    }
+    out.push_str("\nServices\n");
+    for (name, up) in &s.services {
+        out.push_str(&format!(
+            "  {name:<34} {}\n",
+            if *up { "up" } else { "DOWN" }
+        ));
+    }
+    out
+}
+
+/// Longest a high value may last before it is worth an alert.
+const SWAP_GRACE: Duration = Duration::from_secs(60);
+const MEDIUM_LOOP: Duration = Duration::from_secs(300);
+const SLOW_LOOP: Duration = Duration::from_secs(21600);
+/// Waiting requests in one pool. A short queue is normal while `ondemand` starts workers.
+const FPM_QUEUE_WARN: u64 = 5;
+
+/// `true` on the first call and then once per `every`.
+struct Timer {
+    every: Duration,
+    last: Option<Instant>,
+}
+
+impl Timer {
+    fn new(every: Duration) -> Self {
+        Self { every, last: None }
+    }
+
+    fn is_due(&mut self) -> bool {
+        let due = self.last.is_none_or(|t| t.elapsed() >= self.every);
+        if due {
+            self.last = Some(Instant::now());
+        }
+        due
+    }
 }
 
 fn run_daemon(out: &mut OutputContext) -> Result<()> {
     let cfg = AwxConfig::load_default_path()?;
     let db = StateDb::open_default()?;
-    let mut cooldowns: HashMap<String, Instant> = HashMap::new();
-    let mut last_slow_check = Instant::now() - Duration::from_secs(21600);
+    let mut alerter = Alerter::new(&cfg, &db);
     let interval = Duration::from_secs(cfg.monitor.interval_secs.max(5));
+    let mut medium = Timer::new(MEDIUM_LOOP);
+    let mut slow = Timer::new(SLOW_LOOP);
+    let mut top_logged = Timer::new(Duration::from_secs(cfg.alerts.cooldown_secs.max(60)));
+    let mut swap_high_since: Option<Instant> = None;
 
     out.info("Starting awxops monitor daemon...");
     loop {
         if let Ok(status) = collect_status() {
-            // Memory watchdog
-            if status.ram_used_pct >= cfg.monitor.ram_critical_percent {
-                let msg = format!(
-                    "CRITICAL RAM pressure: {:.1}% ({}/{} MB)",
-                    status.ram_used_pct, status.ram_used_mb, status.ram_total_mb
-                );
-                emit_alert(&cfg, &db, &mut cooldowns, "ram_critical", "critical", "memory", &msg);
-                if cfg.monitor.auto_relief_php_reload {
-                    let unit = format!("php{}-fpm.service", cfg.php.default_version);
-                    let _ = Command::new("systemctl").args(["reload", &unit]).status();
-                }
-            } else if status.ram_used_pct >= cfg.monitor.ram_warn_percent {
-                let msg = format!(
-                    "High RAM pressure: {:.1}% ({}/{} MB)",
-                    status.ram_used_pct, status.ram_used_mb, status.ram_total_mb
-                );
-                emit_alert(&cfg, &db, &mut cooldowns, "ram_warn", "warn", "memory", &msg);
+            fast_checks(
+                &cfg,
+                &status,
+                &mut alerter,
+                &mut swap_high_since,
+                &mut top_logged,
+            );
+            if medium.is_due() {
+                medium_checks(&cfg, &db, &status, &mut alerter);
             }
-
-            if status.disk_used_pct >= cfg.monitor.disk_warn_percent {
-                let msg = format!("Disk usage high on /: {:.1}%", status.disk_used_pct);
-                emit_alert(&cfg, &db, &mut cooldowns, "disk_warn", "warn", "disk", &msg);
-            }
-
-            for (svc, active) in &status.services {
-                if !active {
-                    let key = format!("svc_down_{svc}");
-                    let msg = format!("Service {svc} is DOWN");
-                    emit_alert(&cfg, &db, &mut cooldowns, &key, "critical", "service", &msg);
-                }
-            }
-
-            if last_slow_check.elapsed() >= Duration::from_secs(21600) {
-                for ssl in &status.ssl_expiries {
-                    if ssl.days_remaining <= 5 {
-                        let msg = format!(
-                            "SSL for {} expires in {} days",
-                            ssl.domain, ssl.days_remaining
-                        );
-                        emit_alert(
-                            &cfg,
-                            &db,
-                            &mut cooldowns,
-                            &format!("ssl_{}", ssl.domain),
-                            "critical",
-                            "ssl",
-                            &msg,
-                        );
-                    } else if ssl.days_remaining <= cfg.monitor.ssl_warn_days {
-                        let msg = format!(
-                            "SSL for {} expires in {} days",
-                            ssl.domain, ssl.days_remaining
-                        );
-                        emit_alert(
-                            &cfg,
-                            &db,
-                            &mut cooldowns,
-                            &format!("ssl_{}", ssl.domain),
-                            "warn",
-                            "ssl",
-                            &msg,
-                        );
-                    }
-                }
-                last_slow_check = Instant::now();
+            if slow.is_due() {
+                ssl_checks(&cfg, &status, &mut alerter);
             }
         }
         thread::sleep(interval);
     }
 }
 
-pub const MONITOR_ENV_FILE: &str = "/etc/awxops/monitor.env";
+fn fast_checks(
+    cfg: &AwxConfig,
+    status: &MonitorStatusReport,
+    alerter: &mut Alerter,
+    swap_high_since: &mut Option<Instant>,
+    top_logged: &mut Timer,
+) {
+    let m = &cfg.monitor;
+    let ram = format!(
+        "{:.1}% ({}/{} MB)",
+        status.ram_used_pct, status.ram_used_mb, status.ram_total_mb
+    );
+    let ram_high = status.ram_used_pct >= m.ram_warn_percent;
+    if status.ram_used_pct >= m.ram_critical_percent {
+        alerter.send(
+            "ram_critical",
+            "critical",
+            "memory",
+            &format!("CRITICAL RAM pressure: {ram}"),
+        );
+        if m.auto_relief_php_reload {
+            for ver in crate::stack::installed_php_versions() {
+                let _ = Command::new("systemctl")
+                    .args(["reload", &format!("php{ver}-fpm.service")])
+                    .status();
+            }
+        }
+    } else if ram_high {
+        alerter.send(
+            "ram_warn",
+            "warn",
+            "memory",
+            &format!("High RAM pressure: {ram}"),
+        );
+    }
 
-fn parse_env_file(content: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+    let swap_pct = if status.swap_total_mb > 0 {
+        status.swap_used_mb as f64 * 100.0 / status.swap_total_mb as f64
+    } else {
+        0.0
+    };
+    let mut swap_high = false;
+    if swap_pct > m.swap_warn_percent {
+        let since = swap_high_since.get_or_insert_with(Instant::now);
+        swap_high = since.elapsed() >= SWAP_GRACE;
+        if swap_high {
+            alerter.send(
+                "swap_warn",
+                "warn",
+                "memory",
+                &format!(
+                    "High swap use for over a minute: {swap_pct:.1}% ({}/{} MB)",
+                    status.swap_used_mb, status.swap_total_mb
+                ),
+            );
         }
-        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
-        let Some((k, v)) = body.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        if key.is_empty() {
-            continue;
+    } else {
+        *swap_high_since = None;
+    }
+    if (ram_high || swap_high) && top_logged.is_due() {
+        alerts::log_line(
+            "info",
+            "memory",
+            &format!("Largest processes: {}", metrics::top_memory(5).join(", ")),
+        );
+    }
+
+    let cores = thread::available_parallelism().map_or(1, |n| n.get());
+    if status.load_avg[1] > m.load_warn_per_core * cores as f64 {
+        alerter.send(
+            "load",
+            "warn",
+            "load",
+            &format!(
+                "High load for 5 minutes: {:.2} on {cores} CPU core(s)",
+                status.load_avg[1]
+            ),
+        );
+    }
+    for (name, active) in &status.services {
+        if !active {
+            alerter.send(
+                &format!("svc_down_{name}"),
+                "critical",
+                "service",
+                &format!("Service {name} is DOWN"),
+            );
         }
-        let val = v.trim();
-        let unquoted = if val.len() >= 2
-            && ((val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\'')))
-        {
-            &val[1..val.len() - 1]
+    }
+}
+
+fn medium_checks(
+    cfg: &AwxConfig,
+    db: &StateDb,
+    status: &MonitorStatusReport,
+    alerter: &mut Alerter,
+) {
+    if status.disk_used_pct >= cfg.monitor.disk_warn_percent {
+        alerter.send(
+            "disk_warn",
+            "warn",
+            "disk",
+            &format!("Disk usage high on /: {:.1}%", status.disk_used_pct),
+        );
+    }
+    let is_up = |name: &str| status.services.iter().any(|(n, up)| n == name && *up);
+    if is_up("nginx.service") && nginx_status_expected() && metrics::nginx_status().is_none() {
+        alerter.send(
+            "nginx_status",
+            "critical",
+            "service",
+            "Nginx is running but does not answer requests on port 80",
+        );
+    }
+    for pool in metrics::fpm_pools() {
+        if pool.stuck || pool.queued >= FPM_QUEUE_WARN {
+            let what = if pool.stuck {
+                "does not answer".to_string()
+            } else {
+                format!("has {} requests waiting for a free worker", pool.queued)
+            };
+            alerter.send(
+                &format!("fpm_{}", pool.pool),
+                "warn",
+                "php",
+                &format!("PHP pool {} {what}", pool.pool),
+            );
+        }
+    }
+    if is_up("mariadb.service") {
+        match metrics::mariadb_connections() {
+            Some(c) if c.connected * 10 >= c.max * 9 => alerter.send(
+                "db_connections",
+                "warn",
+                "database",
+                &format!("MariaDB uses {} of {} connections", c.connected, c.max),
+            ),
+            Some(_) => {}
+            None => alerter.send(
+                "db_status",
+                "critical",
+                "database",
+                "MariaDB is running but does not answer queries",
+            ),
+        }
+    }
+    let sites = db.list_sites().unwrap_or_default();
+    for site in &sites {
+        for (key, message) in events::take(site) {
+            alerter.send(&key, "warn", "accounts", &message);
+        }
+    }
+    for (key, message) in crate::backup::overdue(cfg, db, chrono::Utc::now()) {
+        alerter.send(&key, "critical", "backup", &message);
+    }
+    rotate_waf_log();
+}
+
+fn nginx_status_expected() -> bool {
+    fs::read_to_string("/etc/nginx/conf.d/00-default-server.conf")
+        .is_ok_and(|t| t.contains("/awxops-nginx-status"))
+}
+
+/// logrotate itself only runs once a day, and an attack can fill the log much faster.
+fn rotate_waf_log() {
+    let log = Path::new(crate::stack::WAF_LOG_DIR).join("waf.log");
+    if fs::metadata(log).is_ok_and(|m| m.len() > 10 * 1024 * 1024) {
+        let _ = Command::new("logrotate")
+            .arg("/etc/logrotate.d/awxops-waf")
+            .output();
+    }
+}
+
+fn ssl_checks(cfg: &AwxConfig, status: &MonitorStatusReport, alerter: &mut Alerter) {
+    for ssl in &status.ssl_expiries {
+        let severity = if ssl.days_remaining <= 5 {
+            "critical"
+        } else if ssl.days_remaining <= cfg.monitor.ssl_warn_days {
+            "warn"
         } else {
-            val
+            continue;
         };
-        map.insert(key.to_string(), unquoted.to_string());
+        alerter.send(
+            &format!("ssl_{}", ssl.domain),
+            severity,
+            "ssl",
+            &format!(
+                "SSL for {} expires in {} days",
+                ssl.domain, ssl.days_remaining
+            ),
+        );
     }
-    map
-}
-
-fn load_alert_secrets(path: &Path) -> HashMap<String, String> {
-    fs::read_to_string(path)
-        .map(|s| parse_env_file(&s))
-        .unwrap_or_default()
-}
-
-fn resolve_alert_secret(
-    var_name: &str,
-    channel: &str,
-    file_secrets: &HashMap<String, String>,
-    env_lookup: impl FnOnce(&str) -> Option<String>,
-    warnings: &mut Vec<String>,
-) -> Option<String> {
-    if var_name.is_empty() {
-        warnings.push(format!(
-            "Alert channel '{channel}' is enabled but its secret env var name is empty"
-        ));
-        return None;
-    }
-    if let Some(val) = file_secrets.get(var_name).filter(|v| !v.is_empty()) {
-        return Some(val.clone());
-    }
-    if let Some(val) = env_lookup(var_name).filter(|v| !v.is_empty()) {
-        warnings.push(format!(
-            "Alert channel '{channel}' uses {var_name} from the current environment, not {MONITOR_ENV_FILE}; awxops-monitor.service will skip it until it is added to {MONITOR_ENV_FILE} (mode 0600)"
-        ));
-        return Some(val);
-    }
-    warnings.push(format!(
-        "Alert channel '{channel}' is enabled but {var_name} is missing from {MONITOR_ENV_FILE} and the environment"
-    ));
-    None
 }
 
 fn test_alert(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     let cfg = AwxConfig::load_default_path()?;
-    let (delivered, warnings) = dispatch_alert_channels(
+    let (delivered, warnings) = alerts::dispatch(
         &cfg,
         "info",
         "test",
@@ -353,229 +615,4 @@ fn test_alert(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
         out.info(format!("Test alert sent to: {}", delivered.join(", ")));
     }
     Ok(())
-}
-
-fn emit_alert(
-    cfg: &AwxConfig,
-    db: &StateDb,
-    cooldowns: &mut HashMap<String, Instant>,
-    dedup_key: &str,
-    severity: &str,
-    category: &str,
-    message: &str,
-) {
-    let cooldown = Duration::from_secs(cfg.alerts.cooldown_secs);
-    if let Some(last) = cooldowns.get(dedup_key) {
-        if last.elapsed() < cooldown {
-            return;
-        }
-    }
-    cooldowns.insert(dedup_key.to_string(), Instant::now());
-    let _ = db.log_alert(severity, category, message);
-    let _ = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/var/log/awxops/monitor.log")
-        .and_then(|mut f| {
-            use std::io::Write;
-            writeln!(f, "[{}] [{severity}] [{category}] {message}", Utc::now().to_rfc3339())
-        });
-    let (_delivered, warnings) = dispatch_alert_channels(cfg, severity, category, message);
-    for w in warnings {
-        let _ = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/var/log/awxops/monitor.log")
-            .and_then(|mut f| {
-                use std::io::Write;
-                writeln!(f, "[{}] [warn] [alerts] {w}", Utc::now().to_rfc3339())
-            });
-    }
-}
-
-fn dispatch_alert_channels(
-    cfg: &AwxConfig,
-    severity: &str,
-    category: &str,
-    message: &str,
-) -> (Vec<String>, Vec<String>) {
-    let mut delivered = Vec::new();
-    let mut warnings = Vec::new();
-    let file_secrets = load_alert_secrets(Path::new(MONITOR_ENV_FILE));
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(r) => r,
-        Err(_) => return (delivered, warnings),
-    };
-
-    let client = reqwest::Client::new();
-    let text = format!("[awxops][{severity}][{category}] {message}");
-
-    if cfg.alerts.telegram.enabled && !cfg.alerts.telegram.chat_id.is_empty() {
-        if let Some(token) = resolve_alert_secret(
-            &cfg.alerts.telegram.bot_token_env,
-            "telegram",
-            &file_secrets,
-            |k| std::env::var(k).ok(),
-            &mut warnings,
-        ) {
-            let url = format!("https://api.telegram.org/bot{token}/sendMessage");
-            let ok = rt.block_on(async {
-                client
-                    .post(&url)
-                    .json(&serde_json::json!({
-                        "chat_id": cfg.alerts.telegram.chat_id,
-                        "text": text,
-                    }))
-                    .send()
-                    .await
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false)
-            });
-            if ok {
-                delivered.push("telegram".to_string());
-            }
-        }
-    }
-
-    if cfg.alerts.slack.enabled {
-        if let Some(url) = resolve_alert_secret(
-            &cfg.alerts.slack.webhook_url_env,
-            "slack",
-            &file_secrets,
-            |k| std::env::var(k).ok(),
-            &mut warnings,
-        ) {
-            let ok = rt.block_on(async {
-                client
-                    .post(&url)
-                    .json(&serde_json::json!({ "text": text }))
-                    .send()
-                    .await
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false)
-            });
-            if ok {
-                delivered.push("slack".to_string());
-            }
-        }
-    }
-
-    if cfg.alerts.webhook.enabled && !cfg.alerts.webhook.url.is_empty() {
-        let ok = rt.block_on(async {
-            client
-                .post(&cfg.alerts.webhook.url)
-                .json(&serde_json::json!({
-                    "severity": severity,
-                    "category": category,
-                    "message": message,
-                    "text": text,
-                    "timestamp": Utc::now().to_rfc3339()
-                }))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false)
-        });
-        if ok {
-            delivered.push("webhook".to_string());
-        }
-    }
-
-    if cfg.alerts.smtp.enabled && !cfg.alerts.smtp.host.is_empty() && !cfg.alerts.smtp.to.is_empty() {
-        if let Some(pass) = resolve_alert_secret(
-            &cfg.alerts.smtp.password_env,
-            "smtp",
-            &file_secrets,
-            |k| std::env::var(k).ok(),
-            &mut warnings,
-        ) {
-            let smtp_url = format!("smtp://{}:{}", cfg.alerts.smtp.host, cfg.alerts.smtp.port);
-            let payload = format!(
-                "From: {}\r\nTo: {}\r\nSubject: [awxops][{severity}] {category} alert\r\n\r\n{message}\r\n",
-                cfg.alerts.smtp.from, cfg.alerts.smtp.to
-            );
-            let mut cmd = Command::new("curl");
-            cmd.args([
-                "--silent",
-                "--show-error",
-                "--ssl-reqd",
-                "--url",
-                &smtp_url,
-                "--mail-from",
-                &cfg.alerts.smtp.from,
-                "--mail-rcpt",
-                &cfg.alerts.smtp.to,
-                "--user",
-                &format!("{}:{pass}", cfg.alerts.smtp.username),
-                "--upload-file",
-                "-",
-            ])
-            .stdin(std::process::Stdio::piped());
-            if let Ok(mut child) = cmd.spawn() {
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(payload.as_bytes());
-                }
-                if child.wait().map(|s| s.success()).unwrap_or(false) {
-                    delivered.push("smtp".to_string());
-                }
-            }
-        }
-    }
-
-    (delivered, warnings)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_monitor_env_and_warn_on_missing_secrets() {
-        let parsed = parse_env_file(
-            "# comment\n\nAWXOPS_TG_TOKEN=\"123:abc\"\nexport AWXOPS_SLACK_WEBHOOK='https://hooks.example/x'\nAWXOPS_SMTP_PASSWORD=secret=with=eq\n",
-        );
-        assert_eq!(parsed.get("AWXOPS_TG_TOKEN").map(String::as_str), Some("123:abc"));
-        assert_eq!(
-            parsed.get("AWXOPS_SLACK_WEBHOOK").map(String::as_str),
-            Some("https://hooks.example/x")
-        );
-        assert_eq!(
-            parsed.get("AWXOPS_SMTP_PASSWORD").map(String::as_str),
-            Some("secret=with=eq")
-        );
-
-        let mut warnings = Vec::new();
-        assert_eq!(
-            resolve_alert_secret("AWXOPS_TG_TOKEN", "telegram", &parsed, |_| None, &mut warnings)
-                .as_deref(),
-            Some("123:abc")
-        );
-        assert!(warnings.is_empty());
-
-        assert_eq!(
-            resolve_alert_secret(
-                "MISSING_VAR",
-                "slack",
-                &parsed,
-                |_| Some("from-shell".to_string()),
-                &mut warnings
-            )
-            .as_deref(),
-            Some("from-shell")
-        );
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains(MONITOR_ENV_FILE));
-
-        warnings.clear();
-        assert_eq!(
-            resolve_alert_secret("MISSING_VAR", "smtp", &parsed, |_| None, &mut warnings),
-            None
-        );
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("missing"));
-    }
 }

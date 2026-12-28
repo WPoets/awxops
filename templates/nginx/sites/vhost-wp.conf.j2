@@ -1,4 +1,4 @@
-{%- if ssl_enabled %}
+{{ guard_http }}{%- if ssl_enabled %}
 server {
     listen 80;
     listen [::]:80;
@@ -48,6 +48,8 @@ server {
 {%- if wp_admin_auth %}
     set $awx_wp_admin_htpasswd "/etc/awxops/htpasswd/{{ site_slug }}";
 {%- endif %}
+
+{{ guard }}
 
     include /etc/nginx/snippets/security-headers.conf;
 
@@ -124,6 +126,8 @@ server {
 {%- if wp_admin_auth %}
     set $awx_wp_admin_htpasswd "/etc/awxops/htpasswd/{{ site_slug }}";
 {%- endif %}
+
+{{ guard }}
 
     include /etc/nginx/snippets/security-headers.conf;
 

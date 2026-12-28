@@ -270,7 +270,8 @@ fn db_optimize(
                  WHERE a.option_name LIKE '\\_transient\\_timeout\\_%' AND CAST(a.option_value AS UNSIGNED) < {now_ts}"
             );
             if run_mariadb_exec(db_name, &sql).is_ok() {
-                expired_transients_cleaned = query_scalar_u64(db_name, "SELECT ROW_COUNT()").unwrap_or(0);
+                expired_transients_cleaned =
+                    query_scalar_u64(db_name, "SELECT ROW_COUNT()").unwrap_or(0);
             }
         }
 
@@ -313,7 +314,11 @@ fn db_optimize(
                 r.domain,
                 r.db_name,
                 r.autoload_bytes / 1024,
-                if r.autoload_warning { " [HIGH >800KB]" } else { "" },
+                if r.autoload_warning {
+                    " [HIGH >800KB]"
+                } else {
+                    ""
+                },
                 r.myisam_tables.len(),
                 r.converted_tables.len()
             ));
@@ -471,7 +476,9 @@ fn parse_slowlog_entries(raw: &str) -> Vec<SlowlogEntry> {
             continue;
         }
         if query_time.is_some() {
-            if let Some(rest) = trimmed.strip_prefix("use ").or_else(|| trimmed.strip_prefix("USE "))
+            if let Some(rest) = trimmed
+                .strip_prefix("use ")
+                .or_else(|| trimmed.strip_prefix("USE "))
             {
                 let db = rest.trim().trim_end_matches(';').trim().trim_matches('`');
                 if !db.is_empty() {
@@ -633,17 +640,19 @@ fn run_mariadb_stdin(args: &[&str], sql: &str) -> Result<String> {
         if !buf.ends_with('\n') {
             buf.push('\n');
         }
-        stdin.write_all(buf.as_bytes()).map_err(|e| {
-            AwxError::ExternalCommandFailed {
+        stdin
+            .write_all(buf.as_bytes())
+            .map_err(|e| AwxError::ExternalCommandFailed {
                 cmd: "mariadb".to_string(),
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
     }
-    let out = child.wait_with_output().map_err(|e| AwxError::ExternalCommandFailed {
-        cmd: "mariadb".to_string(),
-        detail: e.to_string(),
-    })?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| AwxError::ExternalCommandFailed {
+            cmd: "mariadb".to_string(),
+            detail: e.to_string(),
+        })?;
     if !out.status.success() {
         return Err(AwxError::ExternalCommandFailed {
             cmd: "mariadb".to_string(),
@@ -812,7 +821,10 @@ SELECT ID FROM wp_posts WHERE post_author = 42;
         let all = rank_slowlog_patterns(log, None, 10);
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].total_time_secs, 5.0);
-        assert_eq!(all[0].fingerprint, "SELECT ID FROM wp_posts WHERE post_author = ?");
+        assert_eq!(
+            all[0].fingerprint,
+            "SELECT ID FROM wp_posts WHERE post_author = ?"
+        );
         assert_eq!(all[1].count, 2);
         assert_eq!(all[1].total_time_secs, 3.5);
         assert_eq!(all[1].rows_examined_total, 1200);

@@ -14,8 +14,8 @@ pub fn probe_zram_available() -> bool {
     }
     Command::new("modprobe")
         .args(["zram", "num_devices=1"])
-        .status()
-        .map(|s| s.success())
+        .output()
+        .map(|o| o.status.success())
         .unwrap_or(false)
 }
 
@@ -89,7 +89,9 @@ pub fn setup_zram_and_swap(zram_mb: u64, swapfile_mb: u64) -> Result<bool> {
                 detail: "mkswap failed".to_string(),
             });
         }
-        let _ = Command::new("swapon").args(["-p", "10", "/swapfile"]).status();
+        let _ = Command::new("swapon")
+            .args(["-p", "10", "/swapfile"])
+            .status();
         ensure_fstab_line("/swapfile none swap sw,pri=10 0 0")?;
     }
 

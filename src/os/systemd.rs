@@ -53,13 +53,12 @@ pub fn unit_memory_bytes(unit: &str) -> Option<u64> {
 }
 
 pub fn run_systemctl(args: &[&str]) -> Result<()> {
-    let out = Command::new("systemctl")
-        .args(args)
-        .output()
-        .map_err(|e| AwxError::ExternalCommandFailed {
+    let out = Command::new("systemctl").args(args).output().map_err(|e| {
+        AwxError::ExternalCommandFailed {
             cmd: format!("systemctl {}", args.join(" ")),
             detail: e.to_string(),
-        })?;
+        }
+    })?;
     if !out.status.success() {
         return Err(AwxError::ExternalCommandFailed {
             cmd: format!("systemctl {}", args.join(" ")),

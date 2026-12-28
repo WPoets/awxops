@@ -10,7 +10,9 @@ use serde::Serialize;
 use crate::cli::GlobalOpts;
 use crate::db::{SiteRecord, StateDb};
 use crate::error::{Result, AUDIT_PROBLEMS_EXIT_CODE};
-use crate::os::users::{require_root, run_as_user};
+use crate::os::users::{require_root, run_as_user_any_status};
+use crate::security::baseline;
+use crate::site::harden;
 use crate::util::output::{OutputContext, PlanStep};
 use crate::wp::{is_wordpress, require_wordpress};
 
@@ -33,6 +35,19 @@ pub struct WpAuditSiteResult {
     pub core_file_issues: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core_check_error: Option<String>,
+    /// `None` if the check could not run; see `plugin_check_error`
+    pub plugin_checksums_ok: Option<bool>,
+    /// Files of WordPress.org plugins that were changed or added
+    pub plugin_file_issues: Vec<String>,
+    /// Plugins without official checksums, usually because they aren't from WordPress.org
+    pub plugins_not_checked: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_check_error: Option<String>,
+    /// `wp-config.php`, must-use plugins, drop-ins and administrators that differ from the
+    /// accepted state
+    pub changed_since_accepted: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_error: Option<String>,
     pub suspicious_uploads: Vec<String>,
     pub recent_webshell_hits: Vec<String>,
     pub world_writable_paths: Vec<String>,
@@ -40,6 +55,7 @@ pub struct WpAuditSiteResult {
 
 pub fn handle_audit(
     domain: Option<&str>,
+    accept_changes: bool,
     global: &GlobalOpts,
     out: &mut OutputContext,
 ) -> Result<()> {
@@ -60,7 +76,10 @@ pub fn handle_audit(
         Some(d) => vec![require_wordpress(&db, d)?],
         None => db.list_sites()?.into_iter().filter(is_wordpress).collect(),
     };
-    let results: Vec<WpAuditSiteResult> = sites.iter().map(audit_site).collect();
+    let results: Vec<WpAuditSiteResult> = sites
+        .iter()
+        .map(|s| audit_site(s, accept_changes))
+        .collect();
     let failed = results.iter().filter(|r| !r.ok).count();
 
     if global.json {
@@ -96,7 +115,7 @@ fn print_result(site: &SiteRecord, r: &WpAuditSiteResult, out: &OutputContext) {
     if !r.wp_config_mode_ok {
         out.info(match r.wp_config_mode {
             Some(ref mode) => format!(
-                "  wp-config.php has mode {mode}, expected 0600. Fix: sudo awxops secure --fix-perms {}",
+                "  wp-config.php has mode {mode}, which is not what awxops sets. Fix: sudo awxops secure --fix-perms {}",
                 r.domain
             ),
             None => format!("  wp-config.php was not found in {}", site.webroot),
@@ -127,37 +146,88 @@ fn print_result(site: &SiteRecord, r: &WpAuditSiteResult, out: &OutputContext) {
         "WordPress core files that don't match the official release",
         &r.core_file_issues,
     );
+    if let Some(ref e) = r.plugin_check_error {
+        out.info(format!("  Plugin files could not be checked: {e}"));
+    }
+    list(
+        "Plugin files that don't match WordPress.org",
+        &r.plugin_file_issues,
+    );
+    if let Some(ref e) = r.baseline_error {
+        out.info(format!(
+            "  Sensitive files and administrators could not be compared: {e}"
+        ));
+    }
+    list(
+        "Changed since you last accepted them",
+        &r.changed_since_accepted,
+    );
+    if !r.changed_since_accepted.is_empty() {
+        out.info(format!(
+            "    If you made these changes: sudo awxops secure --wp-audit {} --accept-changes",
+            r.domain
+        ));
+    }
     list("PHP files in uploads", &r.suspicious_uploads);
     list(
         "Suspicious code in PHP files changed in the last 24 hours",
         &r.recent_webshell_hits,
     );
     list("Writable by every user", &r.world_writable_paths);
+    if !r.plugins_not_checked.is_empty() {
+        out.info(format!(
+            "  Note: no official checksums for {}",
+            r.plugins_not_checked.join(", ")
+        ));
+    }
     if !r.disallow_file_edit && r.wp_config_mode.is_some() {
         out.info("  Note: the file editor in WP Admin is enabled (DISALLOW_FILE_EDIT is not true)");
     }
 }
 
-fn audit_site(site: &SiteRecord) -> WpAuditSiteResult {
+pub fn audit_site(site: &SiteRecord, accept_changes: bool) -> WpAuditSiteResult {
     let webroot = Path::new(&site.webroot);
     let wp_config = webroot.join("wp-config.php");
     let mode = fs::metadata(&wp_config)
         .ok()
         .map(|m| m.permissions().mode() & 0o777);
+    // PHP of a site with read-only code reads it through a group that Nginx isn't in
+    let expected_mode = if harden::is_readonly(site) {
+        0o640
+    } else {
+        0o600
+    };
     let core = check_core_files(site);
+    let plugins = check_plugin_files(site);
+    let (changed, baseline_error) = match baseline::check(site, accept_changes) {
+        Ok(c) => (c, None),
+        Err(e) => (
+            Vec::new(),
+            Some(e.detail().map_or(e.to_string(), String::from)),
+        ),
+    };
 
     let mut r = WpAuditSiteResult {
         domain: site.domain.clone(),
-        wp_config_mode_ok: mode == Some(0o600),
+        wp_config_mode_ok: mode == Some(expected_mode),
         wp_config_mode: mode.map(|m| format!("{m:04o}")),
         disallow_file_edit: fs::read_to_string(&wp_config)
             .is_ok_and(|text| disallows_file_edit(&text)),
         core_checksums_ok: core.ok,
         core_file_issues: core.issues,
         core_check_error: core.error,
+        plugin_checksums_ok: plugins.ok,
+        plugin_file_issues: plugins.issues,
+        plugins_not_checked: plugins.not_checked,
+        plugin_check_error: plugins.error,
+        changed_since_accepted: changed,
+        baseline_error,
         ..Default::default()
     };
-    scan_uploads_for_php(&webroot.join("wp-content/uploads"), &mut r.suspicious_uploads);
+    scan_uploads_for_php(
+        &webroot.join("wp-content/uploads"),
+        &mut r.suspicious_uploads,
+    );
     // The checksums already cover the core directories, where decoders like gzinflate() are normal
     let skip: &[&str] = if core.ok.is_some() {
         &["wp-admin", "wp-includes"]
@@ -170,6 +240,9 @@ fn audit_site(site: &SiteRecord) -> WpAuditSiteResult {
     r.world_writable_paths.sort();
     r.ok = r.wp_config_mode_ok
         && r.core_checksums_ok == Some(true)
+        && r.plugin_checksums_ok == Some(true)
+        && r.changed_since_accepted.is_empty()
+        && r.baseline_error.is_none()
         && r.suspicious_uploads.is_empty()
         && r.recent_webshell_hits.is_empty()
         && r.world_writable_paths.is_empty();
@@ -183,12 +256,18 @@ struct CoreCheck {
     error: Option<String>,
 }
 
-fn check_core_files(site: &SiteRecord) -> CoreCheck {
+/// Run a WP-CLI checksum command as the site's user. It also fails when files don't match.
+fn verify_checksums(site: &SiteRecord, args: &[&str]) -> Result<std::process::Output> {
     let user = site.linux_user.as_deref().unwrap_or("www-data");
     let tmp_dir = format!("/var/www/{}/tmp", site.domain);
+    let path_flag = format!("--path={}", site.webroot);
+    // WP-CLI also reads wp-cli.yml from the current directory
+    let mut full = vec!["--chdir=/", "wp"];
+    full.extend_from_slice(args);
+    full.push(&path_flag);
     // The site can write to its own temp directory and webroot. A hacked site could plant a
     // checksum cache or WP-CLI config there to pass this check, so WP-CLI must not use them.
-    let res = run_as_user(
+    run_as_user_any_status(
         user,
         &[
             ("HOME", "/nonexistent"),
@@ -198,24 +277,160 @@ fn check_core_files(site: &SiteRecord) -> CoreCheck {
             ("WP_CLI_PACKAGES_DIR", "/nonexistent/packages"),
         ],
         "env",
+        &full,
+    )
+}
+
+fn check_core_files(site: &SiteRecord) -> CoreCheck {
+    let res = verify_checksums(
+        site,
         &[
-            // WP-CLI also reads wp-cli.yml from the current directory
-            "--chdir=/",
-            "wp",
             "core",
             "verify-checksums",
             // Often deleted or edited on purpose, never executed, and Nginx blocks both
             "--exclude=readme.html,license.txt",
-            &format!("--path={}", site.webroot),
         ],
     );
     match res {
-        Ok(o) => parse_core_check(true, &String::from_utf8_lossy(&o.stderr)),
-        Err(e) => {
-            let full = e.to_string();
-            parse_core_check(false, e.detail().filter(|d| !d.is_empty()).unwrap_or(&full))
+        Ok(o) => parse_core_check(o.status.success(), &String::from_utf8_lossy(&o.stderr)),
+        Err(e) => parse_core_check(false, &e.to_string()),
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PluginCheck {
+    ok: Option<bool>,
+    issues: Vec<String>,
+    not_checked: Vec<String>,
+    error: Option<String>,
+}
+
+fn check_plugin_files(site: &SiteRecord) -> PluginCheck {
+    let res = verify_checksums(
+        site,
+        &["plugin", "verify-checksums", "--all", "--format=csv"],
+    );
+    match res {
+        Ok(o) => parse_plugin_check(
+            &String::from_utf8_lossy(&o.stdout),
+            &String::from_utf8_lossy(&o.stderr),
+        ),
+        Err(e) => PluginCheck {
+            error: Some(e.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+/// Messages of `wp plugin verify-checksums`: a CSV of files on stdout, plugins it could not check
+/// as warnings on stderr.
+fn parse_plugin_check(stdout: &str, stderr: &str) -> PluginCheck {
+    let issues: Vec<String> = stdout
+        .lines()
+        .skip_while(|l| !l.starts_with("plugin_name,file,message"))
+        .skip(1)
+        .filter_map(|l| {
+            let mut f = l.splitn(3, ',');
+            let (plugin, file, message) = (f.next()?, f.next()?, f.next()?);
+            Some(format!(
+                "wp-content/plugins/{plugin}/{} ({})",
+                file.trim_matches('"'),
+                message.trim_matches('"').to_lowercase()
+            ))
+        })
+        .collect();
+    let not_checked: Vec<String> = stderr
+        .lines()
+        .filter_map(|l| l.split_once("of plugin ")?.1.split_once(','))
+        .map(|(name, _)| name.trim().to_string())
+        .collect();
+    // `Success: Verified 3 of 3 plugins` or `Error: Only verified 2 of 3 plugins (1 failed)`
+    let finished = |t: &str| {
+        t.lines()
+            .any(|l| l.contains("erified ") && l.contains(" plugins"))
+    };
+    if !issues.is_empty() {
+        return PluginCheck {
+            ok: Some(false),
+            issues,
+            not_checked,
+            error: None,
+        };
+    }
+    // Plugins that WordPress.org doesn't know are a 404; anything else is a failed download
+    let unknown = stderr.matches("(HTTP code 404)").count();
+    if not_checked.len() > unknown {
+        return PluginCheck {
+            error: Some("the checksums could not be downloaded".to_string()),
+            not_checked,
+            ..Default::default()
+        };
+    }
+    if finished(stdout) || finished(stderr) || stderr.contains("No plugins") {
+        return PluginCheck {
+            ok: Some(true),
+            not_checked,
+            ..Default::default()
+        };
+    }
+    PluginCheck {
+        error: Some(
+            stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("Error:"))
+                .unwrap_or("WP-CLI failed without a message")
+                .trim_start_matches("Error:")
+                .trim()
+                .to_string(),
+        ),
+        ..Default::default()
+    }
+}
+
+/// One line per kind of problem, for alerts. `None` if the site is clean.
+pub fn summarize(r: &WpAuditSiteResult) -> Option<String> {
+    if r.ok {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !r.wp_config_mode_ok {
+        parts.push("wp-config.php has unexpected permissions".to_string());
+    }
+    for (what, items) in [
+        ("changed core files", &r.core_file_issues),
+        ("changed plugin files", &r.plugin_file_issues),
+        (
+            "changes to sensitive files or administrators",
+            &r.changed_since_accepted,
+        ),
+        ("PHP files in uploads", &r.suspicious_uploads),
+        ("suspicious new code", &r.recent_webshell_hits),
+        ("world-writable paths", &r.world_writable_paths),
+    ] {
+        if let Some(first) = items.first() {
+            parts.push(format!("{what}: {} (e.g. {first})", items.len()));
         }
     }
+    for e in [
+        &r.core_check_error,
+        &r.plugin_check_error,
+        &r.baseline_error,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        parts.push(format!("a check could not run: {e}"));
+    }
+    if parts.is_empty() {
+        parts.push("core or plugin checksums do not match".to_string());
+    }
+    Some(format!(
+        "Audit of {} found problems: {}. Details: awxops secure --wp-audit {}",
+        r.domain,
+        parts.join("; "),
+        r.domain
+    ))
 }
 
 /// Read the messages of `wp core verify-checksums`. It also fails when it can't download the
@@ -343,8 +558,11 @@ fn scan_webroot(dir: &Path, webroot: &Path, skip_code_scan: &[&str], r: &mut WpA
 
 fn is_recent(meta: &fs::Metadata) -> bool {
     // A time in the future (`Err`) is suspicious too, so it counts as recent
-    meta.modified()
-        .is_ok_and(|m| SystemTime::now().duration_since(m).map_or(true, |d| d < RECENT))
+    meta.modified().is_ok_and(|m| {
+        SystemTime::now()
+            .duration_since(m)
+            .map_or(true, |d| d < RECENT)
+    })
 }
 
 /// Whether the code runs text as PHP that it first decoded or took from the request.
@@ -353,9 +571,8 @@ fn looks_like_webshell(code: &str) -> bool {
     let code = code.to_ascii_lowercase();
     let found = call_args(&code, "eval").any(|arg| {
         is_hidden_input(arg)
-            || first_variable(arg).is_some_and(|var| {
-                assigned_values(&code, var).any(is_hidden_input)
-            })
+            || first_variable(arg)
+                .is_some_and(|var| assigned_values(&code, var).any(is_hidden_input))
     });
     found
 }
@@ -415,6 +632,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plugin_checksum_messages_are_read() {
+        let changed = parse_plugin_check(
+            "plugin_name,file,message\nclassic-editor,classic-editor.php,\"Checksum does not match\"\n",
+            "Warning: Couldn't fetch response from https://downloads.wordpress.org/plugin-checksums/priv/1.0.json (HTTP code 404).\n\
+             Warning: Could not retrieve the checksums for version 1.0 of plugin priv, skipping.\n\
+             Error: Only verified 4 of 7 plugins (1 failed, 2 skipped).",
+        );
+        assert_eq!(changed.ok, Some(false));
+        assert_eq!(
+            changed.issues,
+            ["wp-content/plugins/classic-editor/classic-editor.php (checksum does not match)"]
+        );
+        assert_eq!(changed.not_checked, ["priv"]);
+
+        let clean = parse_plugin_check("Success: Verified 3 of 3 plugins.", "");
+        assert_eq!(clean.ok, Some(true));
+        let offline = parse_plugin_check(
+            "",
+            "Warning: Could not retrieve the checksums for version 1.0 of plugin a, skipping.\n\
+             Error: No plugins verified (1 skipped).",
+        );
+        assert!(offline.ok.is_none() && offline.error.is_some());
+        assert!(parse_plugin_check("", "Error: x").error.is_some());
+    }
+
+    #[test]
     fn core_check_separates_changes_from_failures() {
         assert_eq!(parse_core_check(true, "").ok, Some(true));
 
@@ -471,7 +714,9 @@ mod tests {
         assert!(!disallows_file_edit(
             "define('DISALLOW_FILE_EDIT', false);\ndefine('WP_CACHE', true);"
         ));
-        assert!(!disallows_file_edit("// define('DISALLOW_FILE_EDIT', true);"));
+        assert!(!disallows_file_edit(
+            "// define('DISALLOW_FILE_EDIT', true);"
+        ));
     }
 
     #[test]
@@ -483,10 +728,18 @@ mod tests {
         fs::create_dir(root.join("wp-includes")).unwrap();
         let shell = "<?php eval(base64_decode('eA=='));";
         fs::write(uploads.join("index.php"), "<?php\n// Silence is golden.\n").unwrap();
-        fs::write(uploads.join("plugin/index.php"), "<?php // x\neval($_GET[1]);").unwrap();
+        fs::write(
+            uploads.join("plugin/index.php"),
+            "<?php // x\neval($_GET[1]);",
+        )
+        .unwrap();
         fs::write(uploads.join("a.PHTML"), "x").unwrap();
         fs::write(root.join("wp-includes/core.php"), shell).unwrap();
-        fs::write(root.join("bad.php"), [shell.as_bytes(), b"\xff\xfe"].concat()).unwrap();
+        fs::write(
+            root.join("bad.php"),
+            [shell.as_bytes(), b"\xff\xfe"].concat(),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(root, uploads.join("loop")).unwrap();
 
         let mut found = Vec::new();
@@ -498,9 +751,18 @@ mod tests {
         let mut r = WpAuditSiteResult::default();
         scan_webroot(root, root, &["wp-admin", "wp-includes"], &mut r);
         r.recent_webshell_hits.sort();
-        assert_eq!(r.recent_webshell_hits.len(), 2, "{:?}", r.recent_webshell_hits);
+        assert_eq!(
+            r.recent_webshell_hits.len(),
+            2,
+            "{:?}",
+            r.recent_webshell_hits
+        );
         assert!(r.recent_webshell_hits[0].ends_with("bad.php"));
         assert!(r.recent_webshell_hits[1].ends_with("uploads/plugin/index.php"));
-        assert!(r.world_writable_paths.is_empty(), "{:?}", r.world_writable_paths);
+        assert!(
+            r.world_writable_paths.is_empty(),
+            "{:?}",
+            r.world_writable_paths
+        );
     }
 }

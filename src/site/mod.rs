@@ -1,3 +1,4 @@
+pub mod harden;
 mod wordops;
 
 use std::fs::{self, OpenOptions};
@@ -20,16 +21,19 @@ use crate::config::profile::{compute_profile, detect_hardware, ProfileName, Scal
 use crate::config::{AwxConfig, WpCollection, CONFIG_PATH};
 use crate::db::{NewSite, SiteRecord, StateDb};
 use crate::error::{AwxError, Result};
+use crate::os::redis::{self, flush_site as flush_redis_db};
 use crate::os::release::detect_nginx_capabilities;
 use crate::os::systemd::{daemon_reload, disable_now, enable_now, is_active, reload};
 use crate::os::users::{
     enforce_webroot_permissions, ensure_site_tmp_permissions, ensure_site_user,
     give_nginx_htpasswd_access, remove_site_user, require_root, run_as_user,
 };
+use crate::security::policy::SiteSecurity;
 use crate::stack::acme::{issue_certificate, purge_certificate};
 use crate::stack::db_tools::run_mariadb_admin_sql;
 use crate::stack::{
-    fail2ban_configs, rebalance_php_pools_into_tx, stage_nginx_shared_configs, FAIL2BAN_JAIL_CONF,
+    ensure_nginx_shared_configs, fail2ban_configs, rebalance_php_pools_into_tx,
+    stage_nginx_shared_configs, FAIL2BAN_JAIL_CONF,
 };
 use crate::templates::{render_site_vhost, WpPurgeMuPluginTemplate};
 use crate::util::output::OutputContext;
@@ -48,6 +52,21 @@ pub struct SiteCreateOutput {
 }
 
 pub fn handle_site(args: SiteArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    // Each of these reads the list of sites, then changes files that depend on all of them
+    let changes_sites = matches!(
+        args.command,
+        SiteSubcommand::Create(_)
+            | SiteSubcommand::Update(_)
+            | SiteSubcommand::Delete(_)
+            | SiteSubcommand::Enable(_)
+            | SiteSubcommand::Disable(_)
+            | SiteSubcommand::Clone(_)
+    );
+    let _lock = if changes_sites && !global.dry_run && require_root().is_ok() {
+        Some(crate::util::lock::config()?)
+    } else {
+        None
+    };
     match args.command {
         SiteSubcommand::Create(flags) => site_create(flags, global, out),
         SiteSubcommand::Update(flags) => site_update(flags, global, out),
@@ -197,8 +216,7 @@ fn resolve_wp_credentials(
 ) -> Result<(String, String)> {
     let saved_user = cfg.wordpress.default_user.trim().to_string();
     let saved_email = cfg.wordpress.default_email.trim().to_string();
-    let interactive =
-        !global.json && !global.yes && !global.dry_run && io::stdin().is_terminal();
+    let interactive = !global.json && !global.yes && !global.dry_run && io::stdin().is_terminal();
 
     let mut prompted_user = false;
     let user = if let Some(ref u) = flags.user {
@@ -293,6 +311,28 @@ fn resolve_wp_credentials(
     }
 
     Ok((user, email))
+}
+
+/// Apply the security flags and return whether the site sends HSTS once it has a certificate.
+fn apply_security_flags(
+    flags: &SiteMutateFlags,
+    hsts: bool,
+    security: &mut SiteSecurity,
+    isolated: bool,
+) -> Result<bool> {
+    security.apply_flags(&flags.security, isolated)?;
+    match flags.hsts.as_deref() {
+        None => return Ok(hsts),
+        Some("on") => security.hsts_subdomains = false,
+        Some("subdomains") => security.hsts_subdomains = true,
+        Some("off") => return Ok(false),
+        Some(other) => {
+            return Err(AwxError::InvalidArgs(format!(
+                "Invalid --hsts '{other}'; expected on|off|subdomains"
+            )));
+        }
+    }
+    Ok(true)
 }
 
 fn reject_per_site_cache_storage(flags: &SiteMutateFlags) -> Result<()> {
@@ -433,6 +473,15 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         (None, None)
     };
 
+    let isolated = needs_php && pool_mode == "isolated";
+    let mut security = flags
+        .base_security
+        .clone()
+        .unwrap_or_else(|| SiteSecurity::for_new_site(&cfg.security, is_wp, isolated));
+    // Clones and migrations copy a finished site
+    security.allow_install = is_wp && flags.vhostonly && flags.base_security.is_none();
+    let hsts_enabled = apply_security_flags(&flags, cfg.security.hsts, &mut security, isolated)?;
+
     let slug = domain_to_slug(&flags.domain);
     let linux_user = if needs_php {
         if pool_mode == "isolated" {
@@ -490,12 +539,13 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         ssl_client: None,
         dns_provider: None,
         ssl_expires_at: None,
-        hsts_enabled: flags.hsts,
+        hsts_enabled,
         xmlrpc_enabled: flags.xmlrpc.as_deref() == Some("on"),
         wp_admin_auth: false,
         is_enabled: true,
         proxy_target: flags.proxy.clone(),
         alias_target: flags.alias.clone(),
+        security,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -506,21 +556,7 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     all_sites_for_budget.push(new_site.clone());
 
     let mut tx = ConfigTransaction::default_new();
-    if is_wp && !Path::new(crate::stack::AWXOPS_LOG_FORMAT_CONF).exists() {
-        tx.write_file(
-            crate::stack::AWXOPS_LOG_FORMAT_CONF,
-            crate::stack::AWXOPS_LOG_FORMAT_CONTENT,
-            0o644,
-        );
-    }
-    if cache_type == "wprocket" && !Path::new(crate::stack::WPROCKET_COMMON_CONF).exists() {
-        use askama::Template;
-        tx.write_file(
-            crate::stack::WPROCKET_COMMON_CONF,
-            crate::templates::WpRocketConfTemplate.render()?,
-            0o644,
-        );
-    }
+    ensure_nginx_shared_configs(&mut tx, &cfg)?;
     tx.write_file(
         format!("/etc/nginx/sites-available/{}", flags.domain),
         vhost_http,
@@ -532,13 +568,8 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     );
     tx.add_validator(ValidationTarget::Nginx);
     tx.add_reload("nginx.service", false);
-    let pool_plan = rebalance_php_pools_into_tx(
-        &mut tx,
-        &all_sites_for_budget,
-        &computed,
-        &cfg,
-        flags.force,
-    )?;
+    let pool_plan =
+        rebalance_php_pools_into_tx(&mut tx, &all_sites_for_budget, &computed, &cfg, flags.force)?;
 
     if global.dry_run {
         let mut steps = tx.dry_run_steps();
@@ -634,11 +665,16 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         is_enabled: true,
         proxy_target: new_site.proxy_target.clone(),
         alias_target: new_site.alias_target.clone(),
+        security: new_site.security.clone(),
     })?;
 
     tx.commit()?;
     pool_plan.apply(&db)?;
-    if let Some((_, max_c)) = pool_plan.isolated.iter().find(|(d, _)| d == &inserted.domain) {
+    if let Some((_, max_c)) = pool_plan
+        .isolated
+        .iter()
+        .find(|(d, _)| d == &inserted.domain)
+    {
         inserted.pm_max_children = Some(*max_c as i64);
     }
 
@@ -833,6 +869,10 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         }
     }
 
+    // 7. Security settings that change files, once everything is installed
+    harden::apply_server_wide(&db, &cfg, computed.redis_maxmemory_mb, out)?;
+    harden::apply(&inserted, &cfg)?;
+
     // Reload fail2ban so log globs pick up the new site's logs (03 §7.3)
     if Path::new("/etc/fail2ban").exists() {
         let _ = Command::new("fail2ban-client").arg("reload").output();
@@ -901,9 +941,10 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     if flags.woo {
         site.woo_profile = true;
     }
-    if flags.hsts {
-        site.hsts_enabled = true;
-    }
+    site.hsts_enabled = {
+        let isolated = site.pool_mode == "isolated" && site.php_version.is_some();
+        apply_security_flags(&flags, site.hsts_enabled, &mut site.security, isolated)?
+    };
     if let Some(ref x) = flags.xmlrpc {
         site.xmlrpc_enabled = x == "on";
     }
@@ -953,17 +994,14 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         }
     }
 
+    if !global.dry_run {
+        harden::close_installer(&mut site);
+    }
+
     let caps = detect_nginx_capabilities();
     let vhost = render_site_vhost(&site, caps.http2_modern, caps.has_quic)?;
     let mut tx = ConfigTransaction::default_new();
-    if site.cache_type == "wprocket" && !Path::new(crate::stack::WPROCKET_COMMON_CONF).exists() {
-        use askama::Template;
-        tx.write_file(
-            crate::stack::WPROCKET_COMMON_CONF,
-            crate::templates::WpRocketConfTemplate.render()?,
-            0o644,
-        );
-    }
+    ensure_nginx_shared_configs(&mut tx, &cfg)?;
     tx.write_file(
         format!("/etc/nginx/sites-available/{}", site.domain),
         vhost,
@@ -989,8 +1027,7 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
             }),
         ),
     );
-    let pool_plan =
-        rebalance_php_pools_into_tx(&mut tx, &all_sites, &computed, &cfg, flags.force)?;
+    let pool_plan = rebalance_php_pools_into_tx(&mut tx, &all_sites, &computed, &cfg, flags.force)?;
 
     if global.dry_run {
         let mut steps = tx.dry_run_steps();
@@ -1014,6 +1051,8 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     tx.commit()?;
     db.update_site(&site)?;
     pool_plan.apply(&db)?;
+    harden::apply_server_wide(&db, &cfg, computed.redis_maxmemory_mb, out)?;
+    harden::apply(&site, &cfg)?;
 
     let is_wp = matches!(site.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain");
     if is_wp && flags.letsencrypt.is_some() {
@@ -1160,37 +1199,21 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
 
     let skip_prompt = flags.no_prompt || global.yes;
     let is_tty = !global.json && io::stdin().is_terminal();
-    let confirmed = check_delete_confirmation(
-        &site,
-        remove_files,
-        remove_db,
-        skip_prompt,
-        is_tty,
-        || {
+    let confirmed =
+        check_delete_confirmation(&site, remove_files, remove_db, skip_prompt, is_tty, || {
             let mut line = String::new();
             io::stdin()
                 .read_line(&mut line)
                 .map_err(|e| AwxError::Runtime(format!("Failed reading stdin: {e}")))?;
             Ok(line)
-        },
-    )?;
+        })?;
     if !confirmed {
         out.info(format!("Aborted deleting site {}.", site.domain));
         return Ok(());
     }
 
     // Flush site's own Redis database before releasing its index
-    if let Some(rdb) = site.redis_db {
-        let _ = Command::new("redis-cli")
-            .args([
-                "-s",
-                "/run/redis/redis-server.sock",
-                "-n",
-                &rdb.to_string(),
-                "FLUSHDB",
-            ])
-            .output();
-    }
+    flush_redis_db(&site);
 
     let _ = disable_now(&format!("awxops-purge@{}.path", site.domain));
     tx.commit()?;
@@ -1208,6 +1231,7 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
         let _ = fs::remove_dir_all(format!("/var/www/{}", site.domain));
     }
 
+    harden::remove(&site);
     if site.pool_mode == "isolated" {
         if let Some(ref user) = site.linux_user {
             if user != "www-data" {
@@ -1242,6 +1266,8 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
     pool_plan
         .apply(&db)
         .map_err(|e| annotate_post_delete_rebalance_err(&site.domain, e))?;
+
+    harden::apply_server_wide(&db, &cfg, computed.redis_maxmemory_mb, out)?;
 
     if Path::new("/etc/fail2ban").exists() {
         let _ = Command::new("fail2ban-client").arg("reload").output();
@@ -1304,6 +1330,10 @@ fn site_info(domain: &str, global: &GlobalOpts, out: &mut OutputContext) -> Resu
             "SSL:          {} ({})",
             site.ssl_enabled,
             site.ssl_provider.as_deref().unwrap_or("-")
+        ));
+        out.info(format!(
+            "Security:     {}",
+            site.security.summary().join(", ")
         ));
     }
     Ok(())
@@ -1430,15 +1460,20 @@ fn install_purge_worker(domain: &str, webroot: &str, user: &str) -> Result<()> {
     let _ = Command::new("chown")
         .args([&format!("{user}:{user}"), &queue_file])
         .status();
-    let _ = daemon_reload();
-    let _ = enable_now(&format!("awxops-purge@{domain}.path"));
+    let _ = enable_purge_worker(domain);
     Ok(())
+}
+
+pub fn enable_purge_worker(domain: &str) -> Result<()> {
+    daemon_reload()?;
+    enable_now(&format!("awxops-purge@{domain}.path"))
 }
 
 /// `site create` flags that reproduce `src`, or an error for types that can't be cloned safely.
 fn clone_flags(src: &SiteRecord, target: &str) -> Result<SiteMutateFlags> {
     let mut flags = SiteMutateFlags {
         domain: target.to_string(),
+        base_security: Some(src.security.clone()),
         pool: Some(src.pool_mode.clone()),
         pm: Some(src.pm_mode.clone()),
         woo: src.woo_profile,
@@ -1498,12 +1533,7 @@ fn replace_host(text: &str, prefix: &str, from: &str, new_prefix: &str, to: &str
 
 /// Point URLs, paths and Redis indexes in a copied `wp-config.php` at the clone.
 /// Database constants are set separately with `wp config set`.
-fn rewrite_cloned_wp_config(
-    text: &str,
-    src: &str,
-    dst: &str,
-    redis: Option<(i64, i64)>,
-) -> String {
+fn rewrite_cloned_wp_config(text: &str, src: &str, dst: &str, redis: Option<(i64, i64)>) -> String {
     let mut out = text.to_string();
     for (prefix, new_prefix) in [
         ("://www.", "://"),
@@ -1524,10 +1554,15 @@ fn rewrite_cloned_wp_config(
 }
 
 /// Write the clone's `wp-config.php` with its own database, Redis index and paths.
-fn write_cloned_wp_config(src: &SiteRecord, dst: &SiteRecord, wp: &SiteWp, user: &str) -> Result<()> {
+fn write_cloned_wp_config(
+    src: &SiteRecord,
+    dst: &SiteRecord,
+    wp: &SiteWp,
+    user: &str,
+) -> Result<()> {
     let original = fs::read_to_string(Path::new(&src.webroot).join("wp-config.php"))?;
     let text = rewrite_cloned_wp_config(
-        &original,
+        &harden::with_redis_of(dst, &original),
         &src.domain,
         &dst.domain,
         src.redis_db.zip(dst.redis_db),
@@ -1567,7 +1602,15 @@ fn install_copied_wp_config(
         .status();
     let file_flag = format!("--config-file={staged}");
     let set_raw = |name: &str, value: &str| {
-        wp.run(&["config", "set", name, value, "--type=constant", "--raw", &file_flag])
+        wp.run(&[
+            "config",
+            "set",
+            name,
+            value,
+            "--type=constant",
+            "--raw",
+            &file_flag,
+        ])
     };
     // Evaluates the file, so this also catches configs that set DB_NAME in another way
     let current_db = || wp.run(&["config", "get", "DB_NAME", "--type=constant", &file_flag]);
@@ -1623,7 +1666,11 @@ fn install_copied_wp_config(
     };
     let edited = edit();
     let _ = fs::remove_file(&staged);
-    atomic_write_file(&Path::new(&dst.webroot).join("wp-config.php"), &edited?, 0o600)
+    atomic_write_file(
+        &Path::new(&dst.webroot).join("wp-config.php"),
+        &edited?,
+        0o600,
+    )
 }
 
 /// Run `from | to`, failing if either side fails. The names are used in error messages.
@@ -1778,6 +1825,8 @@ fn site_clone(args: SiteCloneArgs, global: &GlobalOpts, out: &mut OutputContext)
         return Err(e);
     }
 
+    harden::apply(&dst, &AwxConfig::load_default_path()?)?;
+
     if args.staging {
         atomic_write_file(
             Path::new(&format!(
@@ -1863,21 +1912,12 @@ pub fn handle_clean(args: CleanArgs, global: &GlobalOpts, out: &mut OutputContex
         if let Some(ref d) = args.domain {
             let db = StateDb::open_default()?;
             let site = db.get_site_required(d)?;
-            if let Some(rdb) = site.redis_db {
-                let _ = Command::new("redis-cli")
-                    .args([
-                        "-s",
-                        "/run/redis/redis-server.sock",
-                        "-n",
-                        &rdb.to_string(),
-                        "FLUSHDB",
-                    ])
-                    .output();
-            }
+            flush_redis_db(&site);
         } else {
-            let _ = Command::new("redis-cli")
-                .args(["-s", "/run/redis/redis-server.sock", "FLUSHALL"])
-                .output();
+            let _ = redis::cli(redis::SHARED_SOCKET, &["FLUSHALL"]);
+            for site in StateDb::open_default()?.list_sites()? {
+                flush_redis_db(&site);
+            }
         }
     }
 
@@ -2078,10 +2118,7 @@ fn cache_key_matches_domain(key: &str, domain: &str) -> bool {
     if after_method.is_empty() {
         return false;
     }
-    let host = after_method
-        .split(['/', '?', ':'])
-        .next()
-        .unwrap_or("");
+    let host = after_method.split(['/', '?', ':']).next().unwrap_or("");
     if host.is_empty() {
         return false;
     }
@@ -2237,13 +2274,24 @@ pub fn handle_cron(args: CronArgs, global: &GlobalOpts, out: &mut OutputContext)
 }
 
 pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
-    if !global.dry_run {
+    let _lock = if global.dry_run {
+        None
+    } else {
         require_root()?;
-    }
+        Some(crate::util::lock::config()?)
+    };
     let cfg = AwxConfig::load_default_path()?;
     let timezone = crate::os::timezone::validate_timezone(&cfg.general.timezone)?;
     let db = StateDb::open_default()?;
-    let sites = db.list_sites()?;
+    let mut sites = db.list_sites()?;
+    if !global.dry_run {
+        for s in &mut sites {
+            if s.security.allow_install {
+                harden::close_installer(s);
+                db.update_site(s)?;
+            }
+        }
+    }
     let caps = detect_nginx_capabilities();
     let hw = detect_hardware(ProfileName::parse(&global.profile)?);
     let computed = compute_profile(
@@ -2298,8 +2346,16 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
         out.print_dry_run(&steps);
         return Ok(());
     }
+    // The services of a server set up by an older awxops, before config relies on them
+    crate::stack::refresh_system_files(out)?;
     tx.commit()?;
     pool_plan.apply(&db)?;
+    harden::apply_server_wide(&db, &cfg, computed.redis_maxmemory_mb, out)?;
+    for s in &sites {
+        if let Err(e) = harden::apply(s, &cfg) {
+            out.warn(format!("{}: security settings not applied: {e}", s.domain));
+        }
+    }
     crate::os::timezone::apply_timezone(&timezone)?;
     give_nginx_htpasswd_access()?;
     if manages_fail2ban && is_active("fail2ban.service") {
@@ -2751,6 +2807,20 @@ pub fn apply_collection_to_site(
     opts: &CollectionApplyOpts,
     out: &mut OutputContext,
 ) -> Result<()> {
+    crate::security::baseline::accept_changes_of(site, || {
+        harden::with_code_unlocked(site, || install_collection(site, cfg, col, opts, out))
+    })?;
+    // The collection may name the server-wide Redis socket
+    harden::apply(site, cfg)
+}
+
+fn install_collection(
+    site: &SiteRecord,
+    cfg: &AwxConfig,
+    col: &WpCollection,
+    opts: &CollectionApplyOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
     let user = site.linux_user.as_deref().unwrap_or("www-data");
     let site_base = format!("/var/www/{}", site.domain);
     let tmp_dir = format!("{site_base}/tmp");
@@ -2767,14 +2837,8 @@ pub fn apply_collection_to_site(
     let path_flag = format!("--path={}", site.webroot);
 
     if site.pool_mode == "isolated" && Path::new(&site.webroot).join("wp-config.php").exists() {
-        let _ = ensure_wp_config_constant(
-            user,
-            &env,
-            &path_flag,
-            "WP_TEMP_DIR",
-            &wp_tmp_dir,
-            false,
-        );
+        let _ =
+            ensure_wp_config_constant(user, &env, &path_flag, "WP_TEMP_DIR", &wp_tmp_dir, false);
     }
 
     if col.remove_default_plugins {
@@ -3015,28 +3079,12 @@ fn import_wxr(
     if !stdout.contains("Success: Finished importing") {
         return Err(AwxError::ExternalCommandFailed {
             cmd: format!("wp import {src}"),
-            detail: "Importer stopped before finishing; is this a valid WordPress export (WXR) file?"
-                .to_string(),
+            detail:
+                "Importer stopped before finishing; is this a valid WordPress export (WXR) file?"
+                    .to_string(),
         });
     }
     Ok(ImportFailures::parse(&stdout))
-}
-
-/// Flush the site's own Redis database and WordPress object cache.
-/// Empty the site's own Redis database.
-fn flush_redis_db(site: &SiteRecord) {
-    if let Some(rdb) = site.redis_db {
-        // `.output()` keeps redis-cli's "OK" out of `--json` stdout
-        let _ = Command::new("redis-cli")
-            .args([
-                "-s",
-                "/run/redis/redis-server.sock",
-                "-n",
-                &rdb.to_string(),
-                "FLUSHDB",
-            ])
-            .output();
-    }
 }
 
 fn render_wp_cli_secret_yaml(subcommand: &str, key: &str, value: &str) -> Result<String> {
@@ -3092,12 +3140,7 @@ fn install_and_enable_redis_cache(
     Ok(())
 }
 
-fn flush_site_object_cache(
-    site: &SiteRecord,
-    user: &str,
-    env: &[(&str, &str)],
-    path_flag: &str,
-) {
+fn flush_site_object_cache(site: &SiteRecord, user: &str, env: &[(&str, &str)], path_flag: &str) {
     flush_redis_db(site);
     let _ = run_as_user(user, env, "wp", &["cache", "flush", path_flag]);
 }
@@ -3263,8 +3306,8 @@ fn apply_wp_config_constants(
     env: &[(&str, &str)],
     path_flag: &str,
 ) -> Result<()> {
-    let has_configured = !cfg.wordpress.wp_config.is_empty()
-        || col.is_some_and(|c| !c.wp_config.is_empty());
+    let has_configured =
+        !cfg.wordpress.wp_config.is_empty() || col.is_some_and(|c| !c.wp_config.is_empty());
     if !has_configured {
         return Ok(());
     }
@@ -3293,7 +3336,8 @@ fn apply_wp_config_constants(
         .unwrap_or(false)
     };
 
-    for (name, value, raw) in render_wp_config_entries(&site.domain, site.redis_db, cfg, col, https) {
+    for (name, value, raw) in render_wp_config_entries(&site.domain, site.redis_db, cfg, col, https)
+    {
         ensure_wp_config_constant(user, env, path_flag, &name, &value, raw)?;
     }
     Ok(())
@@ -3398,7 +3442,8 @@ fn update_wp_site_urls(domain: &str, webroot: &str, user: &str, https: bool) {
             "--skip-themes",
         ],
     );
-    let wp_cfg_raw = fs::read_to_string(Path::new(webroot).join("wp-config.php")).unwrap_or_default();
+    let wp_cfg_raw =
+        fs::read_to_string(Path::new(webroot).join("wp-config.php")).unwrap_or_default();
     for const_name in ["SITE_URL", "HOME_URL"] {
         let is_dynamic = wp_cfg_raw
             .lines()
@@ -4031,7 +4076,9 @@ mod tests {
             Some(0)
         );
         assert_eq!(
-            col.wp_config.get("LOG_EXCEPTIONS").and_then(|v| v.as_bool()),
+            col.wp_config
+                .get("LOG_EXCEPTIONS")
+                .and_then(|v| v.as_bool()),
             Some(false)
         );
 
@@ -4040,24 +4087,16 @@ mod tests {
             "WP_MEMORY_LIMIT".to_string(),
             toml::Value::String("256M".to_string()),
         );
-        custom_cfg.wordpress.wp_config.insert(
-            "REDIS_PORT".to_string(),
-            toml::Value::Integer(6379),
-        );
+        custom_cfg
+            .wordpress
+            .wp_config
+            .insert("REDIS_PORT".to_string(), toml::Value::Integer(6379));
         let rendered =
             render_wp_config_entries("awxd.wordpoets.com", Some(3), &custom_cfg, Some(&col), true);
         let expected_dynamic =
             "((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https://' : 'http://') . ($_SERVER['HTTP_HOST'] ?? 'awxd.wordpoets.com')";
-        assert!(rendered.contains(&(
-            "SITE_URL".to_string(),
-            expected_dynamic.to_string(),
-            true
-        )));
-        assert!(rendered.contains(&(
-            "HOME_URL".to_string(),
-            expected_dynamic.to_string(),
-            true
-        )));
+        assert!(rendered.contains(&("SITE_URL".to_string(), expected_dynamic.to_string(), true)));
+        assert!(rendered.contains(&("HOME_URL".to_string(), expected_dynamic.to_string(), true)));
         assert!(rendered.contains(&("LOG_EXCEPTIONS".to_string(), "false".to_string(), true)));
         assert!(rendered.contains(&(
             "CONNECTIONS".to_string(),
@@ -4084,7 +4123,11 @@ mod tests {
         assert!(rendered.contains(&("WP_MEMORY_LIMIT".to_string(), "256M".to_string(), false)));
 
         let tmp = TempDir::new().unwrap();
-        let theme_dir = tmp.path().join("wp-content").join("themes").join("monomyth-fse");
+        let theme_dir = tmp
+            .path()
+            .join("wp-content")
+            .join("themes")
+            .join("monomyth-fse");
         fs::create_dir_all(&theme_dir).unwrap();
         let root_str = tmp.path().to_string_lossy().to_string();
         assert!(is_local_installed_theme(&root_str, "monomyth-fse"));
@@ -4173,7 +4216,10 @@ mod tests {
             "shop.com"
         ));
         assert!(cache_key_matches_domain("httpsGETSHOP.COM/", "shop.com"));
-        assert!(cache_key_matches_domain("httpsGETshop.com:443/", "shop.com"));
+        assert!(cache_key_matches_domain(
+            "httpsGETshop.com:443/",
+            "shop.com"
+        ));
         assert!(!cache_key_matches_domain("httpsGETmyshop.com/", "shop.com"));
         assert!(!cache_key_matches_domain(
             "httpsGETshop.com.evil.com/",
@@ -4237,16 +4283,21 @@ mod tests {
             is_enabled: true,
             proxy_target: None,
             alias_target: None,
+            security: Default::default(),
             created_at: String::new(),
             updated_at: String::new(),
         };
 
         let summary = format_delete_summary(&site, true, true);
-        assert!(summary.iter().any(|s| s.contains("/var/www/victim.com/backups")));
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("/var/www/victim.com/backups")));
         assert!(summary.iter().any(|s| s.contains("Database 'wp_victim'")));
 
         // --yes / --no-prompt skips prompt even without a TTY
-        assert!(check_delete_confirmation(&site, true, true, true, false, || Ok("n".into())).unwrap());
+        assert!(
+            check_delete_confirmation(&site, true, true, true, false, || Ok("n".into())).unwrap()
+        );
 
         // Non-TTY without --yes/--no-prompt returns exit code 2
         let err = check_delete_confirmation(&site, true, true, false, false, || Ok("y".into()))
@@ -4255,14 +4306,18 @@ mod tests {
         assert!(err.to_string().contains("--no-prompt"));
 
         // TTY honors y/yes and aborts on anything else
-        assert!(check_delete_confirmation(&site, true, true, false, true, || Ok("y\n".into())).unwrap());
-        assert!(!check_delete_confirmation(&site, true, true, false, true, || Ok("\n".into())).unwrap());
+        assert!(
+            check_delete_confirmation(&site, true, true, false, true, || Ok("y\n".into())).unwrap()
+        );
+        assert!(
+            !check_delete_confirmation(&site, true, true, false, true, || Ok("\n".into())).unwrap()
+        );
     }
 
     #[test]
     fn test_wp_cli_secret_yaml_quotes_special_chars() {
-        let yaml = render_wp_cli_secret_yaml("core install", "admin_password", "p\"a\\s#s: -1")
-            .unwrap();
+        let yaml =
+            render_wp_cli_secret_yaml("core install", "admin_password", "p\"a\\s#s: -1").unwrap();
         assert!(yaml.starts_with("core install:\n  admin_password: "));
         let val_line = yaml.lines().nth(1).unwrap().trim_start();
         let json_str = val_line.strip_prefix("admin_password: ").unwrap();

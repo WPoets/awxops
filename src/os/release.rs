@@ -101,9 +101,8 @@ pub fn parse_os_release(raw: &str, machine_arch: &str) -> Result<OsRelease> {
 }
 
 pub fn detect_os_release() -> Result<OsRelease> {
-    let raw = fs::read_to_string("/etc/os-release").map_err(|e| {
-        AwxError::PreflightFailed(format!("Cannot read /etc/os-release: {e}"))
-    })?;
+    let raw = fs::read_to_string("/etc/os-release")
+        .map_err(|e| AwxError::PreflightFailed(format!("Cannot read /etc/os-release: {e}")))?;
     parse_os_release(&raw, std::env::consts::ARCH)
 }
 
@@ -155,11 +154,36 @@ mod tests {
     #[test]
     fn test_supported_os_releases() {
         for (raw, arch, exp_codename, exp_arch) in [
-            ("ID=ubuntu\nVERSION_ID=\"22.04\"\nVERSION_CODENAME=jammy\n", "x86_64", "jammy", "amd64"),
-            ("ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n", "aarch64", "noble", "arm64"),
-            ("ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\n", "aarch64", "resolute", "arm64"),
-            ("ID=debian\nVERSION_ID=\"12\"\nVERSION_CODENAME=bookworm\n", "x86_64", "bookworm", "amd64"),
-            ("ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n", "aarch64", "trixie", "arm64"),
+            (
+                "ID=ubuntu\nVERSION_ID=\"22.04\"\nVERSION_CODENAME=jammy\n",
+                "x86_64",
+                "jammy",
+                "amd64",
+            ),
+            (
+                "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+                "aarch64",
+                "noble",
+                "arm64",
+            ),
+            (
+                "ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\n",
+                "aarch64",
+                "resolute",
+                "arm64",
+            ),
+            (
+                "ID=debian\nVERSION_ID=\"12\"\nVERSION_CODENAME=bookworm\n",
+                "x86_64",
+                "bookworm",
+                "amd64",
+            ),
+            (
+                "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n",
+                "aarch64",
+                "trixie",
+                "arm64",
+            ),
         ] {
             let os = parse_os_release(raw, arch).unwrap();
             assert_eq!(os.codename, exp_codename);
@@ -175,7 +199,8 @@ mod tests {
 
     #[test]
     fn test_nginx_v_parsing() {
-        let legacy = "nginx version: nginx/1.24.0 (Ubuntu)\nconfigure arguments: --with-http_v2_module";
+        let legacy =
+            "nginx version: nginx/1.24.0 (Ubuntu)\nconfigure arguments: --with-http_v2_module";
         let caps = parse_nginx_v_output(legacy);
         assert!(!caps.http2_modern);
         assert!(!caps.has_quic);

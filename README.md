@@ -108,6 +108,7 @@ sudo awxops stack tune --profile=auto --apply
 sudo awxops clean --all
 sudo awxops db optimize example.com --convert-innodb --clean-transients
 sudo awxops secure --ssh
+sudo awxops secure --wp-audit
 sudo awxops self-update
 awxops monitor status --json
 ```
@@ -157,7 +158,7 @@ Read in order. Each doc answers one question.
 | 05 | [Security & monitoring](docs/05-SECURITY-MONITORING.md) | How is the server protected and watched? Firewall, rate limits, isolation layers, the `<10 MB` monitor daemon, alerts. |
 | 06 | [Scaling, MariaDB, Redis](docs/06-SCALING-MARIADB-REDIS.md) | How do settings change from 1 GB to 16 GB+? Scaling formulas and tier table, `awxops db` commands, Redis practices. |
 | 07 | [Webinoly & ARM64](docs/07-ARM64-WEBINOLY-REVIEW.md) | What do we take from Webinoly, and what changes on `aarch64`? |
-| 08 | [Off-site backups](docs/08-BACKUPS.md) | How do backups stay cheap and restorable? Engine, bucket and key setup, retention, cost, restore and verification. *Specified, not implemented.* |
+| 08 | [Off-site backups](docs/08-BACKUPS.md) | How do backups stay cheap and restorable? Engine, bucket and key setup, retention, cost, restore and verification. *Backblaze B2 works; Amazon S3 archives are still planned.* |
 
 ### Which doc wins when they disagree
 
@@ -177,7 +178,7 @@ Some facts appear in more than one doc. Each fact has one owner:
 Settled on 2026-12-15. The docs already reflect these.
 
 - **Redis is mandatory.** There is no `--no-redis` flag and no `[redis] enabled` key.
-- **Redis is shared, with one Redis database per site.** No Redis users or passwords. Caches stay apart, but this isn't a security boundary: a compromised site can read other sites' cache.
+- **Redis is shared, with one Redis database per site.** No Redis users or passwords. Caches stay apart, but this isn't a security boundary: a compromised site can read other sites' cache. Reviewed and kept in v0.2.0 (#42); `--redis-isolation=on` gives a single site its own instance (06 §3.1).
 - **Fail2Ban handles brute-force blocking.** "No Python" applies to `awxops` itself, not to everything on the server.
 - **The scaling formulas in 06 are the source of truth.** The tier tables are their output, and a golden test fails if doc and code disagree.
 - **The 1 GB PHP worker budget is 7.** Peak is ~782 MB, so the peak target is under 790 MB.
@@ -195,12 +196,19 @@ Settled on 2026-12-17:
 - **ACME is native, with acme.sh as a fallback.** `awxops` issues HTTP-01 and Cloudflare DNS-01 certificates itself. Only a wildcard request for another DNS provider (`--dns=dns_*`) installs `acme.sh`, pinned and checksummed, with awxops still owning renewals (02 §4.7).
 - **Shared Nginx files stay shared.** `common/*.conf` and the security-headers snippet read per-site values (PHP socket, HSTS, `Alt-Svc`) from variables the vhost sets (03 §2.5).
 
-Settled on 2026-12-26 (specified, not implemented yet):
+Settled on 2026-12-26 (the independent copy and Amazon S3 archives aren't implemented yet; see the table in 08):
 
 - **Off-site backups use restic and Backblaze B2 for initial uploads**, with one bucket and one repository per server, and optional Amazon S3 archives (08 §2).
 - **Versioning, limited keys, S3 Object Lock and an independent copy protect backups from a hacked server.** The production server cannot access the independent copy or decrypt S3 archives (08 §3).
 - **Each site has its own backup frequency and retention of 180–365 days.** From day 30, backups can move to S3 Glacier Instant Retrieval, and from day 90 to Deep Archive, when moving saves money (08 §4).
 - **A backup counts only once it has been test-restored.** Checks run weekly, every active site is test-restored monthly, and full server recovery is tested quarterly (08 §7).
+
+Settled on 2026-12-28 (v0.2.0):
+
+- **New sites start hardened; existing sites don't change until you ask.** Older sites only log what the request filter would block. Every setting can be changed per site (04 §2.2).
+- **PHP can't change a new site's code.** Plugins are installed and updated with `awxops`, not in WP Admin. `--readonly-code=off` brings the dashboard's buttons back (05 §1).
+- **Vulnerability checks use wpvulnerability.net**, which gets plugin and theme slugs and the WordPress version (05 §2.3).
+- **Forwarded logs go through the system's `rsyslog`**, over TLS only (05 §2.6).
 
 ## Out of scope (v1)
 

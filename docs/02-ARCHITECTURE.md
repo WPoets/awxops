@@ -50,44 +50,54 @@ awxops/
 ├── templates/                  # Embedded Askama templates
 │   ├── nginx/
 │   │   ├── nginx.conf.j2
-│   │   ├── conf.d/             # 00-default-server.conf (catch-all + QUIC reuseport), 01-cloudflare-realip.conf
-│   │   ├── snippets/           # security-headers.conf (included inside server/location blocks)
-│   │   ├── common/             # wpcommon-php.conf, wpfc.conf, wp-security.conf, locations.conf
+│   │   ├── conf.d/             # 00-default-server.conf (catch-all + QUIC reuseport), Cloudflare ranges, 02-awxops-security.conf
+│   │   ├── snippets/           # security-headers.conf, security-headers-base.conf (included inside server/location blocks)
+│   │   ├── common/             # wpcommon-php.conf, wpfc.conf, wp-security.conf, request-guard.conf, locations.conf
 │   │   └── sites/              # vhost-wp.conf, vhost-php.conf, vhost-html.conf, vhost-proxy.conf
 │   ├── php/
 │   │   ├── php.ini.j2
 │   │   ├── php-fpm.conf.j2
 │   │   └── pool.conf.j2
 │   ├── wordpress/
-│   │   └── awxops-purge.php.j2 # mu-plugin that queues changed URLs for purging
+│   │   ├── awxops-purge.php.j2    # mu-plugin that queues changed URLs for purging
+│   │   └── awxops-security.php.j2 # mu-plugin for the account rules (05 §1, layer 4)
 │   ├── fail2ban/
 │   │   ├── awxops.conf.j2      # jails
+│   │   ├── awxops-waf.conf.j2
 │   │   └── awxops-wplogin.conf.j2
 │   ├── ssh/
 │   │   └── 00-awxops.conf.j2
 │   ├── mariadb/
 │   │   └── 99-awxops.cnf.j2
 │   ├── redis/
-│   │   └── redis.conf.j2
+│   │   ├── redis.conf.j2
+│   │   └── site.conf.j2        # one site's own instance
+│   ├── rsyslog/
+│   │   └── 90-awxops-forward.conf.j2
 │   ├── logrotate/
-│   │   └── awxops.j2
+│   │   ├── awxops.j2
+│   │   └── awxops-waf.j2
 │   ├── sysctl/
 │   │   └── 99-awxops.conf.j2
 │   ├── tmpfiles/
 │   │   └── awxops-thp.conf.j2
 │   └── systemd/
-│       ├── awxops-backup.service.j2    # planned (08)
-│       ├── awxops-backup.timer.j2      # planned (08)
+│       ├── awxops-backup.service.j2
+│       ├── awxops-backup.timer.j2
+│       ├── awxops-daily.service.j2
+│       ├── awxops-daily.timer.j2
+│       ├── awxops-egress.service.j2
 │       ├── awxops-monitor.service.j2
 │       ├── awxops-purge@.path.j2
 │       ├── awxops-purge@.service.j2
+│       ├── awxops-redis@.service.j2
 │       ├── awxops-ssl-renew.service.j2
 │       ├── awxops-ssl-renew.timer.j2
 │       ├── awxops-wpcron.service.j2
 │       ├── awxops-wpcron.timer.j2
 │       ├── awxops-zram.service.j2
 │       ├── mariadb-awxops.conf.j2      # drop-in: MALLOC_ARENA_MAX
-│       ├── php-fpm-awxops.conf.j2      # drop-in: MALLOC_ARENA_MAX, OOMScoreAdjust
+│       ├── php-fpm-awxops.conf.j2      # drop-in: MALLOC_ARENA_MAX, OOMScoreAdjust, sandbox
 │       └── var-cache-nginx\x2dtmpfs.mount.j2
 └── src/
     ├── main.rs                 # Entrypoint, root check, `wo` symlink + `-le` argv normalizer
@@ -109,11 +119,13 @@ awxops/
     │   └── import.rs
     ├── config/                 # Global config (`/etc/awxops/config.toml`) & RAM profiler
     ├── db/                     # SQLite state store (`/var/lib/awxops/awxops.db`) & migrations
-    ├── os/                     # APT wrapper, systemd service manager, user/group, swap/zram, firewall
+    ├── backup/                 # Off-site backups (08): policies, B2 checks, restic, restore, recovery
+    ├── ops/                    # Local backups, updates, the nightly job
+    ├── os/                     # APT wrapper, systemd service manager, user/group, swap/zram, firewall, outgoing filter, Cloudflare ranges
     ├── stack/                  # Installers & tuners for Nginx, PHP-FPM, MariaDB, Redis, WP-CLI, ACME
     ├── site/                   # Site lifecycle engine (create, update, delete, ssl, wp-cli setup)
     ├── templates/              # Askama template structs & rendering helpers
-    ├── security/               # SSH hardening, fail2ban/nftables, WP checksums & permissions audit
+    ├── security/               # SSH hardening, fail2ban/nftables, per-site policy, WP audit, vulnerability lookup, log forwarding
     ├── monitor/                # Lightweight telemetry collector, OOM watchdog, alerting webhooks
     └── util/                   # Atomic file writer + rollback guard, password generator, JSON output
 ```
@@ -170,7 +182,8 @@ MariaDB and Redis have no config syntax check. Their changes skip step 3, restar
   - Site webroot `/var/www/<domain>/htdocs` is owned by `awx_<slug>:awx_<slug>` (`2750` dirs, `0640` files; `wp-config.php` `0600` owned by `awx_<slug>`).
   - `www-data` is a member of each site's private group, so Nginx can read whatever PHP, WP Admin or WP-CLI creates there. Setgid on `www-data`-owned directories is not enough: WordPress `chmod`s every directory it creates, and Linux drops setgid when the caller isn't in the directory's group. Site users are not in each other's groups.
   - Nginx (`www-data`) can read static assets via the site's group (`rx`), while PHP executes strictly as `awx_<slug>` via `/run/php/php<ver>-fpm-<slug>.sock` (`0660`, `awx_<slug>:www-data`).
-  - Cross-site lateral compromise (a hacked plugin on Site A reading Site B's `wp-config.php` DB password) is blocked at the OS UID level. The one exception is Redis: all sites share one instance, so a compromised site can read other sites' cached objects (see 06 §3.6).
+  - Cross-site lateral compromise (a hacked plugin on Site A reading Site B's `wp-config.php` DB password) is blocked at the OS UID level. The one exception is Redis: all sites share one instance, so a compromised site can read other sites' cached objects, unless a site has its own (`--redis-isolation`, off by default; 06 §3.1).
+  - With `--readonly-code`, code belongs to a second user, `awc_<slug>`, and PHP can only read it (05 §1, layer 3).
   - Every WP-CLI call `awxops` makes (install, plugin setup, cron, checksums) runs as `awx_<slug>` via `runuser`. `awxops` never passes `--allow-root`.
   - All pools of one PHP version share one PHP-FPM master and one OPcache. `opcache.validate_permission = 1` stops a pool from running cached scripts it couldn't read itself, and a blocked `opcache.restrict_api` stops any site from listing or resetting the cache ([03](03-CONFIGS-1GB.md) §3.1).
 - **Shared Micro-Pool Mode (`--pool=shared`)**:
@@ -243,36 +256,52 @@ renew_before_days = 30          # fallback when the CA offers no ARI renewal win
 [ssl.cloudflare]                # native DNS-01 for --dns=dns_cf
 api_token_env = "AWXOPS_CF_TOKEN"   # scoped token: Zone.DNS edit on the site's zone only
 
-[backup]                        # B2 and S3 backups (08); planned, not read by the code yet
+[security]                      # what new sites start with; change a site with `site update`
+waf = "block"                   # block | log | off
+hide_users = true
+require_2fa = true              # administrators and editors
+admin_alerts = true
+readonly_code = true
+redis_isolation = false         # true: own Redis instance per site
+hsts = true                     # sites with a certificate; without subdomains
+csp = "report"                  # report | enforce | off
+egress_filter = true
+auto_update = []                # any of "core", "plugins", "themes"
+# The rest is for the whole server
+egress_allow = []               # "address" or "address:port" that filtered sites may reach anyway
+scheduled_audit = true          # nightly WordPress audit
+vulnerability_check = true      # nightly lookup on wpvulnerability.net
+daily_digest = false            # daily summary through the alert channels
+
+[security.log_forward]          # set by `awxops secure --log-forward`
+target = ""                     # host:port
+ca_file = ""
+cert_file = ""
+key_file = ""
+
+[backup]                        # off-site backups (08)
 enabled = false                 # set to true by `awxops backup init`
-bucket = ""                     # Backblaze B2 bucket for initial uploads
-archive_enabled = false         # set by `awxops backup archive enable`
-archive_bucket = ""             # Amazon S3 archive bucket
-region = ""                     # AWS region of the archive bucket
+bucket = ""                     # Backblaze B2 bucket
 frequency = "1d"                # 2h | 4h | 6h | 12h | 1d | 7d | 15d | 30d
 retention_days = 180            # 180–365, total age from backup creation
-archive_storage = "deep-archive" # deep-archive | glacier-ir | none
 keep_all_backups = false        # true keeps every successful backup until retention expires
 db_interval_hours = 0           # additional DB backups; 0 = default (WooCommerce every 6 hours)
-keep_all = "2d"
-keep_daily = "30d"
-keep_weekly = "90d"
-s3_after_days = 30              # first migration cost check
-deep_archive_after_days = 90
-min_migration_savings_percent = 10
-wordpress_mode = "minimal"      # minimal | full; minimal reinstalls verified WordPress software on restore
 include = []                    # paths to back up despite general exclusions, or outside default directories
 exclude = []                    # added to the built-in exclusions
-binlog_shipping = false         # optional encrypted MariaDB binary logs every 15 minutes
 limit_upload_kib = 0            # KiB/s; 0 = unlimited
 max_age_hours = 0               # 0 = derive alert threshold from each site's frequency
 heartbeat_url_env = "AWXOPS_BACKUP_HEARTBEAT_URL"
+# Planned with S3 archives and minimal WordPress backups; not read yet:
+# archive_enabled, archive_bucket, region, archive_storage, s3_after_days, deep_archive_after_days,
+# min_migration_savings_percent, wordpress_mode, binlog_shipping
 
 [monitor]
 enabled = true
 interval_secs = 15
 ram_warn_percent = 82
 ram_critical_percent = 92
+swap_warn_percent = 60          # for more than 60 s
+load_warn_per_core = 4.0        # 5-minute load average per CPU core
 disk_warn_percent = 85
 ssl_warn_days = 14
 auto_relief_php_reload = false  # opt-in: reload PHP-FPM when RAM is critical
@@ -293,7 +322,7 @@ url = ""                        # Slack-compatible, Discord or custom JSON endpo
 enabled = false
 webhook_url_env = "AWXOPS_SLACK_WEBHOOK"
 
-[alerts.teams]                  # Microsoft Teams Workflows webhook (05 §2.4.1); planned
+[alerts.teams]                  # Microsoft Teams Workflows webhook (05 §2.4.1)
 enabled = false
 webhook_url_env = "AWXOPS_TEAMS_WEBHOOK"
 critical_mentions = []          # UPNs or Microsoft Entra object IDs of people to tag on critical alerts
@@ -314,7 +343,7 @@ permalink_structure = "/%postname%/"
 default_collection = ""         # opt-in; empty means `site create` does not apply a collection
 ```
 
-Per-site backup overrides for `frequency`, `retention_days`, `archive_storage`, `keep_all_backups` and `wordpress_mode` are set with `awxops backup policy`. They are stored in SQLite and the encrypted B2 policy catalog (08 §4).
+Per-site backup overrides for `frequency`, `retention_days` and `keep_all_backups` are set with `awxops backup policy` and stored in SQLite, which is part of every server backup (08 §4).
 
 ### 4.6 Supported Releases
 
@@ -382,5 +411,6 @@ Because `awxops` will primarily be built by a coding agent, the implementation m
    - **Nginx Rule Tests** (E2E): `/wp-config.php`, `/wp-content/uploads/x.php` and `/.env` return `403`; a tracking-only query string (`?utm_source=x`) gets `HIT`; a static asset carries the security headers and exactly one `Cache-Control`.
    - **Purge Tests** (E2E): editing a post through WP-CLI makes its next request a `MISS`, while another site's cached pages stay `HIT`.
    - **Upgrade Test**: a Debian 12 server with two sites is `dist-upgrade`d to Debian 13; after `awxops maintenance --sync-repos`, `awxops sync` and `awxops stack tune --profile=auto --apply`, both sites still pass the cache and header checks.
+   - **Security and Backup Tests** (E2E, run as root on a throwaway server): `tests/e2e/nginx-rules.sh <domain>` (blocked and allowed requests), `tests/e2e/site-hardening.sh` (read-only code, Redis and network isolation, accounts) and `tests/e2e/backups.sh` (off-site backup, restore, failures and recovery against a local folder).
    - **Off-site Backup Tests**: the list in [08 §8](08-BACKUPS.md), against real throwaway B2 and S3 buckets.
    - **Rollback Tests**: a deliberately broken template fails validation, exits `4`, and leaves every live file byte-for-byte unchanged.

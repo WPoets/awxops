@@ -2,7 +2,7 @@
 
 All notable changes to `awxops` are documented in this file.
 
-## [v0.2.0] - Unreleased
+## [v0.2.0] - 2026-12-28
 
 **After upgrading, run `sudo awxops sync` once.** It adds the new Nginx rules, Fail2Ban jail, timers and PHP-FPM limits. Your existing sites keep working as before: they get rate limits, a report-only Content Security Policy and more blocked files, and the request filter only logs. [Turn on the rest per site](https://github.com/WPoets/awxops/blob/main/docs/USAGE.md#37-security-hardening--monitoring).
 

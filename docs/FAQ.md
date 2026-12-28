@@ -1,6 +1,6 @@
 # Frequently Asked Questions
 
-Questions that came up while setting up and running real servers with `awxops`. Answers are for v0.2.0. Replace `example.com` with your own domain. The full guide is in [USAGE.md](USAGE.md).
+Questions that came up while setting up and running real servers with `awxops`. Answers are for v0.2.1. Replace `example.com` with your own domain. The full guide is in [USAGE.md](USAGE.md).
 
 - [Installing and updating awxops](#installing-and-updating-awxops)
 - [Stack, PHP and MariaDB versions](#stack-php-and-mariadb-versions)
@@ -297,7 +297,7 @@ New sites can't connect to private addresses, so that a hacked site can't attack
 
 ### Can I back up to S3?
 
-Not to Amazon S3 yet, and `--dest=s3` refuses to run. Since v0.2.0, encrypted off-site backups go to Backblaze B2: see [Off-site backups](USAGE.md#off-site-backups-backblaze-b2). They are new and haven't been tested against a real bucket yet, so also keep the backups you have.
+Not to Amazon S3, and `--dest=s3` refuses to run. Since v0.2.0, encrypted off-site backups go to Backblaze B2: see [Off-site backups](USAGE.md#off-site-backups-backblaze-b2). They are new and haven't been tested against a real bucket yet, so also keep the backups you have.
 
 `sudo awxops backup create example.com` saves an archive on the server itself, in `/var/www/example.com/backups`. `backup restore` puts back both files and database from it.
 

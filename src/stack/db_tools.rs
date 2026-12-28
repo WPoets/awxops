@@ -754,7 +754,7 @@ fn find_missing_wp_indexes(
     missing
 }
 
-fn detect_wp_table_prefix(webroot: &Path) -> Option<String> {
+pub fn detect_wp_table_prefix(webroot: &Path) -> Option<String> {
     let wp_cfg = fs::read_to_string(webroot.join("wp-config.php")).ok()?;
     for line in wp_cfg.lines() {
         let l = line.trim();

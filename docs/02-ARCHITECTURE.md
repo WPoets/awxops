@@ -84,6 +84,8 @@ awxops/
 │   └── systemd/
 │       ├── awxops-backup.service.j2
 │       ├── awxops-backup.timer.j2
+│       ├── awxops-copy.service.j2
+│       ├── awxops-copy.timer.j2
 │       ├── awxops-daily.service.j2
 │       ├── awxops-daily.timer.j2
 │       ├── awxops-egress.service.j2
@@ -291,7 +293,7 @@ exclude = []                    # added to the built-in exclusions
 limit_upload_kib = 0            # KiB/s; 0 = unlimited
 max_age_hours = 0               # 0 = derive alert threshold from each site's frequency
 heartbeat_url_env = "AWXOPS_BACKUP_HEARTBEAT_URL"
-# Planned with S3 archives and minimal WordPress backups; not read yet:
+# Postponed with S3 archives and minimal WordPress backups; not read:
 # archive_enabled, archive_bucket, region, archive_storage, s3_after_days, deep_archive_after_days,
 # min_migration_savings_percent, wordpress_mode, binlog_shipping
 

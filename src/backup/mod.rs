@@ -1,6 +1,8 @@
 //! Encrypted off-site backups in Backblaze B2, using restic (docs/08).
 
 mod b2;
+mod contents;
+mod copy;
 pub mod policy;
 mod recover;
 mod restic;
@@ -91,11 +93,21 @@ pub fn handle(
         BackupSubcommand::Verify { domain } => verify(domain.as_deref(), global, out),
         BackupSubcommand::Status => status(global, out),
         BackupSubcommand::Resume { domain } => resume(domain.as_deref(), global, out),
+        BackupSubcommand::Copy(args) => copy::handle(args.command, global, out),
+        BackupSubcommand::ConfirmCopy => confirm_copy(global, out),
         BackupSubcommand::Recover {
             bucket,
             site,
             before,
-        } => recover::recover(&bucket, site.as_deref(), before.as_deref(), global, out),
+            from_copy,
+        } => recover::recover(
+            &bucket,
+            from_copy,
+            site.as_deref(),
+            before.as_deref(),
+            global,
+            out,
+        ),
     }
 }
 
@@ -149,14 +161,14 @@ fn ask_secret(name: &str, question: &str) -> Result<String> {
     Ok(line)
 }
 
-fn save_b2_key(id: &str, key: &str) -> Result<()> {
+fn save_b2_key(path: &Path, id: &str, key: &str) -> Result<()> {
     if [id, key].iter().any(|v| v.contains(char::is_whitespace)) {
         return Err(AwxError::InvalidArgs(
             "The B2 key contains spaces".to_string(),
         ));
     }
     atomic_write_file(
-        Path::new(restic::B2_ENV),
+        path,
         format!("B2_ACCOUNT_ID={id}\nB2_ACCOUNT_KEY={key}\n").as_bytes(),
         0o600,
     )
@@ -188,14 +200,14 @@ fn connect(bucket: &str) -> Result<()> {
     }
     let id = ask_secret("B2_ACCOUNT_ID", "B2 key ID")?;
     let key = ask_secret("B2_ACCOUNT_KEY", "B2 application key")?;
-    let problems = b2::check(bucket, &id, &key)?;
+    let problems = b2::check(bucket, &id, &key)?.problems;
     if !problems.is_empty() {
         return Err(AwxError::PreflightFailed(format!(
             "The B2 bucket or key is not safe for backups: {}. See `awxops backup b2-template`",
             problems.join("; ")
         )));
     }
-    save_b2_key(&id, &key)
+    save_b2_key(Path::new(restic::B2_ENV), &id, &key)
 }
 
 fn init(bucket: &str, kit: &Path, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
@@ -265,6 +277,7 @@ fn init(bucket: &str, kit: &Path, global: &GlobalOpts, out: &mut OutputContext) 
     };
     o.db.set_meta("backup_kit", &kit.display().to_string())?;
     o.db.delete_meta("backup_kit_confirmed")?;
+    o.db.delete_meta("backup_copy_confirmed")?;
     enable_now(TIMER)?;
     out.info("Taking the first backup...");
     let failed = o.back_up_everything(false, out);
@@ -342,6 +355,26 @@ fn confirm_kit(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     Ok(())
 }
 
+/// The server can't see the copy: whoever takes it over must not learn where that is.
+fn confirm_copy(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+    if plan(
+        global,
+        out,
+        &["note that another machine copies these backups"],
+    ) {
+        return Ok(());
+    }
+    let o = Offsite::open()?;
+    o.mark("backup_copy_confirmed", Utc::now())?;
+    answer(
+        global,
+        out,
+        "Noted. From now on, the machine that makes the copy reports problems with it.",
+        serde_json::json!({ "confirmed": true }),
+    );
+    Ok(())
+}
+
 /// How one backup run ended.
 struct Outcome {
     id: String,
@@ -399,6 +432,7 @@ impl Offsite {
             let mut added = 0;
             let mut unmodified = None;
             let mut incomplete = false;
+            let media = contents::media(site);
             // The database first: a file that arrives in between is then only an extra file
             if let Some(ref name) = site.db_name {
                 let saved = self.save_database(site, name, &tags)?;
@@ -423,6 +457,7 @@ impl Offsite {
                     added += saved.summary.data_added_packed;
                     unmodified = Some(saved.summary.files_unmodified);
                     incomplete = saved.incomplete;
+                    self.note_contents(site, &key, &saved.summary.snapshot_id, media);
                 }
             }
             if incomplete {
@@ -439,6 +474,50 @@ impl Offsite {
             self.watch_for_losses(site, &key, kind, size, unmodified)?;
             Ok((size, added))
         })
+    }
+
+    /// Remember what a backup does not hold, or not reliably.
+    fn note_contents(
+        &self,
+        site: &SiteRecord,
+        key: &str,
+        snapshot: &str,
+        media: Result<Vec<String>>,
+    ) {
+        let found = media.and_then(|m| contents::check(site, &self.repo, snapshot, m));
+        let mut notes = contents::unsafe_tables(site);
+        let left_out = format!("backup_left_out:{key}");
+        match found {
+            Ok(c) => {
+                if let Some(why) = c.left_out {
+                    if self.is_due(&left_out, 30, Utc::now()) {
+                        self.alert("critical", &format!("{}: {why}", site.domain));
+                        let _ = self.mark(&left_out, Utc::now());
+                    }
+                    notes.push(why);
+                } else {
+                    let _ = self.db.delete_meta(&left_out);
+                }
+                notes.extend(c.gone);
+            }
+            Err(e) => notes.push(format!(
+                "could not check that every media file is in the backup: {}",
+                full_message(&e)
+            )),
+        }
+        let _ = self.db.set_meta(
+            &format!("backup_notes:{key}"),
+            &serde_json::to_string(&notes).unwrap_or_default(),
+        );
+    }
+
+    fn notes(&self, key: &str) -> Vec<String> {
+        self.db
+            .get_meta(&format!("backup_notes:{key}"))
+            .ok()
+            .flatten()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
     }
 
     fn save_database(&self, site: &SiteRecord, name: &str, tags: &[String]) -> Result<Saved> {
@@ -566,7 +645,10 @@ impl Offsite {
                 Path::new("/"),
                 &paths,
                 // The keys of the backup itself
-                &["/etc/awxops/secrets/backup-*".to_string()],
+                &[
+                    "/etc/awxops/secrets/backup-*".to_string(),
+                    copy::DIR.to_string(),
+                ],
                 &with_part,
             );
             let _ = fs::remove_dir_all(stage);
@@ -649,11 +731,18 @@ impl Offsite {
                 Some(e) => failed.push(format!("{}: {e}", site.domain)),
                 None => {
                     out.info(format!("{}: backed up as {}", site.domain, o.id));
+                    self.show_notes(&site, out);
                     let _ = self.schedule_after(&site, now, now);
                 }
             }
         }
         failed
+    }
+
+    fn show_notes(&self, site: &SiteRecord, out: &mut OutputContext) {
+        for n in self.notes(&site_key(site)) {
+            out.warn(format!("{}: {n}", site.domain));
+        }
     }
 
     /// Plan the next scheduled run, unless one is planned already.
@@ -716,26 +805,29 @@ impl Offsite {
         Ok(group_runs(&self.repo.snapshots()?))
     }
 
-    fn check_bucket(&self) -> Result<()> {
-        if restic::is_local(&self.cfg.backup.bucket) {
-            return Ok(());
+    /// Pause all deleting if the bucket, the key or this server's clock can't be trusted.
+    fn check_bucket(&self, now: DateTime<Utc>) -> Result<()> {
+        let mut real = None;
+        if !restic::is_local(&self.cfg.backup.bucket) {
+            let (id, key) = restic::read_b2_key()?;
+            let c = b2::check(&self.cfg.backup.bucket, &id, &key)?;
+            real = c.time;
+            if !c.problems.is_empty() {
+                self.pause(
+                    SERVER,
+                    &format!("The backup bucket changed: {}", c.problems.join("; ")),
+                )?;
+            }
         }
-        let (id, key) = restic::read_b2_key()?;
-        let problems = b2::check(&self.cfg.backup.bucket, &id, &key)?;
-        if problems.is_empty() {
-            return Ok(());
+        match wrong_clock(self.marked("backup_maintenance"), real, now) {
+            Some(why) => self.pause(SERVER, &why),
+            None => Ok(()),
         }
-        self.pause(
-            SERVER,
-            &format!("The backup bucket changed: {}", problems.join("; ")),
-        )
     }
 
     /// Delete expired backups and check the repository.
     fn maintain(&self, now: DateTime<Utc>) -> Result<()> {
-        if self.marked("backup_maintenance").is_some_and(|t| t > now) {
-            self.pause(SERVER, "The server's clock went backwards")?;
-        }
+        self.check_bucket(now)?;
         if self
             .db
             .get_meta(&format!("backup_paused:{SERVER}"))?
@@ -767,8 +859,7 @@ impl Offsite {
             self.repo.forget(&gone)?;
             self.repo.prune()?;
         }
-        let part = format!("{}/52", (now.iso_week().week() - 1) % 52 + 1);
-        if let Err(e) = self.repo.check(Some(&part)) {
+        if let Err(e) = self.repo.check(Some(&weekly_part(now))) {
             self.pause(
                 SERVER,
                 &format!(
@@ -816,22 +907,59 @@ impl Offsite {
     }
 
     fn parts(&self, run: &Run) -> Result<Parts> {
-        let all = self.repo.snapshots()?;
-        let part = |name: &str| {
-            all.iter()
-                .find(|s| run.snapshots.contains(&s.id) && s.tag("part") == Some(name))
-                .cloned()
-        };
-        Ok(Parts {
-            db: part("db"),
-            files: part("files"),
-        })
+        parts_of(&self.repo, run)
     }
+}
+
+fn parts_of(repo: &Repo, run: &Run) -> Result<Parts> {
+    let all = repo.snapshots()?;
+    let part = |name: &str| {
+        all.iter()
+            .find(|s| run.snapshots.contains(&s.id) && s.tag("part") == Some(name))
+            .cloned()
+    };
+    Ok(Parts {
+        db: part("db"),
+        files: part("files"),
+    })
+}
+
+/// The part of the repository whose data is read this week. A year covers all of it.
+fn weekly_part(now: DateTime<Utc>) -> String {
+    format!("{}/52", (now.iso_week().week() - 1) % 52 + 1)
+}
+
+/// Deleting old backups by a wrong clock could delete good ones. `last` is the time of the
+/// previous run, and `real` the time according to somebody else.
+fn wrong_clock(
+    last: Option<DateTime<Utc>>,
+    real: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if last.is_some_and(|t| t > now) {
+        return Some("the clock went backwards".to_string());
+    }
+    let off = (now - real?).num_minutes();
+    (off.abs() > 60).then(|| {
+        format!(
+            "the clock is {} minutes {} Backblaze's",
+            off.abs(),
+            if off > 0 { "ahead of" } else { "behind" }
+        )
+    })
 }
 
 struct Parts {
     db: Option<Snapshot>,
     files: Option<Snapshot>,
+}
+
+impl Parts {
+    /// Disk space for the files, and for `copies` of the database.
+    fn bytes(&self, copies: i64) -> i64 {
+        let size = |s: &Option<Snapshot>| s.as_ref().map_or(0, |s| s.summary.total_bytes_processed);
+        size(&self.files) + size(&self.db) * copies
+    }
 }
 
 /// The dump's path in its snapshot. The slug can differ after a site was created again.
@@ -914,6 +1042,7 @@ fn create(
             let outcome = o.back_up_site(&site, "full", protect);
             if outcome.error.is_none() {
                 out.info(format!("{d}: backed up as {}", outcome.id));
+                o.show_notes(&site, out);
             }
             outcome
                 .error
@@ -967,7 +1096,7 @@ fn run(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     o.repo.unlock_stale()?;
 
     if o.is_due("backup_bucket_check", 1, now) {
-        match o.check_bucket() {
+        match o.check_bucket(now) {
             Ok(()) => o.mark("backup_bucket_check", now)?,
             Err(e) => failed.push(format!("bucket check: {}", full_message(&e))),
         }
@@ -1180,9 +1309,18 @@ fn list(domain: Option<&str>, global: &GlobalOpts, out: &mut OutputContext) -> R
         .into_iter()
         .filter(|r| domain.is_none_or(|d| d == r.domain))
         .collect();
+    print_runs(&runs, None, global, out);
+    Ok(())
+}
+
+fn print_runs(runs: &[Run], domain: Option<&str>, global: &GlobalOpts, out: &mut OutputContext) {
+    let runs: Vec<&Run> = runs
+        .iter()
+        .filter(|r| domain.is_none_or(|d| d == r.domain))
+        .collect();
     if global.json {
         out.print_json_ok(&runs);
-        return Ok(());
+        return;
     }
     for r in &runs {
         let name = if r.kind == SERVER {
@@ -1208,6 +1346,40 @@ fn list(domain: Option<&str>, global: &GlobalOpts, out: &mut OutputContext) -> R
     if runs.is_empty() {
         out.info("No off-site backups.");
     }
+}
+
+/// Put a backup in an empty folder, without running anything in it.
+fn restore_to_folder(
+    repo: &Repo,
+    run: &Run,
+    parts: &Parts,
+    target: &Path,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
+    if target.exists() && fs::read_dir(target)?.next().is_some() {
+        return Err(AwxError::PreflightFailed(format!(
+            "{} is not empty",
+            target.display()
+        )));
+    }
+    fs::create_dir_all(target)?;
+    fs::set_permissions(target, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    need_space(target, parts.bytes(1))?;
+    if let Some(ref f) = parts.files {
+        repo.restore(&f.id, target, &[])?;
+        warn_removed(&restore::remove_unsafe_entries(target)?, out);
+    }
+    if let Some(ref d) = parts.db {
+        let path = format!("/db/{}.sql", d.tag("site").unwrap_or_default());
+        repo.dump_to(&d.id, &path, &target.join("db.sql"))?;
+    }
+    answer(
+        global,
+        out,
+        &format!("Backup {} is in {}", run.id, target.display()),
+        serde_json::json!({ "run": run.id, "target": target }),
+    );
     Ok(())
 }
 
@@ -1255,37 +1427,19 @@ fn restore_site(args: RestoreArgs, global: &GlobalOpts, out: &mut OutputContext)
     if want_files && parts.files.is_none() && !(args.db || run.kind == "db") {
         return Err(AwxError::NotFound(format!("{} holds no files", run.id)));
     }
-    let files = parts.files.filter(|_| want_files);
-    let database = parts.db.filter(|_| want_db);
-    let bytes = |s: &Option<Snapshot>| s.as_ref().map_or(0, |s| s.summary.total_bytes_processed);
+    let parts = Parts {
+        files: parts.files.filter(|_| want_files),
+        db: parts.db.filter(|_| want_db),
+    };
 
     if let Some(ref target) = args.target {
-        if target.exists() && fs::read_dir(target)?.next().is_some() {
-            return Err(AwxError::PreflightFailed(format!(
-                "{} is not empty",
-                target.display()
-            )));
-        }
-        fs::create_dir_all(target)?;
-        fs::set_permissions(target, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        need_space(target, bytes(&files) + bytes(&database))?;
-        if let Some(ref f) = files {
-            o.repo.restore(&f.id, target, &[])?;
-            warn_removed(&restore::remove_unsafe_entries(target)?, out);
-        }
-        if let Some(ref d) = database {
-            let path = format!("/db/{}.sql", d.tag("site").unwrap_or_default());
-            o.repo.dump_to(&d.id, &path, &target.join("db.sql"))?;
-        }
-        answer(
-            global,
-            out,
-            &format!("Backup {} is in {}", run.id, target.display()),
-            serde_json::json!({ "run": run.id, "target": target }),
-        );
-        return Ok(());
+        return restore_to_folder(&o.repo, run, &parts, target, global, out);
     }
 
+    let Parts {
+        ref files,
+        db: ref database,
+    } = parts;
     let site = site.ok_or_else(|| {
         AwxError::NotFound(format!(
             "{domain} is not on this server. Create it first, or use --target=<dir> to only get the files"
@@ -1311,13 +1465,13 @@ fn restore_site(args: RestoreArgs, global: &GlobalOpts, out: &mut OutputContext)
     let _lock = crate::util::lock::site_data(&site.slug)?;
     let dir = restore::stage_dir(&site, &run.id)?;
     let staged = (|| {
-        need_space(&dir, bytes(&files) + bytes(&database) * 3)?;
-        if let Some(ref f) = files {
+        need_space(&dir, parts.bytes(3))?;
+        if let Some(f) = files {
             let new = dir.join("new");
             o.repo.restore(&f.id, &new, &[])?;
             warn_removed(&restore::remove_unsafe_entries(&new)?, out);
         }
-        if let Some(ref d) = database {
+        if let Some(d) = database {
             let dump = dir.join("db.sql");
             o.repo.dump_to(&d.id, &dump_path(d, &site), &dump)?;
             restore::test_dump(&dump, crate::wp::is_wordpress(&site))?;
@@ -1454,6 +1608,7 @@ fn status(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
             "next_run": own.and_then(|p| p.next_run_at),
             "last_test_restore": test.map(|r| r.started_at),
             "cleanup_paused": o.db.get_meta(&format!("backup_paused:{key}"))?,
+            "notes": o.notes(&key),
         }));
     }
     let mut warnings = Vec::new();
@@ -1462,8 +1617,10 @@ fn status(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     }
     if restic::is_local(&o.cfg.backup.bucket) {
         warnings.push("The backups are on this server, so they are lost with it.".to_string());
-    } else {
-        warnings.push("There is no independent copy: somebody who takes over this server and the B2 account could destroy every backup.".to_string());
+    }
+    let copy = o.marked("backup_copy_confirmed");
+    if copy.is_none() {
+        warnings.push("There is no independent copy: whoever takes over this server could delete every backup, and after 30 days nobody can get them back. `awxops backup copy b2-template` shows how to set one up on another machine; then run: sudo awxops backup confirm-copy".to_string());
     }
     if let Some(why) = o.db.get_meta(&format!("backup_paused:{SERVER}"))? {
         warnings.push(format!("Old backups are not deleted: {why}"));
@@ -1477,6 +1634,7 @@ fn status(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
             "stored_bytes": stored,
             "estimated_usd_per_month": (cost * 100.0).round() / 100.0,
             "last_maintenance": o.marked("backup_maintenance"),
+            "independent_copy_confirmed": copy,
             "sites": sites,
             "warnings": warnings,
         }));
@@ -1509,6 +1667,15 @@ fn status(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
                 out.info(format!("  {name}: {v}"));
             }
         }
+        for n in s["notes"].as_array().into_iter().flatten() {
+            out.info(format!("  note: {}", n.as_str().unwrap_or_default()));
+        }
+    }
+    if let Some(t) = copy {
+        out.info(format!(
+            "Independent copy: confirmed on {}. The machine that makes it reports problems.",
+            t.format("%Y-%m-%d")
+        ));
     }
     for w in warnings {
         out.warn(w);
@@ -1690,6 +1857,23 @@ mod tests {
         assert_eq!(runs[1].snapshots, ["1", "2", "3"]);
         assert_eq!(newest(&runs, "k", |_| true).unwrap().id, "r1");
         assert!(newest(&runs, "other", |_| true).is_none());
+    }
+
+    #[test]
+    fn wrong_clocks_are_noticed() {
+        let now = parse_time("2026-12-28T12:00:00Z").unwrap();
+        let ago = |m: i64| Some(now - chrono::Duration::minutes(m));
+        assert_eq!(wrong_clock(None, None, now), None);
+        assert_eq!(wrong_clock(ago(60 * 24 * 7), ago(1), now), None);
+        assert!(wrong_clock(ago(-1), None, now)
+            .unwrap()
+            .contains("backwards"));
+        assert!(wrong_clock(ago(5), ago(90), now)
+            .unwrap()
+            .contains("90 minutes ahead"));
+        assert!(wrong_clock(ago(5), ago(-90), now)
+            .unwrap()
+            .contains("90 minutes behind"));
     }
 
     #[test]

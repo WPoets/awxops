@@ -118,7 +118,8 @@ auto_relief_php_reload = false
 
 [alerts]
 # Store secret env vars (AWXOPS_TG_TOKEN, AWXOPS_SLACK_WEBHOOK, AWXOPS_TEAMS_WEBHOOK,
-# AWXOPS_SMTP_PASSWORD, AWXOPS_BACKUP_HEARTBEAT_URL) in /etc/awxops/monitor.env with mode 0600.
+# AWXOPS_SMTP_PASSWORD, AWXOPS_BACKUP_HEARTBEAT_URL,
+# AWXOPS_COPY_HEARTBEAT_URL) in /etc/awxops/monitor.env with mode 0600.
 cooldown_secs = 1800
 
 [alerts.telegram]

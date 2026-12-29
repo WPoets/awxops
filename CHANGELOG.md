@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.2.2] - 2026-12-29
+
+### Fixes
+- **Backblaze keys made with the current `b2` tool work.** `backup init`, `backup copy init` and `backup recover --from-copy` stopped with `This request is not currently supported on API version number 3`. Keys made earlier keep working.
+
 ## [v0.2.1] - 2026-12-28
 
 ### What Changed

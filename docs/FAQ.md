@@ -1,6 +1,6 @@
 # Frequently Asked Questions
 
-Questions that came up while setting up and running real servers with `awxops`. Answers are for v0.2.1. Replace `example.com` with your own domain. The full guide is in [USAGE.md](USAGE.md).
+Questions that came up while setting up and running real servers with `awxops`. Answers are for v0.2.2. Replace `example.com` with your own domain. The full guide is in [USAGE.md](USAGE.md).
 
 - [Installing and updating awxops](#installing-and-updating-awxops)
 - [Stack, PHP and MariaDB versions](#stack-php-and-mariadb-versions)

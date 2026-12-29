@@ -7,7 +7,8 @@ use serde_json::Value;
 
 use crate::error::{AwxError, Result};
 
-const API: &str = "https://api.backblazeb2.com/b2api/v3/b2_authorize_account";
+/// Version 4, because keys made by current `b2` tools don't work with older ones.
+const API: &str = "https://api.backblazeb2.com/b2api/v4/b2_authorize_account";
 const NEEDED: [&str; 4] = ["listBuckets", "listFiles", "readFiles", "writeFiles"];
 /// With any of these, somebody who takes over the server could destroy the backups for good.
 const TOO_POWERFUL: [&str; 9] = [
@@ -24,7 +25,7 @@ const TOO_POWERFUL: [&str; 9] = [
 const HIDDEN_DAYS: i64 = 30;
 
 pub const TEMPLATE: &str = r#"# Backblaze B2 settings for one server's backups. Use a separate bucket and key per server.
-# Apply them with your own Backblaze login and the b2 command line tool (v4), on your computer.
+# Apply them with your own Backblaze login and the b2 command line tool, on your computer.
 # Replace <bucket>. Turn on multi-factor authentication for the account.
 
 b2 account authorize
@@ -43,7 +44,7 @@ b2 key create --bucket <bucket> <bucket>-server listBuckets,listFiles,readFiles,
 pub const COPY_TEMPLATE: &str = r#"# Backblaze B2 settings for an independent copy of a server's backups. The copy is made by another
 # machine that you trust, never by the server itself: whoever takes over the server must not find
 # anything there that can reach the copy.
-# Apply them with the b2 command line tool (v4), on your computer.
+# Apply them with the b2 command line tool, on your computer.
 
 # 1. In the server's Backblaze account: a key that can only read the server's bucket
 b2 account authorize
@@ -146,7 +147,7 @@ fn ask(bucket: &str, key_id: &str, key: &str, writes: bool) -> Result<Checked> {
         if writes {
             let (buckets, _) = send(
                 client
-                    .post(format!("{url}/b2api/v3/b2_list_buckets"))
+                    .post(format!("{url}/b2api/v4/b2_list_buckets"))
                     .header("Authorization", token)
                     .body(
                         serde_json::json!({ "accountId": account, "bucketName": bucket })
@@ -169,10 +170,18 @@ fn ask(bucket: &str, key_id: &str, key: &str, writes: bool) -> Result<Checked> {
 }
 
 fn capabilities(api: &Value) -> Vec<&str> {
-    api["capabilities"]
+    api["allowed"]["capabilities"]
         .as_array()
         .map(|c| c.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default()
+}
+
+/// Whether the key works with `bucket` and no other.
+fn only_bucket(api: &Value, bucket: &str) -> bool {
+    matches!(
+        api["allowed"]["buckets"].as_array().map(Vec::as_slice),
+        Some([b]) if b["name"].as_str() == Some(bucket)
+    )
 }
 
 /// Anything but listing and reading would let a stolen key change the backups.
@@ -197,7 +206,7 @@ fn judge_reader(api: &Value, bucket: &str) -> Vec<String> {
             extra.join(", ")
         ));
     }
-    if api["bucketName"].as_str() != Some(bucket) {
+    if !only_bucket(api, bucket) {
         problems.push(format!("the key is not limited to the bucket {bucket}"));
     }
     problems
@@ -220,7 +229,7 @@ fn judge_key(api: &Value, bucket: &str) -> Vec<String> {
             extra.join(", ")
         ));
     }
-    if api["bucketName"].as_str() != Some(bucket) {
+    if !only_bucket(api, bucket) {
         problems.push(format!("the key is not limited to the bucket {bucket}"));
     }
     problems
@@ -264,14 +273,31 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// `apiInfo.storageApi` as version 4 sends it, for a key limited to `buckets`
+    fn key(buckets: &[&str], capabilities: &[&str]) -> Value {
+        let buckets: Vec<Value> = buckets
+            .iter()
+            .map(|b| json!({"id": "1", "name": b}))
+            .collect();
+        json!({"allowed": {"buckets": buckets, "capabilities": capabilities, "namePrefix": null}})
+    }
+
+    #[test]
+    fn a_key_for_more_than_the_bucket_is_refused() {
+        let master = json!({"allowed": {"buckets": null, "capabilities": NEEDED}});
+        for api in [master, key(&["b", "other"], &NEEDED), key(&[], &NEEDED)] {
+            assert!(judge_key(&api, "b")[0].contains("not limited to the bucket b"));
+        }
+    }
+
     #[test]
     fn only_a_restricted_key_is_accepted() {
-        let good = json!({"bucketName": "b", "capabilities": NEEDED});
+        let good = key(&["b"], &NEEDED);
         assert!(judge_key(&good, "b").is_empty());
         assert_eq!(judge_key(&good, "other").len(), 1);
         for power in TOO_POWERFUL {
             let mut key = good.clone();
-            key["capabilities"]
+            key["allowed"]["capabilities"]
                 .as_array_mut()
                 .unwrap()
                 .push(json!(power));
@@ -282,14 +308,22 @@ mod tests {
 
     #[test]
     fn a_reader_may_only_read() {
-        let good = json!({"bucketName": "b", "capabilities": ["listBuckets", "listFiles", "readFiles", "readBucketEncryption"]});
+        let good = key(
+            &["b"],
+            &[
+                "listBuckets",
+                "listFiles",
+                "readFiles",
+                "readBucketEncryption",
+            ],
+        );
         assert!(judge_reader(&good, "b").is_empty());
         assert_eq!(judge_reader(&good, "other").len(), 1);
-        let server = json!({"bucketName": "b", "capabilities": NEEDED});
+        let server = key(&["b"], &NEEDED);
         assert!(judge_reader(&server, "b")[0].contains("writeFiles"));
         for power in TOO_POWERFUL {
             let mut key = good.clone();
-            key["capabilities"]
+            key["allowed"]["capabilities"]
                 .as_array_mut()
                 .unwrap()
                 .push(json!(power));

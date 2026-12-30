@@ -1,5 +1,5 @@
 pub mod harden;
-mod wordops;
+pub mod wordops;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -895,7 +895,30 @@ fn site_create(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     Ok(())
 }
 
-fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
+/// Give a site from the shared pool a Linux user of its own.
+fn move_to_own_user(site: &SiteRecord, user: &str) -> Result<()> {
+    let base = format!("/var/www/{}", site.domain);
+    enforce_webroot_permissions(Path::new(&site.webroot), user)?;
+    ensure_site_tmp_permissions(Path::new(&base), user)?;
+    if Path::new(&site.webroot).join("wp-config.php").exists() {
+        // PHP can't use the server's /tmp any more
+        let tmp = format!("{base}/tmp/wp");
+        crate::wp::SiteWp::prepare(site)?.run(&[
+            "config",
+            "set",
+            "WP_TEMP_DIR",
+            &tmp,
+            "--type=constant",
+        ])?;
+    }
+    Ok(())
+}
+
+pub fn site_update(
+    flags: SiteMutateFlags,
+    global: &GlobalOpts,
+    out: &mut OutputContext,
+) -> Result<()> {
     check_eol_php_site(&flags)?;
     reject_per_site_cache_storage(&flags)?;
     if flags.with_imports && flags.collection.is_none() {
@@ -936,11 +959,22 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
     if let Some(ref pool) = flags.pool {
         site.pool_mode = pool.clone();
     }
+    // Only a separate pool would still run as the user that all shared sites have
+    let own_user = (flags.pool.as_deref() == Some("isolated")
+        && site.php_version.is_some()
+        && matches!(site.linux_user.as_deref(), None | Some("www-data")))
+    .then(|| site_linux_user(&site.slug));
+    if own_user.is_some() {
+        site.linux_user = own_user.clone();
+    }
     if let Some(ref pm) = flags.pm {
         site.pm_mode = pm.clone();
     }
     if flags.woo {
         site.woo_profile = true;
+    }
+    if let Some(ref base) = flags.base_security {
+        site.security = base.clone();
     }
     site.hsts_enabled = {
         let isolated = site.pool_mode == "isolated" && site.php_version.is_some();
@@ -1032,6 +1066,11 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
 
     if global.dry_run {
         let mut steps = tx.dry_run_steps();
+        if let Some(ref user) = own_user {
+            steps.push(crate::util::output::PlanStep::Run {
+                command: format!("create the Linux user {user} and give it the site's files"),
+            });
+        }
         if let Some(ref spec) = flags.collection {
             steps.push(crate::util::output::PlanStep::Run {
                 command: format!("apply WordPress collection '{spec}' to {}", flags.domain),
@@ -1049,7 +1088,13 @@ fn site_update(flags: SiteMutateFlags, global: &GlobalOpts, out: &mut OutputCont
         return Ok(());
     }
 
+    if let Some(ref user) = own_user {
+        ensure_site_user(user)?;
+    }
     tx.commit()?;
+    if let Some(ref user) = own_user {
+        move_to_own_user(&site, user)?;
+    }
     db.update_site(&site)?;
     pool_plan.apply(&db)?;
     harden::apply_server_wide(&db, &cfg, computed.redis_maxmemory_mb, out)?;

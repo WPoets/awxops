@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks read-only code, Redis isolation, outgoing connections and account rules on a real server.
-# Run as root on a THROWAWAY server with awxops installed; it creates and deletes two sites.
+# Run as root on a THROWAWAY server with awxops installed; it creates and deletes four sites.
 #   tests/e2e/site-hardening.sh
 set -u
 site=hard-e2e.test other=soft-e2e.test
@@ -49,7 +49,7 @@ for k in w_root w_plugin w_core w_mu w_config chmod etc; do has "$k" "\"$k\":\"n
 for k in w_upload w_cache r_config; do has "$k" "\"$k\":\"yes\"" "$out"; done
 for k in metadata tools private shared; do has "$k" "\"$k\":\"closed\"" "$out"; done
 for k in http db wporg dns own; do has "$k" "\"$k\":\"open\"" "$out"; done
-no "the other site's user can open this site's Redis" runuser -u awx_soft-e2e_test -- redis-cli -s /run/awxops-redis/$(stat -c %U $root/wp-content/uploads)/redis.sock ping
+no "the other site's user can open this site's Redis" runuser -u awx_soft_e2e_test -- redis-cli -s /run/awxops-redis/$(stat -c %U $root/wp-content/uploads)/redis.sock ping
 no "Nginx can read wp-config.php" runuser -u www-data -- cat $root/wp-config.php
 
 # WordPress still works
@@ -120,7 +120,24 @@ ok "clone" awxops site clone $site clone-e2e.test
 has "clone uses its own Redis" awx_clone "$(grep WP_REDIS_PATH /var/www/clone-e2e.test/htdocs/wp-config.php)"
 has "clone answers" 200 "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: clone-e2e.test' http://127.0.0.1/)"
 
-for s in clone-e2e.test $site $other; do ok "delete $s" awxops site delete $s --no-prompt; done
+# Hardening an older site that shares its Linux user
+awxops site create shared-e2e.test --wp --pool=shared --user=ops_e2e --email=ops@shared-e2e.test --pass="$login_pw" >/dev/null || fail=$((fail + 1))
+awxops site update shared-e2e.test --waf=log --php-allowlist=log --require-2fa=off --hide-users=off >/dev/null
+sroot=/var/www/shared-e2e.test/htdocs
+has "shared sites are named" 'pool=isolated' "$(awxops secure --harden shared-e2e.test --waf=log 2>&1)"
+has "trial only logs" 'waf=log' "$(awxops site info shared-e2e.test)"
+ok "own user" awxops site update shared-e2e.test --pool=isolated
+has "files have the new user" awx_shared_e2e "$(stat -c %U $sroot/wp-config.php)"
+has "PHP runs as the new user" 'user = awx_shared_e2e' "$(cat /etc/php/*/fpm/pool.d/shared_e2e_test.conf)"
+has "site answers with its own user" 200 "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: shared-e2e.test' "http://127.0.0.1/?x=1")"
+ok "harden" awxops secure --harden shared-e2e.test
+has "code is read-only" awc_shared_e2e "$(stat -c %U $sroot/wp-config.php)"
+info=$(awxops site info shared-e2e.test)
+for s in waf=block php-allowlist=block readonly-code=on egress-filter=on require-2fa=on; do has "$s" "$s" "$info"; done
+has "hardened site answers" 200 "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: shared-e2e.test' "http://127.0.0.1/?x=2")"
+has "second run changes nothing" 'nothing to change' "$(awxops secure --harden shared-e2e.test)"
+
+for s in clone-e2e.test shared-e2e.test $site $other; do ok "delete $s" awxops site delete $s --no-prompt; done
 no "users are left behind" sh -c 'getent passwd | grep -q "aw[xc]_.*e2e"'
 no "Redis is left behind" sh -c 'systemctl list-units --all "awxops-redis@*e2e*" --no-legend | grep -q active.*running'
 echo "$((total - fail)) of $total checks passed"

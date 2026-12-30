@@ -239,7 +239,8 @@ fn print_next_steps(migrated: &[MigratedSite], target: &str, out: &OutputContext
         "\nThe sites on {target} are unchanged and still live. For each migrated site:\n  \
          1. Test it here before switching: point the domain at this server in your own hosts file.\n  \
          2. Switch its DNS to this server. Changes made on the old server since this copy are not included.\n  \
-         3. For WordPress, start scheduled tasks here: sudo awxops cron resume <domain>"
+         3. For WordPress, start scheduled tasks here: sudo awxops cron resume <domain>\n  \
+         4. Turn on the protections of new sites: sudo awxops secure --harden <domain>"
     ));
     let without_ssl: Vec<&str> = migrated
         .iter()
@@ -248,7 +249,7 @@ fn print_next_steps(migrated: &[MigratedSite], target: &str, out: &OutputContext
         .collect();
     if !without_ssl.is_empty() {
         out.info(format!(
-            "  4. These have no certificate here; after the DNS switch run `sudo awxops site update <domain> -le`: {}",
+            "  5. These have no certificate here; after the DNS switch run `sudo awxops site update <domain> -le`: {}",
             without_ssl.join(", ")
         ));
     }
@@ -641,7 +642,7 @@ fn fill_site(
         notes.extend(own.errors);
     }
     if wo.enabled {
-        match http_status(domain, site.ssl_enabled) {
+        match http_status(domain, "/", site.ssl_enabled) {
             Some(code) if (200..400).contains(&code) || code == 401 => {}
             Some(code) => notes.push(format!("its home page answers with HTTP {code} here")),
             None => notes.push("its home page did not answer here".to_string()),
@@ -853,7 +854,8 @@ fn certificate_paths(ssl_conf: &str, domain: &str) -> (String, String) {
 }
 
 /// Status of the site's home page as served by this server, whatever DNS says.
-fn http_status(domain: &str, https: bool) -> Option<u16> {
+/// The answer of this server for `path`, whatever DNS says.
+pub fn http_status(domain: &str, path: &str, https: bool) -> Option<u16> {
     let (scheme, port) = if https { ("https", 443) } else { ("http", 80) };
     let out = Command::new("curl")
         .args([
@@ -866,7 +868,7 @@ fn http_status(domain: &str, https: bool) -> Option<u16> {
             "30",
         ])
         .args(["--resolve", &format!("{domain}:{port}:127.0.0.1")])
-        .arg(format!("{scheme}://{domain}/"))
+        .arg(format!("{scheme}://{domain}{path}"))
         .output()
         .ok()?;
     String::from_utf8_lossy(&out.stdout)

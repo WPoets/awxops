@@ -731,6 +731,20 @@ fn dry_run_secure_fix_perms_outputs_valid_json_plan() {
 }
 
 #[test]
+fn harden_needs_a_known_site_and_only_a_log_trial() {
+    awxops()
+        .args(["secure", "--harden", "nope.example", "--dry-run"])
+        .assert()
+        .failure();
+    for bad in [
+        &["secure", "--harden", "--waf=off", "--dry-run"][..],
+        &["secure", "--waf=log", "--dry-run"][..],
+    ] {
+        awxops().args(bad).assert().code(2);
+    }
+}
+
+#[test]
 fn dry_run_stack_install_php85_omits_opcache_package() {
     let out = awxops()
         .args(["stack", "install", "--php85", "--dry-run", "--json"])

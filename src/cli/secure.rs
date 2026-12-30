@@ -47,6 +47,14 @@ pub struct SecureArgs {
     #[arg(long, requires = "wp_audit")]
     pub accept_changes: bool,
 
+    /// Give one older or imported WordPress site, or all, the protections that new sites start with
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "DOMAIN")]
+    pub harden: Option<String>,
+
+    /// With --harden: only log what the request filter and the PHP allowlist would block
+    #[arg(long, requires = "harden", value_name = "log", value_parser = ["log"])]
+    pub waf: Option<String>,
+
     /// Look for known vulnerabilities, abandoned and unused plugins and themes on one site or all (exits 7 if any are vulnerable)
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub vuln_check: Option<String>,

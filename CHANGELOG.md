@@ -9,6 +9,10 @@ All notable changes to `awxops` are documented in this file.
 - **Awesome XP before 1.2.7 and Awesome Enterprise before 3.6.5 are reported as vulnerable.** These versions let visitors inject SQL, and public vulnerability databases don't list them. The nightly job sends a critical alert, `secure --vuln-check` exits `7`, and `import` warns before you switch DNS. If the version of an Awesome Enterprise library can't be read, that is reported too.
 - **PHP allowlist**: On new WordPress sites, visitors can only open WordPress's own PHP files, so a planted script doesn't run even if its name looks like WordPress's. Older and imported sites only log what would be blocked until you set `--php-allowlist=block`. Allow a plugin's own file or folder with `--php-allow-path`. Run `sudo awxops sync` after upgrading.
 - **The audit reports PHP files that belong to nothing**: every PHP file outside WordPress, plugins, themes and must-use plugins, whatever its age. **Your next nightly audit can alert about files of your own.** Look at them, then accept them once with `awxops secure --wp-audit <domain> --accept-changes`.
+- **`awxops secure --harden [<domain>]`** gives older and imported WordPress sites the protections of new ones in one step, with `--dry-run` and a trial mode (`--waf=log`) in which the filters only log.
+
+### Fixes
+- **`site update --pool=isolated` now isolates the site.** It made a separate PHP pool that still ran as `www-data`, the user of all shared sites. Run it again for sites that you switched earlier; `secure --harden` names them.
 
 ## [v0.2.2] - 2026-12-29
 

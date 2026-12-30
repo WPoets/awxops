@@ -303,14 +303,17 @@ sudo awxops monitor audit                     # The same audit for every WordPre
 sudo awxops monitor test-alert                # Uses /etc/awxops/monitor.env (mode 0600)
 ```
 
-**What new sites start with.** Since v0.2.0, a new WordPress site is created with these protections. Older sites keep working as before until you turn them on:
+**What new sites start with.** Since v0.2.0, a new WordPress site is created with these protections. Older and imported sites keep working as before until you turn them on:
 ```bash
-sudo awxops site update old.example.com --waf=log          # 1. watch what the filter would block (the default for older sites)
-sudo grep 'site=old.example.com ' /var/log/awxops/waf/waf.log
-sudo awxops site update old.example.com --waf=block        # 2. then block it
-sudo awxops site update old.example.com --hide-users=on --admin-alerts=on --require-2fa=on
-sudo awxops site update old.example.com --egress-filter=on --readonly-code=on
+sudo awxops secure --harden old.example.com --dry-run      # what would change
+sudo awxops secure --harden old.example.com --waf=log      # 1. all protections, but filters only write to the log
+sudo grep 'site=old.example.com ' /var/log/awxops/waf/waf.log   # after a few days: exceptions needed?
+sudo awxops secure --harden old.example.com                # 2. then let them block
+sudo awxops secure --harden                                # or every WordPress site, one after another
 ```
+`--harden` raises each setting to what new sites start with. It never weakens one, and it keeps your exceptions. If a home page stops working, it stops there and prints the command that puts the old settings back.
+
+A site made with `--pool=shared` runs as the same Linux user as the other shared sites, so its code can't be protected. `--harden` says so and does the rest. Give the site its own user with `sudo awxops site update <domain> --pool=isolated`, then run it again.
 
 | Protection | What you notice | Turn it off |
 | :--- | :--- | :--- |
@@ -535,6 +538,7 @@ Then check the `redis_db` numbers in `CONNECTIONS`. If they are all the same, ch
 1. **Test it** by pointing the domain at the new server in your own hosts file. The copied certificate already works there.
 2. **Switch DNS.** Posts, orders and uploads added on the old server after the copy are not included. To copy a site again, run `sudo awxops site delete <domain>` **on the new server**, then import it again.
 3. **Start scheduled tasks**: `sudo awxops cron resume <domain>`. WP-Cron is paused until then, so emails and renewals don't run on both servers. Until you switch, avoid working in the copy's WP Admin on shops: plugins such as WooCommerce can also run scheduled tasks from there.
+4. **Turn on the protections of new sites**: `sudo awxops secure --harden <domain>`. An imported site starts with filters that only log. See [§3.7](#37-security-hardening--monitoring).
 
 #### Step 4: Remove the key
 When every site is moved, delete the `awxops-migrate` line from `/root/.ssh/authorized_keys` on the WordOps server, because that key gives full root access to it. Then, on the new server: `sudo rm /root/.ssh/wordops_migrate /root/.ssh/wordops_migrate.pub`.

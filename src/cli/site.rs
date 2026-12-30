@@ -171,7 +171,8 @@ pub struct SiteMutateFlags {
     #[command(flatten)]
     pub security: SecurityFlags,
 
-    /// Set by clones and migrations: start from these settings instead of `[security]`
+    /// Set by clones, migrations and `secure --harden`: start from these settings instead of
+    /// `[security]` or the site's own
     #[arg(skip)]
     pub base_security: Option<crate::security::policy::SiteSecurity>,
 

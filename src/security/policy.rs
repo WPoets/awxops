@@ -128,6 +128,54 @@ impl SiteSecurity {
         }
     }
 
+    /// These settings, with each one raised to at least what new WordPress sites start with.
+    /// Nothing gets weaker, and exceptions stay. `trial`: filters only log.
+    pub fn raised(&self, cfg: &SecurityConfig, isolated: bool, trial: bool) -> Self {
+        let new = Self::for_new_site(cfg, true, isolated);
+        let filter = |now: &str, wanted: &str| {
+            let wanted = if trial && wanted == "block" {
+                "log"
+            } else {
+                wanted
+            };
+            stronger(now, wanted, &["off", "log", "block"])
+        };
+        let mut out = self.clone();
+        out.waf = filter(&self.waf, &new.waf);
+        out.php_allowlist = filter(&self.php_allowlist, &new.php_allowlist);
+        out.csp = stronger(&self.csp, &new.csp, &["off", "report", "enforce"]);
+        out.rate_limits |= new.rate_limits;
+        out.hide_users |= new.hide_users;
+        out.require_2fa |= new.require_2fa;
+        out.admin_alerts |= new.admin_alerts;
+        out.readonly_code |= new.readonly_code;
+        out.egress_filter |= new.egress_filter;
+        out.redis_isolated |= new.redis_isolated;
+        for kind in new.auto_update {
+            if !out.auto_update.contains(&kind) {
+                out.auto_update.push(kind);
+            }
+        }
+        out
+    }
+
+    /// The flags that differ between two sets of settings, as `(--flag=old, --flag=new)`.
+    pub fn differences(&self, new: &Self) -> Vec<(String, String)> {
+        let (old, new) = (self.summary(), new.summary());
+        new.into_iter()
+            .filter(|n| !old.contains(n))
+            .map(|n| {
+                let name = n.split('=').next().unwrap_or_default();
+                let before = old
+                    .iter()
+                    .find(|o| o.split('=').next() == Some(name))
+                    .cloned()
+                    .unwrap_or(format!("{name}=off"));
+                (format!("--{before}"), format!("--{n}"))
+            })
+            .collect()
+    }
+
     /// Apply the flags of `site create` / `site update`.
     pub fn apply_flags(&mut self, f: &SecurityFlags, isolated: bool) -> Result<()> {
         if let Some(ref v) = f.waf {
@@ -308,6 +356,12 @@ fn one_of(flag: &str, v: &str, allowed: &[&str]) -> Result<String> {
         "Invalid {flag} '{v}'; expected {}",
         allowed.join("|")
     )))
+}
+
+/// The later of two values in `order`.
+fn stronger(a: &str, b: &str, order: &[&str]) -> String {
+    let rank = |v: &str| order.iter().position(|o| *o == v);
+    if rank(b) > rank(a) { b } else { a }.to_string()
 }
 
 /// Split `a,b`; the word `none` empties the list.
@@ -506,6 +560,53 @@ mod tests {
         assert!(SiteSecurity::for_new_site(&own_redis, true, true).redis_isolated);
         let shared = SiteSecurity::for_new_site(&own_redis, true, false);
         assert!(!shared.readonly_code && !shared.redis_isolated);
+    }
+
+    #[test]
+    fn hardening_only_raises_settings() {
+        let cfg = SecurityConfig::default();
+        let old = SiteSecurity {
+            csp: "enforce".to_string(),
+            waf_skip: vec!["sqli".to_string()],
+            php_allow_paths: vec!["/a.php".to_string()],
+            ..Default::default()
+        };
+        let new = old.raised(&cfg, true, false);
+        assert_eq!(new.waf, "block");
+        assert_eq!(new.csp, "enforce");
+        assert!(new.readonly_code && new.egress_filter && new.require_2fa && new.hide_users);
+        assert_eq!(
+            (&new.waf_skip, &new.php_allow_paths),
+            (&old.waf_skip, &old.php_allow_paths)
+        );
+        assert_eq!(
+            new.raised(&cfg, true, false),
+            new,
+            "a second run changes nothing"
+        );
+        assert_eq!(
+            new.raised(&cfg, true, true).waf,
+            "block",
+            "a trial never weakens"
+        );
+
+        let trial = old.raised(&cfg, true, true);
+        assert_eq!(
+            (trial.waf.as_str(), trial.php_allowlist.as_str()),
+            ("log", "log")
+        );
+        assert!(trial.readonly_code);
+        // Needs a Linux user of the site's own
+        let shared = old.raised(&cfg, false, false);
+        assert!(!shared.readonly_code && !shared.egress_filter && shared.require_2fa);
+
+        let changes = old.differences(&new);
+        assert!(changes.contains(&("--waf=log".to_string(), "--waf=block".to_string())));
+        assert!(changes.contains(&(
+            "--readonly-code=off".to_string(),
+            "--readonly-code=on".to_string()
+        )));
+        assert!(!changes.iter().any(|(_, n)| n.starts_with("--csp")));
     }
 
     #[test]

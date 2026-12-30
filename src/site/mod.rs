@@ -1105,14 +1105,11 @@ pub fn site_update(
         let user_for_wp = site.linux_user.as_deref().unwrap_or("www-data");
         update_wp_site_urls(&site.domain, &site.webroot, user_for_wp, site.ssl_enabled);
     }
-    if is_wp && site.cache_type == "wpfc" {
-        let user_for_wp = site.linux_user.as_deref().unwrap_or("www-data");
-        if let Err(e) = install_purge_worker(&site.domain, &site.webroot, user_for_wp) {
-            out.warn(format!(
-                "{}: FastCGI purge worker not refreshed: {e}",
-                site.domain
-            ));
-        }
+    if let Err(e) = refresh_purge_worker(&site) {
+        out.warn(format!(
+            "{}: FastCGI purge worker not refreshed: {e}",
+            site.domain
+        ));
     }
     if let Some(ref spec) = flags.collection {
         if !is_wp {
@@ -1498,33 +1495,45 @@ fn site_cd(domain: &str, global: &GlobalOpts, out: &mut OutputContext) -> Result
     Ok(())
 }
 
-/// Write the awxops-purge mu-plugin. Does not touch an existing purge queue.
-fn write_purge_mu_plugin(domain: &str, webroot: &str, user: &str) -> Result<()> {
-    let mu_dir = format!("{webroot}/wp-content/mu-plugins");
-    fs::create_dir_all(&mu_dir)?;
-    let mu_code = WpPurgeMuPluginTemplate {
+const PURGE_MU_PLUGIN: &str = "wp-content/mu-plugins/awxops-purge.php";
+
+fn purge_mu_plugin(domain: &str) -> Result<String> {
+    Ok(WpPurgeMuPluginTemplate {
         domain: domain.to_string(),
     }
-    .render()?;
-    let mu_path = format!("{mu_dir}/awxops-purge.php");
-    atomic_write_file(Path::new(&mu_path), mu_code.as_bytes(), 0o640)?;
-    let _ = Command::new("chown")
-        .args([&format!("{user}:{user}"), &mu_path])
-        .status();
-    Ok(())
+    .render()?)
 }
 
 /// Install the awxops-purge mu-plugin and the systemd path unit that empties its queue.
+///
+/// Only for a site that is being created: it writes as root, and the caller sets the owner of the
+/// webroot afterwards. Use [`refresh_purge_worker`] for a site that is live.
 fn install_purge_worker(domain: &str, webroot: &str, user: &str) -> Result<()> {
-    write_purge_mu_plugin(domain, webroot, user)?;
+    atomic_write_file(
+        &Path::new(webroot).join(PURGE_MU_PLUGIN),
+        purge_mu_plugin(domain)?.as_bytes(),
+        0o640,
+    )?;
     let queue_file = format!("/var/www/{domain}/tmp/purge.queue");
-    if !Path::new(&queue_file).exists() {
-        atomic_write_file(Path::new(&queue_file), b"", 0o640)?;
-        let _ = Command::new("chown")
-            .args([&format!("{user}:{user}"), &queue_file])
-            .status();
-    }
+    atomic_write_file(Path::new(&queue_file), b"", 0o640)?;
+    let _ = Command::new("chown")
+        .args([&format!("{user}:{user}"), &queue_file])
+        .status();
     let _ = enable_purge_worker(domain);
+    Ok(())
+}
+
+fn uses_purge_worker(site: &SiteRecord) -> bool {
+    site.cache_type == "wpfc" && crate::wp::is_wordpress(site)
+}
+
+/// Bring the mu-plugin of a live site up to date. The mu-plugin makes the queue when it needs it.
+fn refresh_purge_worker(site: &SiteRecord) -> Result<()> {
+    if !uses_purge_worker(site) || !Path::new(&site.webroot).join("wp-config.php").exists() {
+        return Ok(());
+    }
+    harden::write_code_file(site, PURGE_MU_PLUGIN, &purge_mu_plugin(&site.domain)?)?;
+    let _ = enable_purge_worker(&site.domain);
     Ok(())
 }
 
@@ -2436,11 +2445,9 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
             });
         }
         for s in &sites {
-            if s.cache_type == "wpfc"
-                && matches!(s.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain")
-            {
+            if uses_purge_worker(s) {
                 steps.push(crate::util::output::PlanStep::Write {
-                    path: format!("{}/wp-content/mu-plugins/awxops-purge.php", s.webroot),
+                    path: format!("{}/{PURGE_MU_PLUGIN}", s.webroot),
                     diff: None,
                 });
             }
@@ -2457,16 +2464,11 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
         if let Err(e) = harden::apply(s, &cfg) {
             out.warn(format!("{}: security settings not applied: {e}", s.domain));
         }
-        if s.cache_type == "wpfc"
-            && matches!(s.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain")
-        {
-            let user = s.linux_user.as_deref().unwrap_or("www-data");
-            if let Err(e) = install_purge_worker(&s.domain, &s.webroot, user) {
-                out.warn(format!(
-                    "{}: FastCGI purge worker not refreshed: {e}",
-                    s.domain
-                ));
-            }
+        if let Err(e) = refresh_purge_worker(s) {
+            out.warn(format!(
+                "{}: FastCGI purge worker not refreshed: {e}",
+                s.domain
+            ));
         }
     }
     crate::os::timezone::apply_timezone(&timezone)?;

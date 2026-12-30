@@ -15,7 +15,7 @@ use crate::os::redis;
 use crate::os::systemd::reload;
 use crate::os::users::{
     add_user_to_group, chown_recursive, enforce_webroot_permissions, ensure_nginx_site_access,
-    in_group, remove_from_group, remove_site_user, set_webroot_modes, user_exists,
+    in_group, remove_from_group, remove_site_user, run_as_user, set_webroot_modes, user_exists,
 };
 use crate::security::baseline;
 use crate::templates::WpSecurityMuPluginTemplate;
@@ -209,6 +209,42 @@ fn write_mu_plugin(site: &SiteRecord) -> Result<bool> {
     Ok(true)
 }
 
+/// Writes `$2` to `$1`, replacing whatever is there.
+const WRITE_FILE: &str = r#"set -e
+dir=$(dirname "$1")
+[ -d "$dir" ] || mkdir -m 2750 "$dir"
+tmp="$dir/.awxops-tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+umask 077
+printf '%s' "$2" > "$tmp"
+chmod 640 "$tmp"
+mv -f "$tmp" "$1""#;
+
+/// Update a file of awxops in the code of a live site.
+///
+/// It is written by the user who owns the code, never by root: without read-only code, the site's
+/// PHP owns the folder and could put a symlink to another site there. With it, PHP must not become
+/// the owner of the file.
+pub(crate) fn write_code_file(site: &SiteRecord, file: &str, text: &str) -> Result<()> {
+    let path = Path::new(&site.webroot).join(file);
+    if fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
+    let code = code_user(&site.slug);
+    let writer = if is_readonly(site) {
+        code.as_str()
+    } else {
+        site_user(site)
+    };
+    let path = path.display().to_string();
+    baseline::accept_changes_of(site, || {
+        run_as_user(writer, &[], "sh", &["-c", WRITE_FILE, "--", &path, text])
+    })
+    // The error would repeat the whole file
+    .map_err(|_| AwxError::Runtime(format!("{writer} could not write {path}")))?;
+    Ok(())
+}
+
 fn ensure_two_factor_plugin(site: &SiteRecord) -> Result<bool> {
     let dir = Path::new(&site.webroot).join("wp-content/plugins/two-factor");
     if dir.exists() {
@@ -359,6 +395,35 @@ mod tests {
         // A config copied from another site
         let other = use_redis_socket(shared, &redis::site_socket("awx_b_com"));
         assert_eq!(use_redis_socket(&other, &own), isolated);
+    }
+
+    #[test]
+    fn write_file_script_replaces_a_symlink_instead_of_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &Path, text: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", WRITE_FILE, "--"])
+                .args([path.as_os_str(), text.as_ref()])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let folder = dir.path().join("mu-plugins");
+        let file = folder.join("a.php");
+        let text = "<?php\n// 100% \\n '$x' \"`id`\"\n";
+        assert!(write(&file, text));
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o640);
+
+        let other = dir.path().join("other.php");
+        fs::write(&other, "theirs").unwrap();
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&other, &file).unwrap();
+        assert!(write(&file, "new"));
+        assert_eq!(fs::read_to_string(&other).unwrap(), "theirs");
+        assert!(fs::symlink_metadata(&file).unwrap().is_file());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
     }
 
     #[test]

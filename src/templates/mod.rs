@@ -1100,4 +1100,17 @@ mod tests {
         assert!(open.contains("auth_basic_user_file /etc/awxops/htpasswd/22223;"));
         assert!(!open.contains("/etc/awxops/htpasswd/22222"));
     }
+
+    #[test]
+    fn purge_mu_plugin_notifies_cloudflare() {
+        let rendered = WpPurgeMuPluginTemplate {
+            domain: "example.com".to_string(),
+        }
+        .render()
+        .unwrap();
+        assert!(rendered.contains("/var/www/example.com/tmp/purge.queue"));
+        assert!(rendered.contains("do_action('weo_purge_all')"));
+        assert!(rendered.contains("do_action('weo_purge', $urls)"));
+        assert!(rendered.contains("awxops_notify_edge_purge($items)"));
+    }
 }

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: awxops FastCGI Cache Purge Queue
  * Description: Queues changed URLs to /var/www/{{ domain }}/tmp/purge.queue for root-side awxops FastCGI cache eviction.
- * Version: 1.0.0
+ * Version: 1.1.0
  * Author: awxops
  */
 
@@ -18,15 +18,33 @@ function awxops_enqueue_purge(array $items): void {
         return;
     }
     $fp = @fopen(AWXOPS_PURGE_QUEUE_FILE, 'ab');
-    if (!$fp) {
-        return;
-    }
-    if (@flock($fp, LOCK_EX)) {
+    if ($fp && @flock($fp, LOCK_EX)) {
         @fwrite($fp, implode("\n", $items) . "\n");
         @fflush($fp);
         @flock($fp, LOCK_UN);
+        @fclose($fp);
+    } elseif ($fp) {
+        @fclose($fp);
     }
-    @fclose($fp);
+    awxops_notify_edge_purge($items);
+}
+
+/**
+ * Ask Awesome Cache on Cloudflare to drop the same pages, when that plugin is active.
+ * The Cloudflare plugin collapses duplicate requests from the same WordPress request.
+ */
+function awxops_notify_edge_purge(array $items): void {
+    $urls = [];
+    foreach ($items as $item) {
+        if ($item === 'ALL') {
+            do_action('weo_purge_all');
+            return;
+        }
+        $urls[] = $item;
+    }
+    if ($urls) {
+        do_action('weo_purge', $urls);
+    }
 }
 
 function awxops_purge_post(int $post_id): void {

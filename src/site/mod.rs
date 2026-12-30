@@ -1105,6 +1105,15 @@ pub fn site_update(
         let user_for_wp = site.linux_user.as_deref().unwrap_or("www-data");
         update_wp_site_urls(&site.domain, &site.webroot, user_for_wp, site.ssl_enabled);
     }
+    if is_wp && site.cache_type == "wpfc" {
+        let user_for_wp = site.linux_user.as_deref().unwrap_or("www-data");
+        if let Err(e) = install_purge_worker(&site.domain, &site.webroot, user_for_wp) {
+            out.warn(format!(
+                "{}: FastCGI purge worker not refreshed: {e}",
+                site.domain
+            ));
+        }
+    }
     if let Some(ref spec) = flags.collection {
         if !is_wp {
             return Err(AwxError::InvalidArgs(
@@ -1489,24 +1498,32 @@ fn site_cd(domain: &str, global: &GlobalOpts, out: &mut OutputContext) -> Result
     Ok(())
 }
 
-/// Install the awxops-purge mu-plugin and the systemd path unit that empties its queue.
-fn install_purge_worker(domain: &str, webroot: &str, user: &str) -> Result<()> {
+/// Write the awxops-purge mu-plugin. Does not touch an existing purge queue.
+fn write_purge_mu_plugin(domain: &str, webroot: &str, user: &str) -> Result<()> {
     let mu_dir = format!("{webroot}/wp-content/mu-plugins");
     fs::create_dir_all(&mu_dir)?;
     let mu_code = WpPurgeMuPluginTemplate {
         domain: domain.to_string(),
     }
     .render()?;
-    atomic_write_file(
-        Path::new(&format!("{mu_dir}/awxops-purge.php")),
-        mu_code.as_bytes(),
-        0o640,
-    )?;
-    let queue_file = format!("/var/www/{domain}/tmp/purge.queue");
-    atomic_write_file(Path::new(&queue_file), b"", 0o640)?;
+    let mu_path = format!("{mu_dir}/awxops-purge.php");
+    atomic_write_file(Path::new(&mu_path), mu_code.as_bytes(), 0o640)?;
     let _ = Command::new("chown")
-        .args([&format!("{user}:{user}"), &queue_file])
+        .args([&format!("{user}:{user}"), &mu_path])
         .status();
+    Ok(())
+}
+
+/// Install the awxops-purge mu-plugin and the systemd path unit that empties its queue.
+fn install_purge_worker(domain: &str, webroot: &str, user: &str) -> Result<()> {
+    write_purge_mu_plugin(domain, webroot, user)?;
+    let queue_file = format!("/var/www/{domain}/tmp/purge.queue");
+    if !Path::new(&queue_file).exists() {
+        atomic_write_file(Path::new(&queue_file), b"", 0o640)?;
+        let _ = Command::new("chown")
+            .args([&format!("{user}:{user}"), &queue_file])
+            .status();
+    }
     let _ = enable_purge_worker(domain);
     Ok(())
 }
@@ -1936,6 +1953,14 @@ pub fn handle_clean(args: CleanArgs, global: &GlobalOpts, out: &mut OutputContex
             steps.push(crate::util::output::PlanStep::Run {
                 command: format!("purge FastCGI cache under {}", cache_dir.display()),
             });
+            steps.push(crate::util::output::PlanStep::Run {
+                command: match args.domain.as_deref() {
+                    Some(domain) => format!(
+                        "wp weo purge --all for {domain}, if Awesome Cache on Cloudflare is installed"
+                    ),
+                    None => "wp weo purge --all for each WordPress site, if Awesome Cache on Cloudflare is installed".to_string(),
+                },
+            });
         }
         if do_redis {
             steps.push(crate::util::output::PlanStep::Run {
@@ -1954,6 +1979,9 @@ pub fn handle_clean(args: CleanArgs, global: &GlobalOpts, out: &mut OutputContex
     let mut purged_files = 0usize;
     if do_fastcgi && cache_dir.exists() {
         purged_files = purge_fastcgi_dir(&cache_dir, args.domain.as_deref())?;
+    }
+    if do_fastcgi {
+        purge_cloudflare_after_fastcgi(args.domain.as_deref(), out);
     }
 
     if do_redis {
@@ -1995,6 +2023,22 @@ pub fn handle_clean(args: CleanArgs, global: &GlobalOpts, out: &mut OutputContex
         ));
     }
     Ok(())
+}
+
+/// After a FastCGI purge, drop matching Cloudflare HTML when the plugin is present.
+/// The automatic queue worker skips this: the mu-plugin already requested the edge purge
+/// in the WordPress request that wrote the queue.
+fn purge_cloudflare_after_fastcgi(domain: Option<&str>, out: &mut OutputContext) {
+    let Ok(db) = StateDb::open_default() else {
+        return;
+    };
+    let sites = match domain {
+        Some(domain) => db.get_site(domain).ok().flatten().into_iter().collect(),
+        None => db.list_sites().unwrap_or_default(),
+    };
+    for site in sites {
+        crate::wp::purge_site_cloudflare_cache(&site, out);
+    }
 }
 
 /// Process `/var/www/<domain>/tmp/purge.queue` per spec 03 §2.6.
@@ -2391,6 +2435,16 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
                 diff: None,
             });
         }
+        for s in &sites {
+            if s.cache_type == "wpfc"
+                && matches!(s.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain")
+            {
+                steps.push(crate::util::output::PlanStep::Write {
+                    path: format!("{}/wp-content/mu-plugins/awxops-purge.php", s.webroot),
+                    diff: None,
+                });
+            }
+        }
         out.print_dry_run(&steps);
         return Ok(());
     }
@@ -2402,6 +2456,17 @@ pub fn handle_sync(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     for s in &sites {
         if let Err(e) = harden::apply(s, &cfg) {
             out.warn(format!("{}: security settings not applied: {e}", s.domain));
+        }
+        if s.cache_type == "wpfc"
+            && matches!(s.site_type.as_str(), "wp" | "wpsubdir" | "wpsubdomain")
+        {
+            let user = s.linux_user.as_deref().unwrap_or("www-data");
+            if let Err(e) = install_purge_worker(&s.domain, &s.webroot, user) {
+                out.warn(format!(
+                    "{}: FastCGI purge worker not refreshed: {e}",
+                    s.domain
+                ));
+            }
         }
     }
     crate::os::timezone::apply_timezone(&timezone)?;

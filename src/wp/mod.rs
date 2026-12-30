@@ -174,6 +174,34 @@ pub fn refresh_site_caches(site: &SiteRecord, cfg: &AwxConfig, out: &mut OutputC
             site.domain
         ));
     }
+    purge_site_cloudflare_cache(site, out);
+}
+
+/// Ask Awesome Cache on Cloudflare to drop HTML, when that plugin is installed.
+/// A missing plugin or an unconfigured zone is not an error: FastCGI purge still succeeded.
+pub fn purge_site_cloudflare_cache(site: &SiteRecord, out: &mut OutputContext) {
+    if !is_wordpress(site) {
+        return;
+    }
+    let wp = match SiteWp::prepare(site) {
+        Ok(wp) => wp,
+        Err(e) => {
+            out.warn(format!(
+                "Could not prepare WP-CLI for Cloudflare purge on {}: {e}",
+                site.domain
+            ));
+            return;
+        }
+    };
+    if wp.run(&["cli", "has-command", "weo purge"]).is_err() {
+        return;
+    }
+    if let Err(e) = wp.run(&["weo", "purge", "--all"]) {
+        out.warn(format!(
+            "Could not purge the Cloudflare cache of {}: {e}",
+            site.domain
+        ));
+    }
 }
 
 /// Whether a WP-CLI command installs, updates, removes or switches plugins, themes or core.

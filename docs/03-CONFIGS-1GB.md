@@ -458,11 +458,13 @@ PHP can't purge the cache itself: cache files belong to `www-data` in `0700` dir
    - post published, updated, trashed or unpublished: the post's URL, the home page, its category and tag archives, and the feed;
    - comment approved, edited or deleted: the post's URL;
    - theme switch, Customizer save, menu change, plugin or core update: `ALL`.
+   If Awesome Cache on Cloudflare is active, the same request also fires `weo_purge` with those URLs, or `weo_purge_all` for `ALL`. Duplicate Cloudflare purges from that plugin's own content hooks collapse into one shutdown batch.
 2. **`awxops-purge@<domain>.path`** watches that file (`PathChanged=`) and starts `awxops-purge@<domain>.service`, which runs `awxops clean --fastcgi --queue <domain>` as root. That command:
    - renames the queue to `purge.queue.<pid>` so new lines go to a fresh file, then opens it with `O_NOFOLLOW`, refusing anything that isn't a regular file owned by the site user, or is over 1 MB;
    - uses only the **path** of each URL. The host is always the site's own domain and its `www.` form, so a site can purge only its own pages;
    - for each path, builds the cache keys (`$scheme$request_method$host$request_path` for `http`/`https`, `GET`/`HEAD`, apex/`www`), takes the `md5` of each, and deletes `<cache_dir>/<last char>/<2 chars before it>/<md5>` (the `levels=1:2` layout);
    - for `ALL`, walks the cache directory and deletes every file whose `KEY:` header line has this site's host.
+   The queue worker does not call Cloudflare again: the mu-plugin already asked for the edge purge. A manual `awxops clean --fastcgi` does call `wp weo purge --all` when that WP-CLI command exists.
 
 Cached pages always have an empty `$clean_args` (pages with real query args aren't cached), which is why the key can be built from the path alone. A URL requested with different percent-encoding from the one WordPress emits isn't purged and expires on its TTL instead.
 

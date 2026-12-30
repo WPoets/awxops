@@ -187,7 +187,7 @@ Settled on 2026-12-15. The docs already reflect these.
 
 Settled on 2026-12-17:
 
-- **awxops purges the FastCGI cache, not WordPress.** Under per-site isolation PHP can't reach `/var/cache/nginx`, so a small mu-plugin queues changed URLs and a root-side `awxops` unit deletes the cache files (03 §2.6). `nginx-helper` isn't installed.
+- **awxops purges the FastCGI cache, not WordPress.** Under per-site isolation PHP can't reach `/var/cache/nginx`, so a small mu-plugin queues changed URLs and a root-side `awxops` unit deletes the cache files (03 §2.6). `nginx-helper` isn't installed. When Awesome Cache on Cloudflare is active, the same mu-plugin also asks that plugin to purge the matching Cloudflare HTML.
 - **Every WordPress site gets the Redis object cache**, whatever its cache type. `--redis` on `site create` is accepted for WordOps scripts and changes nothing.
 - **Config is validated before it goes live.** New files are staged in a copy of the config tree and checked in a private mount namespace; only then are they swapped in (02 §4.2).
 - **OPcache is locked down.** All pools of one PHP version share one OPcache, so `opcache.validate_permission = 1` is set and `opcache.restrict_api` is blocked. `clean --opcache` reloads PHP-FPM instead.

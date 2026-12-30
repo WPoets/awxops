@@ -256,7 +256,8 @@ The Awesome Enterprise library (`AWESOME_PATH` in `wp-config.php`) is not a plug
 
 ### 3.5 Purge Caches
 ```bash
-# Purge FastCGI page cache (all sites or one domain)
+# Purge FastCGI page cache (all sites or one domain).
+# Also purges Cloudflare HTML when Awesome Cache on Cloudflare is installed.
 sudo awxops clean --fastcgi
 sudo awxops clean --fastcgi example.com
 

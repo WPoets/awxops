@@ -188,8 +188,8 @@ Plugins and themes that came from GitHub releases are compared with the newest r
 ```text
 awxops clean [FLAGS] [<domain>]
 ```
-- `--fastcgi` *(default if no flag given)* : Purge Nginx FastCGI cache (`/var/cache/nginx` or `/var/cache/nginx-tmpfs`, all sites or specific `<domain>`). All sites share one cache zone, so a per-domain purge walks the cache and deletes the files whose `KEY:` line names that domain.
-- `--fastcgi --queue <domain>` : Internal. Processes the site's purge queue; started by `awxops-purge@<domain>.service` (03 §2.6).
+- `--fastcgi` *(default if no flag given)* : Purge Nginx FastCGI cache (`/var/cache/nginx` or `/var/cache/nginx-tmpfs`, all sites or specific `<domain>`). All sites share one cache zone, so a per-domain purge walks the cache and deletes the files whose `KEY:` line names that domain. If Awesome Cache on Cloudflare is installed, also runs `wp weo purge --all` for each affected WordPress site.
+- `--fastcgi --queue <domain>` : Internal. Processes the site's purge queue; started by `awxops-purge@<domain>.service` (03 §2.6). Cloudflare is not purged here: the mu-plugin already requested that in WordPress.
 - `--redis` : Flush Redis cache (`FLUSHALL`, or `FLUSHDB` on the site's own Redis database when `<domain>` is given).
 - `--opcache` : Reset OPcache with a graceful PHP-FPM reload (`systemctl reload php<ver>-fpm`; running requests finish first). Every pool of a PHP version shares one OPcache, so this resets it for all sites on that version; `<domain>` only picks the version.
 - `--all` : Purge FastCGI + Redis + OPcache.

@@ -2,7 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
-## [Unreleased]
+## [v0.3.0] - 2026-12-30
+
+**After upgrading, run `sudo awxops sync` once.** It adds the new Nginx rules, log settings and checks. Your existing sites keep working as before: they get limits on batches of REST API requests, and the PHP allowlist only logs. Preview the rest with `sudo awxops secure --harden --dry-run`, then follow [the security guide](https://github.com/WPoets/awxops/blob/main/docs/USAGE.md#37-security-hardening--monitoring).
+
+This release has been tested with automated tests and on a local Nginx and WordPress, but not yet on a complete Debian or Ubuntu server. Upgrade a server that isn't important first.
 
 ### What Changed
 - **`awxops update` also updates plugins and themes from GitHub releases**, by hand and with `--auto-update`. awxops remembers the repository of everything it installs from GitHub, and recognises Awesome XP, Awesome Enterprise WP, Monomyth FSE and the GitHub plugins of your collections on sites that already have them. A release must state the version it was published as, and the old files are put back if WordPress doesn't load with the new ones. A plugin that was installed as a fixed release (`github:owner/repo@1.2.3`) is listed but not updated.

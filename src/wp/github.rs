@@ -183,19 +183,14 @@ pub fn sources(db: &StateDb, cfg: &AwxConfig, site: &SiteRecord) -> Result<Sourc
 
 /// The version that a plugin or theme states in its header, read like WordPress does.
 pub fn header_version(dir: &Path, kind: &str) -> Option<String> {
-    let read = |path: &Path| {
-        // Never a link or a pipe: the site can create both
-        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-            return None;
-        }
-        let mut head = Vec::new();
-        let file = fs::File::open(path).ok()?;
-        file.take(8192).read_to_end(&mut head).ok()?;
-        Some(String::from_utf8_lossy(&head).into_owned())
-    };
     if kind == "theme" {
-        return header(&read(&dir.join("style.css"))?, "Version");
+        return header(&file_head(&dir.join("style.css"))?, "Version");
     }
+    plugin_header(dir)?.1
+}
+
+/// Name and version of the plugin in `dir`.
+pub fn plugin_header(dir: &Path) -> Option<(String, Option<String>)> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .ok()?
         .flatten()
@@ -204,10 +199,20 @@ pub fn header_version(dir: &Path, kind: &str) -> Option<String> {
         .collect();
     files.sort();
     files.iter().find_map(|p| {
-        let text = read(p)?;
-        header(&text, "Plugin Name")?;
-        header(&text, "Version")
+        let text = file_head(p)?;
+        Some((header(&text, "Plugin Name")?, header(&text, "Version")))
     })
+}
+
+fn file_head(path: &Path) -> Option<String> {
+    // Never a link or a pipe: the site can create both
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut head = Vec::new();
+    let file = fs::File::open(path).ok()?;
+    file.take(8192).read_to_end(&mut head).ok()?;
+    Some(String::from_utf8_lossy(&head).into_owned())
 }
 
 fn header(text: &str, name: &str) -> Option<String> {

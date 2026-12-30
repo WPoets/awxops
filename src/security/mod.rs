@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod baseline;
+pub mod first_party;
 pub mod log_forward;
 pub mod policy;
 pub mod vulns;
@@ -390,7 +391,7 @@ fn handle_vuln_check(
 ) -> Result<()> {
     if global.dry_run {
         out.print_dry_run(&[PlanStep::Run {
-            command: "look up WordPress, plugins and themes on wpvulnerability.net (read-only)"
+            command: "check the versions of Awesome XP and Awesome Enterprise, and look up WordPress, plugins and themes on wpvulnerability.net (read-only)"
                 .to_string(),
         }]);
         return Ok(());
@@ -408,7 +409,11 @@ fn handle_vuln_check(
     let mut lookup = vulns::Lookup::default();
     let mut reports = Vec::new();
     for site in &sites {
-        reports.push(vulns::check_site(site, &mut lookup, chrono::Utc::now())?);
+        let own = first_party::check(site);
+        let mut report = vulns::check_site(site, &mut lookup, chrono::Utc::now());
+        report.vulnerable.splice(0..0, own.insecure);
+        report.errors.splice(0..0, own.errors);
+        reports.push(report);
     }
     let bad = reports
         .iter()

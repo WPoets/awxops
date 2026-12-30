@@ -6,6 +6,7 @@ All notable changes to `awxops` are documented in this file.
 
 ### What Changed
 - **`awxops update` also updates plugins and themes from GitHub releases**, by hand and with `--auto-update`. awxops remembers the repository of everything it installs from GitHub, and recognises Awesome XP, Awesome Enterprise WP, Monomyth FSE and the GitHub plugins of your collections on sites that already have them. A release must state the version it was published as, and the old files are put back if WordPress doesn't load with the new ones. A plugin that was installed as a fixed release (`github:owner/repo@1.2.3`) is listed but not updated.
+- **Awesome XP before 1.2.7 and Awesome Enterprise before 3.6.5 are reported as vulnerable.** These versions let visitors inject SQL, and public vulnerability databases don't list them. The nightly job sends a critical alert, `secure --vuln-check` exits `7`, and `import` warns before you switch DNS. If the version of an Awesome Enterprise library can't be read, that is reported too.
 
 ## [v0.2.2] - 2026-12-29
 

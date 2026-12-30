@@ -203,15 +203,26 @@ fn is_slug(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-pub fn check_site(
-    site: &SiteRecord,
-    lookup: &mut Lookup,
-    now: DateTime<Utc>,
-) -> Result<SiteExtensions> {
+pub fn check_site(site: &SiteRecord, lookup: &mut Lookup, now: DateTime<Utc>) -> SiteExtensions {
     let mut report = SiteExtensions {
         domain: site.domain.clone(),
         ..Default::default()
     };
+    if let Err(e) = look_up_installed(site, lookup, now, &mut report) {
+        // One broken site must not hide what is known about it or about the others
+        report
+            .errors
+            .push(e.detail().map_or(e.to_string(), String::from));
+    }
+    report
+}
+
+fn look_up_installed(
+    site: &SiteRecord,
+    lookup: &mut Lookup,
+    now: DateTime<Utc>,
+    report: &mut SiteExtensions,
+) -> Result<()> {
     let wp = SiteWp::prepare(site)?;
     let core = wp.run(&["core", "version"])?.trim().to_string();
     match lookup.get("core", &core) {
@@ -253,10 +264,10 @@ pub fn check_site(
                     continue;
                 }
             };
-            judge(&entry, &item.version, &label, now, &mut report);
+            judge(&entry, &item.version, &label, now, report);
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 fn judge(

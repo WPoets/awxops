@@ -632,6 +632,13 @@ fn fill_site(
         if !url.contains(domain) {
             notes.push(format!("its WordPress address is {}", url.trim()));
         }
+        let own = crate::security::first_party::check(&site);
+        notes.extend(
+            own.insecure
+                .into_iter()
+                .map(|n| format!("BEFORE you switch its DNS: {n}")),
+        );
+        notes.extend(own.errors);
     }
     if wo.enabled {
         match http_status(domain, site.ssl_enabled) {

@@ -289,7 +289,7 @@ sudo awxops secure --wp-audit example.com
 # Accept changes you made yourself to wp-config.php, must-use plugins, drop-ins or administrators
 sudo awxops secure --wp-audit example.com --accept-changes
 
-# Look up known vulnerabilities, abandoned and unused plugins (exits 7 if any is vulnerable)
+# Look up known vulnerabilities, outdated Awesome XP or Awesome Enterprise, abandoned and unused plugins (exits 7 if any is vulnerable)
 sudo awxops secure --vuln-check example.com
 
 # Re-apply webroot (user:user 2750/0640), wp-config.php (0600), tmp/, and Nginx group access

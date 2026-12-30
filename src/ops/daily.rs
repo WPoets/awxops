@@ -16,7 +16,7 @@ use crate::db::{SiteRecord, StateDb};
 use crate::error::Result;
 use crate::monitor::alerts::Alerter;
 use crate::os::users::require_root;
-use crate::security::{audit, vulns};
+use crate::security::{audit, first_party, vulns};
 use crate::util::output::{OutputContext, PlanStep};
 use crate::util::tx::atomic_write_file;
 
@@ -79,6 +79,7 @@ pub fn handle_daily(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> 
             "check for operating system security updates",
             "update the sites that have automatic updates, after a backup",
             "audit every WordPress site",
+            "check that Awesome XP and Awesome Enterprise have no known holes",
             "look up installed WordPress software on wpvulnerability.net",
             "send alerts about what was found",
         ];
@@ -117,6 +118,7 @@ pub fn handle_daily(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> 
     if cfg.security.scheduled_audit {
         daily.audits(&wordpress);
     }
+    daily.first_party(&wordpress);
     if cfg.security.vulnerability_check {
         daily.vulnerabilities(&wordpress);
     }
@@ -257,17 +259,29 @@ impl Daily<'_> {
         }
     }
 
+    /// Runs even without `vulnerability_check`, because it asks nobody.
+    fn first_party(&mut self, sites: &[&SiteRecord]) {
+        for site in sites {
+            let found = first_party::check(site);
+            let severity = if found.insecure.is_empty() {
+                "warn"
+            } else {
+                "critical"
+            };
+            self.finding(
+                &format!("first_party_{}", site.domain),
+                severity,
+                "vulnerability",
+                found.summary(&site.domain).as_deref(),
+            );
+        }
+    }
+
     fn vulnerabilities(&mut self, sites: &[&SiteRecord]) {
         let mut lookup = vulns::Lookup::default();
         let mut failed = None;
         for site in sites {
-            let report = match vulns::check_site(site, &mut lookup, self.now) {
-                Ok(r) => r,
-                Err(e) => {
-                    failed = Some(format!("{}: {e}", site.domain));
-                    continue;
-                }
-            };
+            let report = vulns::check_site(site, &mut lookup, self.now);
             if let Some(e) = report.errors.first() {
                 failed = Some(format!("{}: {e}", site.domain));
             }

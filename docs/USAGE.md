@@ -316,6 +316,7 @@ sudo awxops site update old.example.com --egress-filter=on --readonly-code=on
 | PHP can't change the site's code | WP Admin can't install, update or delete plugins and themes. Use `awxops update` and `awxops wp <domain> plugin install …` | `--readonly-code=off` |
 | Two-factor login | Administrators and editors must set it up at their next login | `--require-2fa=off` |
 | Request filter | Requests that look like attacks get `403` | `--waf=log` |
+| PHP allowlist | A PHP file that isn't one of WordPress's own entry points gets `403` when it is opened by its URL | `--php-allowlist=log` |
 | Outgoing filter | PHP can't reach private addresses. Allow one with `egress_allow` in `config.toml`, then run `awxops sync` | `--egress-filter=off` |
 
 To change what new sites start with, edit `[security]` in `/etc/awxops/config.toml`. Optional extras:
@@ -334,6 +335,7 @@ All flags are in [04 §2.2](04-CLI-SPEC.md).
 sudo grep 'site=example.com ' /var/log/awxops/waf/waf.log | tail
 sudo awxops site update example.com --waf-skip=sqli
 sudo awxops site update example.com --waf-skip-path=/wp-json/my-plugin/
+sudo awxops site update example.com --php-allow-path=/wp-content/plugins/my-plugin/   # for rule=php
 ```
 Each of these flags replaces the site's earlier list.
 

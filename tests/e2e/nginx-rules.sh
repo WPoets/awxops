@@ -96,6 +96,25 @@ total=$((total + 1))
 grep -q hunter2 /var/log/awxops/waf/waf.log && { echo "FAIL query string in the log"; fail=$((fail + 1)); }
 update --waf=block
 
+# PHP files that WordPress doesn't expect visitors to open
+update --php-allowlist=block --php-allow-path=none
+mkdir -p "$root/wp-content/plugins/e2e"
+for p in wp-xz.php e2e.php wp-content/plugins/e2e/a.php; do echo '<?php echo "ran";' >"$root/$p"; done
+chown --reference="$root/wp-content/plugins" "$root"/{wp-xz,e2e}.php; chown -R --reference="$root/wp-content/plugins" "$root/wp-content/plugins/e2e"
+chmod 640 "$root"/{wp-xz,e2e}.php "$root/wp-content/plugins/e2e/a.php"
+for p in wp-xz.php e2e.php wp-content/plugins/e2e/a.php; do check 403 "unexpected /$p" "$b/$p"; done
+check 404 "PHP file that doesn't exist" "$b/nothing.php"
+for p in "" index.php wp-login.php wp-cron.php a-page/; do check '200|301|404' "expected /$p" "$b/$p"; done
+check '400|200' "admin-ajax" "$b/wp-admin/admin-ajax.php"
+update --php-allow-path=/e2e.php,/wp-content/plugins/e2e/
+check 200 "allowed file" "$b/e2e.php"
+check 200 "allowed folder" "$b/wp-content/plugins/e2e/a.php"
+check 403 "still unexpected" "$b/wp-xz.php"
+update --php-allowlist=log --php-allow-path=none
+check 200 "log-only allowlist" "$b/wp-xz.php"
+update --php-allowlist=block
+rm -rf "$root"/{wp-xz,e2e}.php "$root/wp-content/plugins/e2e"
+
 # Request size and access rules
 head -c 200000 /dev/zero | tr '\0' a >/tmp/awx-e2e-body
 check 413 "large login" --data-binary @/tmp/awx-e2e-body "$b/wp-login.php"

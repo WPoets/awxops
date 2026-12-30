@@ -21,7 +21,8 @@ awxops site update $site --redis-isolation=on >/dev/null || exit 1
 awxops site update $other --readonly-code=off --egress-filter=off --require-2fa=off >/dev/null || exit 1
 sleep 1
 
-# A script in the web root runs as PHP-FPM does
+# A script in the web root runs as PHP-FPM does, once the allowlist lets visitors open it
+awxops site update $site --php-allow-path=/probe-e2e.php >/dev/null || exit 1
 probe=$root/probe-e2e.php
 cat >"$probe" <<'P'
 <?php
@@ -43,6 +44,7 @@ P
 chown --reference="$root/index.php" "$probe"; chmod 640 "$probe"
 out=$(curl -s --max-time 60 -H "Host: $site" http://127.0.0.1/probe-e2e.php)
 rm -f "$probe"
+awxops site update $site --php-allow-path=none >/dev/null || exit 1
 for k in w_root w_plugin w_core w_mu w_config chmod etc; do has "$k" "\"$k\":\"no\"" "$out"; done
 for k in w_upload w_cache r_config; do has "$k" "\"$k\":\"yes\"" "$out"; done
 for k in metadata tools private shared; do has "$k" "\"$k\":\"closed\"" "$out"; done

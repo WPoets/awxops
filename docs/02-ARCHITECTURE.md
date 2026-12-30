@@ -260,6 +260,7 @@ api_token_env = "AWXOPS_CF_TOKEN"   # scoped token: Zone.DNS edit on the site's 
 
 [security]                      # what new sites start with; change a site with `site update`
 waf = "block"                   # block | log | off
+php_allowlist = "block"         # block | log | off
 hide_users = true
 require_2fa = true              # administrators and editors
 admin_alerts = true

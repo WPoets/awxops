@@ -69,6 +69,10 @@ pub struct NginxSecurityTemplate {
 #[template(path = "nginx/common/request-guard.conf.j2", escape = "none")]
 pub struct RequestGuardTemplate;
 
+#[derive(Debug, Template)]
+#[template(path = "nginx/common/php-allowlist.conf.j2", escape = "none")]
+pub struct PhpAllowlistTemplate;
+
 #[derive(Template)]
 #[template(path = "nginx/snippets/security-headers-base.conf.j2", escape = "none")]
 pub struct SecurityHeadersBaseTemplate;
@@ -712,6 +716,37 @@ mod tests {
             l != "location = /wp-admin/admin-ajax.php {" && l != "location ^~ /wp-admin/ {"
         });
         assert_eq!(plain, auth);
+    }
+
+    #[test]
+    fn every_location_that_runs_php_by_name_has_the_allowlist() {
+        let site = SiteRecord {
+            domain: "example.com".to_string(),
+            site_type: "wp".to_string(),
+            cache_type: "wpfc".to_string(),
+            cache_valid_200: Some("2h".to_string()),
+            ..Default::default()
+        };
+        let wpfc = WpfcConfTemplate {
+            fastcgi_valid_200: "1h".to_string(),
+            fastcgi_valid_other: "1m".to_string(),
+        };
+        for text in [
+            WpSecurityConfTemplate { admin_auth: true }
+                .render()
+                .unwrap(),
+            WpCommonPhpConfTemplate.render().unwrap(),
+            wpfc.render().unwrap(),
+            WpRocketConfTemplate.render().unwrap(),
+            render_site_vhost(&site, true, false).unwrap(),
+        ] {
+            let blocks: Vec<&str> = text.split("location ~ \\.php$ {\n").skip(1).collect();
+            assert!(!blocks.is_empty(), "{text}");
+            for block in blocks {
+                let first = block.lines().next().unwrap_or("").trim();
+                assert_eq!(first, "include /etc/nginx/common/php-allowlist.conf;");
+            }
+        }
     }
 
     use crate::config::profile::{compute_profile, HardwareInfo, ScalingOptions, StorageKind};

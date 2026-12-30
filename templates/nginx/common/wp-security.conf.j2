@@ -98,6 +98,7 @@ location ^~ /wp-admin/ {
 {%- call installer() %}
     }
     location ~ \.php$ {
+        include /etc/nginx/common/php-allowlist.conf;
         try_files $uri =404;
 {%- call php() %}
     }

@@ -1,0 +1,6 @@
+# Managed by awxops: part of every location that runs PHP by its file name. Visitors may only start
+# the scripts that WordPress expects them to start, so an uploaded or planted one doesn't run.
+# The list is in conf.d/02-awxops-security.conf.
+if (!-f $request_filename) { return 404; }
+set $awx_php_found 1;
+if ($awx_php_action = block) { return 403; }

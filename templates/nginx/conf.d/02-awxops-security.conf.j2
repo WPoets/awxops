@@ -90,6 +90,34 @@ log_format awxops_waf '$time_iso8601 $remote_addr site=$awx_site action=$awx_waf
                       'rule=$awx_rule_sqli$awx_rule_xss$awx_rule_traversal$awx_rule_nullbyte$awx_rule_linebreak$awx_rule_sysfile$awx_rule_rce$awx_rule_scanner '
                       '"$request_method $request_path"';
 
+# --- PHP files that visitors may start ------------------------------------------------------
+# WordPress's own entry points by exact name (attackers use names like wp-xz.php), and what the
+# site allows itself: folders end in `/`, anything else is one file. The key is
+# "<,allowed,paths,>|<file>". `volatile`, because an internal redirect changes the file.
+map "$awx_php_allow|$uri" $awx_php_known {
+    volatile;
+    default 0;
+    "~^[^|]*\|/(?:index|wp-(?:login|comments-post|cron|activate|signup|trackback|mail|links-opml)|xmlrpc)\.php$" 1;
+    "~^[^|]*\|/wp-admin/(?:(?:network|user|maint)/)?[^/]+\.php$" 1;
+    "~^[^|]*\|/wp-includes/(?:js/tinymce/wp-tinymce|ms-files)\.php$" 1;
+    "~^[^|]*,(/[^|,]*/),[^|]*\|\1" 1;
+    "~^[^|]*,(/[^|,]+),[^|]*\|\1$" 1;
+}
+map "$awx_php_mode:$awx_php_known" $awx_php_action {
+    volatile;
+    default "";
+    "block:0" block;
+    "log:0" log;
+}
+# Only files that exist: scanners ask for thousands that don't
+map "$awx_php_found:$awx_php_action" $awx_php_log {
+    volatile;
+    default "";
+    "~^1:." 1;
+}
+log_format awxops_php '$time_iso8601 $remote_addr site=$awx_site action=$awx_php_action '
+                      'rule=php, "$request_method $uri"';
+
 # --- Rate limits --------------------------------------------------------------------------
 map "$request_method:$uri?$arg_rest_route" $awx_endpoint {
     default "";

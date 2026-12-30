@@ -74,6 +74,7 @@ server {
         try_files $uri $uri/ /index.php?$args;
     }
     location ~ \.php$ {
+        include /etc/nginx/common/php-allowlist.conf;
         try_files $uri =404;
         include fastcgi_params;
         fastcgi_index index.php;
@@ -152,6 +153,7 @@ server {
         try_files $uri $uri/ /index.php?$args;
     }
     location ~ \.php$ {
+        include /etc/nginx/common/php-allowlist.conf;
         try_files $uri =404;
         include fastcgi_params;
         fastcgi_index index.php;

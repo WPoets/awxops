@@ -29,6 +29,10 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
   | `scanner` | User agents of tools such as `sqlmap`, `nikto` and `masscan` |
 
   Matches go to `/var/log/awxops/waf/waf.log` with the time, address, site, rule, method and path. The query string is left out, because it can hold passwords and tokens. The log rotates daily or at 10 MB, and 7 files are kept. If a rule gets in the way of a plugin, use `--waf-skip=<rule>` or `--waf-skip-path=<path>`. The filter doesn't read POST bodies.
+- **PHP allowlist** (`--php-allowlist`, `block` on new WordPress sites, `log` on older and imported ones): visitors can only start the PHP files that WordPress expects them to open: `index.php`, `wp-login.php`, `wp-cron.php`, `wp-comments-post.php`, a few more by exact name, and the files directly in `wp-admin`, `wp-admin/network` and `wp-admin/user`. Every other PHP file that exists answers `403`, so a planted `wp-xz.php` or `wp-content/plugins/x/shell.php` doesn't run. Code that WordPress loads itself isn't affected.
+  - Some plugins have a file that a browser or payment provider opens directly. Allow it with `--php-allow-path=/wp-content/plugins/my-plugin/` (a folder and everything in it) or `--php-allow-path=/index-bootstrap.php` (one file). PHP in uploads, cache and upgrade folders stays blocked.
+  - Matches go to the same log with `rule=php`. They don't count for a Fail2Ban ban, because a normal visitor can open such a file too.
+  - It doesn't stop malicious code in a file that WordPress loads or that visitors may open. The audit looks for that.
 - **Nginx Edge Rate Limiting (`limit_req_zone`)**:
   - `/wp-login.php`: `1 req/sec`, `burst=5`, returning HTTP `429` before touching PHP-FPM or MariaDB (stops credential stuffing with near-zero CPU/RAM).
   - `/xmlrpc.php`: Denied (`403`/`444`) by default.

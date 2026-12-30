@@ -1004,6 +1004,7 @@ const CLOUDFLARE_REALIP_CONF: &str = "/etc/nginx/conf.d/01-cloudflare-realip.con
 const CLOUDFLARE_RANGES_CONF: &str = "/etc/nginx/conf.d/01-awxops-cloudflare-ranges.conf";
 const NGINX_SECURITY_CONF: &str = "/etc/nginx/conf.d/02-awxops-security.conf";
 const REQUEST_GUARD_CONF: &str = "/etc/nginx/common/request-guard.conf";
+const PHP_ALLOWLIST_CONF: &str = "/etc/nginx/common/php-allowlist.conf";
 pub const WAF_LOG_DIR: &str = "/var/log/awxops/waf";
 pub const AWXOPS_LOG_FORMAT_CONF: &str = "/etc/nginx/conf.d/00-awxops-log-format.conf";
 pub const WPROCKET_COMMON_CONF: &str = "/etc/nginx/common/wprocket.conf";
@@ -1041,6 +1042,7 @@ fn own_config_sets(nginx_dir: &Path, check_nginx_conf: bool, directive: &str) ->
 pub fn ensure_nginx_shared_configs(tx: &mut ConfigTransaction, cfg: &AwxConfig) -> Result<()> {
     let current = [
         REQUEST_GUARD_CONF,
+        PHP_ALLOWLIST_CONF,
         NGINX_SECURITY_CONF,
         WPROCKET_COMMON_CONF,
         AWXOPS_LOG_FORMAT_CONF,
@@ -1123,6 +1125,7 @@ pub fn stage_nginx_shared_configs(
         0o644,
     );
     tx.write_file(REQUEST_GUARD_CONF, RequestGuardTemplate.render()?, 0o644);
+    tx.write_file(PHP_ALLOWLIST_CONF, PhpAllowlistTemplate.render()?, 0o644);
     tx.write_file(
         "/etc/nginx/snippets/security-headers-base.conf",
         SecurityHeadersBaseTemplate.render()?,

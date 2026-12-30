@@ -135,13 +135,15 @@ Every WordPress type (`--wp`, `--wpfc`, `--wpredis`, `--wprocket`, `--wpce`, `--
 
 **Hardening Flags (`site create` and `site update`):**
 
-What each one does is in [05 §1](05-SECURITY-MONITORING.md). New sites start from `[security]` in `config.toml` (02 §4.5). Sites created before v0.2.0 start with `--waf=log`, rate limits on, `--csp=report` and everything else off.
+What each one does is in [05 §1](05-SECURITY-MONITORING.md). New sites start from `[security]` in `config.toml` (02 §4.5). Sites created before v0.2.0 start with `--waf=log`, `--php-allowlist=log`, rate limits on, `--csp=report` and everything else off.
 
 | Flag | Values | New site | Effect |
 | :--- | :--- | :--- | :--- |
 | `--waf` | `block`, `log`, `off` | `block` | Request filter for attacks in URLs and for scanners |
 | `--waf-skip` | `sqli,xss,traversal,nullbyte,linebreak,sysfile,rce,scanner` or `none` | `none` | Rules that don't apply to this site |
 | `--waf-skip-path` | URL path prefixes or `none` | `none` | Paths that the filter ignores |
+| `--php-allowlist` | `block`, `log`, `off` | `block` | Only WordPress's own entry points can be opened as PHP files |
+| `--php-allow-path` | files, folders ending in `/`, or `none` | `none` | Other PHP files that this site needs |
 | `--rate-limits` | `on`, `off` | `on` | Limits on the REST API, `admin-ajax.php`, comments and connections |
 | `--login-ip` | addresses, CIDRs or `off` | `off` | Only these addresses can open the login page and WP Admin |
 | `--hide-users` | `on`, `off` | `on` | No usernames for visitors who aren't logged in |
@@ -159,7 +161,7 @@ What each one does is in [05 §1](05-SECURITY-MONITORING.md). New sites start fr
 | `--auto-update-exclude` | slugs or `none` | `none` | Plugins and themes that nightly updates leave alone |
 
 - `--readonly-code`, `--egress-filter` and `--redis-isolation` need the site's own Linux user, so with `--pool=shared` they are off by default and exit `2` when turned on.
-- `--readonly-code`, `--redis-isolation`, `--hide-users`, `--app-passwords`, `--require-2fa`, `--admin-alerts` and `--auto-update` apply to WordPress sites only.
+- `--readonly-code`, `--redis-isolation`, `--hide-users`, `--app-passwords`, `--require-2fa`, `--admin-alerts`, `--php-allowlist` and `--auto-update` apply to WordPress sites only.
 - `site clone` copies the settings. `site info` shows them.
 
 **WordPress Provisioning Flags:**

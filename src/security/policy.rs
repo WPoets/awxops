@@ -37,6 +37,11 @@ pub struct SiteSecurity {
     pub waf: String,
     pub waf_skip: Vec<String>,
     pub waf_skip_paths: Vec<String>,
+    /// PHP files that visitors start by URL although WordPress doesn't expect it: `block`, `log`
+    /// or `off`
+    pub php_allowlist: String,
+    /// Such files that this site needs. A folder ends in `/`
+    pub php_allow_paths: Vec<String>,
     pub rate_limits: bool,
     /// Empty: everyone may open the login page and WP Admin
     pub login_ips: Vec<String>,
@@ -72,6 +77,8 @@ impl Default for SiteSecurity {
             waf: "log".to_string(),
             waf_skip: Vec::new(),
             waf_skip_paths: Vec::new(),
+            php_allowlist: "log".to_string(),
+            php_allow_paths: Vec::new(),
             rate_limits: true,
             login_ips: Vec::new(),
             hide_users: false,
@@ -98,6 +105,11 @@ impl SiteSecurity {
     pub fn for_new_site(cfg: &SecurityConfig, is_wp: bool, isolated: bool) -> Self {
         Self {
             waf: cfg.waf.clone(),
+            php_allowlist: if is_wp {
+                cfg.php_allowlist.clone()
+            } else {
+                "off".to_string()
+            },
             hide_users: is_wp && cfg.hide_users,
             require_2fa: is_wp && cfg.require_2fa,
             admin_alerts: is_wp && cfg.admin_alerts,
@@ -133,6 +145,21 @@ impl SiteSecurity {
                 if !p.starts_with('/') || p.len() < 2 || !p.chars().all(is_safe_path_char) {
                     return Err(AwxError::InvalidArgs(format!(
                         "Invalid --waf-skip-path '{p}'; expected the start of a URL path, e.g. /wp-json/my-plugin/"
+                    )));
+                }
+            }
+        }
+        if let Some(ref v) = f.php_allowlist {
+            self.php_allowlist = one_of("--php-allowlist", v, &["block", "log", "off"])?;
+        }
+        if let Some(ref v) = f.php_allow_path {
+            self.php_allow_paths = list_or_none(v);
+            for p in &self.php_allow_paths {
+                let is_path = p.starts_with('/') && p.len() > 1 && !p.contains("//");
+                let ends_well = p.ends_with('/') || p.ends_with(".php");
+                if !is_path || !ends_well || !p.chars().all(is_safe_path_char) {
+                    return Err(AwxError::InvalidArgs(format!(
+                        "Invalid --php-allow-path '{p}'; expected a folder like /wp-content/plugins/my-plugin/ or a file like /tool.php"
                     )));
                 }
             }
@@ -226,7 +253,11 @@ impl SiteSecurity {
 
     /// The settings as `flag=value`, for `site info`.
     pub fn summary(&self) -> Vec<String> {
-        let mut out = vec![format!("waf={}", self.waf), format!("csp={}", self.csp)];
+        let mut out = vec![
+            format!("waf={}", self.waf),
+            format!("php-allowlist={}", self.php_allowlist),
+            format!("csp={}", self.csp),
+        ];
         for (name, on) in [
             ("rate-limits", self.rate_limits),
             ("hide-users", self.hide_users),
@@ -244,6 +275,7 @@ impl SiteSecurity {
             ("login-ip", &self.login_ips),
             ("waf-skip", &self.waf_skip),
             ("waf-skip-path", &self.waf_skip_paths),
+            ("php-allow-path", &self.php_allow_paths),
             ("writable", &self.writable),
             ("auto-update", &self.auto_update),
             ("auto-update-exclude", &self.auto_update_exclude),
@@ -406,6 +438,11 @@ pub fn nginx_server_block(site: &SiteRecord) -> String {
     } else {
         format!(",{},", sec.waf_skip.join(","))
     };
+    let php_allow = if sec.php_allow_paths.is_empty() {
+        String::new()
+    } else {
+        format!(",{},", sec.php_allow_paths.join(","))
+    };
     let path_ok = if sec.waf_skip_paths.is_empty() {
         "0".to_string()
     } else {
@@ -425,6 +462,8 @@ pub fn nginx_server_block(site: &SiteRecord) -> String {
     set $awx_waf_mode \"{waf}\";
     set $awx_waf_skip \"{skip}\";
     set $awx_waf_path_ok \"{path_ok}\";
+    set $awx_php_mode \"{php_mode}\";
+    set $awx_php_allow \"{php_allow}\";
     set $awx_login_ok \"{login_ok}\";
     set $awx_cf_only \"{cf}\";
     set $awx_limits \"{limits}\";
@@ -432,6 +471,7 @@ pub fn nginx_server_block(site: &SiteRecord) -> String {
     include /etc/nginx/common/request-guard.conf;",
         domain = site.domain,
         waf = sec.waf,
+        php_mode = sec.php_allowlist,
         cf = flag(sec.cloudflare_only),
         limits = flag(sec.rate_limits),
         install = flag(sec.allow_install),
@@ -446,12 +486,18 @@ mod tests {
     fn stored_settings_of_an_older_site_change_nothing_risky() {
         let old: SiteSecurity = serde_json::from_str("{}").unwrap();
         assert_eq!(old, SiteSecurity::default());
-        assert_eq!(old.waf, "log");
+        assert_eq!(
+            (old.waf.as_str(), old.php_allowlist.as_str()),
+            ("log", "log")
+        );
         assert!(!old.readonly_code && !old.require_2fa && !old.redis_isolated);
         assert!(old.hsts_subdomains);
 
         let new = SiteSecurity::for_new_site(&SecurityConfig::default(), true, true);
-        assert_eq!(new.waf, "block");
+        assert_eq!(
+            (new.waf.as_str(), new.php_allowlist.as_str()),
+            ("block", "block")
+        );
         assert!(new.readonly_code && !new.redis_isolated && !new.hsts_subdomains);
         let own_redis = SecurityConfig {
             redis_isolation: true,
@@ -480,6 +526,22 @@ mod tests {
             },
             SecurityFlags {
                 waf_skip_path: some("/a\" 1; }"),
+                ..Default::default()
+            },
+            SecurityFlags {
+                php_allowlist: some("on"),
+                ..Default::default()
+            },
+            SecurityFlags {
+                php_allow_path: some("/"),
+                ..Default::default()
+            },
+            SecurityFlags {
+                php_allow_path: some("/a|b/"),
+                ..Default::default()
+            },
+            SecurityFlags {
+                php_allow_path: some("/wp-content/plugins/x"),
                 ..Default::default()
             },
             SecurityFlags {
@@ -522,6 +584,7 @@ mod tests {
             waf_skip: some("sqli,xss"),
             login_ip: some("203.0.113.5,2001:db8::/32"),
             writable: some("/wp-content/languages/"),
+            php_allow_path: some("/bs.php,/wp-content/plugins/x/"),
             auto_update: some("all"),
             hide_users: some("on"),
             ..Default::default()
@@ -529,6 +592,12 @@ mod tests {
         .unwrap();
         assert_eq!(s.login_ips.len(), 2);
         assert_eq!(s.writable, ["wp-content/languages"]);
+        let site = SiteRecord {
+            security: s.clone(),
+            ..Default::default()
+        };
+        assert!(nginx_server_block(&site)
+            .contains("set $awx_php_allow \",/bs.php,/wp-content/plugins/x/,\";"));
         assert_eq!(s.auto_update, UPDATE_KINDS);
         assert!(s.hide_users && s.needs_mu_plugin());
     }

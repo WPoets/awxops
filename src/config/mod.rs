@@ -190,6 +190,7 @@ impl Default for CloudflareSslConfig {
 #[serde(default)]
 pub struct SecurityConfig {
     pub waf: String,
+    pub php_allowlist: String,
     pub hide_users: bool,
     pub require_2fa: bool,
     pub admin_alerts: bool,
@@ -215,6 +216,7 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             waf: "block".to_string(),
+            php_allowlist: "block".to_string(),
             hide_users: true,
             require_2fa: true,
             admin_alerts: true,

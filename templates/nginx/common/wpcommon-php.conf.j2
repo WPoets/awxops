@@ -3,6 +3,7 @@ location / {
 }
 
 location ~ \.php$ {
+    include /etc/nginx/common/php-allowlist.conf;
     try_files $uri =404;
     include fastcgi_params;
     fastcgi_index index.php;

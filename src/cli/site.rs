@@ -193,6 +193,12 @@ pub struct SecurityFlags {
     /// URL paths, by their first characters, that the filter ignores (or `none`)
     #[arg(long, value_name = "PATH[,PATH...]")]
     pub waf_skip_path: Option<String>,
+    /// PHP files that visitors open directly although WordPress doesn't expect it: block, only log, or allow
+    #[arg(long, value_name = "block|log|off")]
+    pub php_allowlist: Option<String>,
+    /// Such PHP files that this site needs: files, or folders ending in / (or `none`)
+    #[arg(long, value_name = "PATH[,PATH...]")]
+    pub php_allow_path: Option<String>,
     /// Limit how fast one visitor can use the REST API, admin-ajax and comments
     #[arg(long, value_name = "on|off")]
     pub rate_limits: Option<String>,

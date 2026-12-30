@@ -46,6 +46,8 @@ api_token_env = "AWXOPS_CF_TOKEN"
 [security]
 # Block obvious attack requests: block, log (only write them to the log) or off
 waf = "block"
+# PHP files that visitors open directly although WordPress doesn't expect it: block, log or off
+php_allowlist = "block"
 # Hide usernames from visitors (REST API, ?author=N, sitemaps)
 hide_users = true
 # Administrators and editors must set up two-factor login

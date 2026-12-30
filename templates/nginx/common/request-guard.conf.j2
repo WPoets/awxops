@@ -1,6 +1,8 @@
 # Managed by awxops: applies conf.d/02-awxops-security.conf to one site, before the page cache
 # and PHP. The variables are set in the site's `server` block.
 access_log /var/log/awxops/waf/waf.log awxops_waf if=$awx_waf_action;
+set $awx_php_found 0;
+access_log /var/log/awxops/waf/waf.log awxops_php if=$awx_php_log;
 
 if ($awx_origin_denied) { return 403; }
 if ($awx_login_denied) { return 403; }

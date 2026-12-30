@@ -1,4 +1,5 @@
 [Definition]
-# Only blocked requests count. In log-only mode a site is still finding out which rules fit.
-failregex = ^\s*<HOST> site=\S+ action=block rule=
+# Only blocked requests count. In log-only mode a site is still finding out which rules fit. `php` is
+# a real file that the site doesn't allow yet, which a normal visitor can come across too.
+failregex = ^\s*<HOST> site=\S+ action=block rule=(?!php,)
 ignoreregex =

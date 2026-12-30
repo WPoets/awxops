@@ -36,7 +36,7 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
 - **Nginx Edge Rate Limiting (`limit_req_zone`)**:
   - `/wp-login.php`: `1 req/sec`, `burst=5`, returning HTTP `429` before touching PHP-FPM or MariaDB (stops credential stuffing with near-zero CPU/RAM).
   - `/xmlrpc.php`: Denied (`403`/`444`) by default.
-  - REST API and `admin-ajax.php`: 10 requests a second each, with a burst of 60. Comments: 6 a minute, with a burst of 5. At most 60 connections per address, not counting images, scripts and other files. `--rate-limits=off` turns these four off for a site. Private addresses are exempt, because a load balancer there stands for many visitors.
+  - REST API and `admin-ajax.php`: 10 requests a second each, with a burst of 60. Batches of REST requests (`/wp-json/batch/v1`): 1 a second, with a burst of 20. Comments: 6 a minute, with a burst of 5. At most 60 connections per address, not counting images, scripts and other files. `--rate-limits=off` turns these five off for a site. Private addresses are exempt, because a load balancer there stands for many visitors.
   - Requests that declare more than about 100 KB for login, 1 MB for comments or 10 MB for the REST API are refused. Media uploads keep the site's upload limit.
   - Sites behind Cloudflare are limited by the visitor's own IP (03 §2.5).
 - **Fail2Ban (Minimal Footprint Mode)**:
@@ -68,6 +68,7 @@ When installing WordPress via WP-CLI, `awxops` automatically configures:
    - `--hide-users`: the REST API, `?author=N` and the sitemap don't reveal usernames to visitors. Author pages keep working.
    - `--app-passwords`: application passwords for everyone, nobody or some roles. They stay on by default, because integrations such as MCP use them.
    - `--admin-alerts`: an alert when an administrator is added, a user becomes one, or an administrator's email or password changes. The nightly audit also finds administrators that were added directly in the database.
+   - `--lock-batch-api`: `/wp-json/batch/v1` answers `401` to visitors who aren't logged in. One request there runs up to 25 others that no rate limit or log sees. WordPress uses it only in WP Admin. WooCommerce's cart has a batch address of its own (`/wp-json/wc/store/v1/batch`), which stays open.
    - `--login-ip`: only the listed addresses can open `wp-login.php` and `/wp-admin/`, enforced in Nginx. `admin-ajax.php` and `admin-post.php` stay public. The password form of protected posts uses `wp-login.php`, so it stops working for other visitors.
 7. **Files that Nginx never serves**: database files and dumps, credentials, logs, copies of `wp-config.php`, archives of the whole site, backup plugins' folders, other PHP extensions such as `.phtml`, and PHP in `uploads`, `cache` and `upgrade`. The exact rules are in 03 §2.4.
 8. **Browser protection**:

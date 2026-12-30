@@ -218,6 +218,9 @@ pub struct SecurityFlags {
     /// Alert when an administrator is added or their email or password changes
     #[arg(long, value_name = "on|off")]
     pub admin_alerts: Option<String>,
+    /// Only logged-in users may send batches of requests to the REST API
+    #[arg(long, value_name = "on|off")]
+    pub lock_batch_api: Option<String>,
     /// Stop PHP from changing the site's code; update with `awxops update` instead of WP Admin
     #[arg(long, value_name = "on|off")]
     pub readonly_code: Option<String>,

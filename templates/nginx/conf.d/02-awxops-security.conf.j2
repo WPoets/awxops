@@ -125,6 +125,9 @@ map "$request_method:$uri?$arg_rest_route" $awx_endpoint {
     "~*^POST:(?:/[^/]+)?/xmlrpc\.php" login;
     "~*^POST:(?:/[^/]+)?/wp-comments-post\.php" comment;
     "~*^[A-Z]+:(?:/[^/]+)?/wp-admin/admin-ajax\.php" ajax;
+    # One of these stands for up to 25 requests
+    "~*^[A-Z]+:(?:/[^/]+)?/wp-json/batch(?:/|\?)" batch;
+    "~*^[A-Z]+:[^?]*\?(?:/|%2f)*batch(?:/|%2f|$)" batch;
     "~*^[A-Z]+:(?:/[^/]+)?/wp-json/wp/v2/media" media;
     "~*^[A-Z]+:[^?]*\?/wp/v2/media" media;
     "~*^[A-Z]+:(?:/[^/]+)?/wp-json[/?]" rest;
@@ -145,6 +148,10 @@ map "$awx_limits:$awx_private_addr:$awx_endpoint" $awx_api_key {
     default "";
     "~^1:0:(?:rest|media)" $binary_remote_addr;
 }
+map "$awx_limits:$awx_private_addr:$awx_endpoint" $awx_batch_key {
+    default "";
+    "1:0:batch" $binary_remote_addr;
+}
 map "$awx_limits:$awx_private_addr:$awx_endpoint" $awx_ajax_key {
     default "";
     "1:0:ajax" $binary_remote_addr;
@@ -160,6 +167,7 @@ map "$awx_limits:$awx_private_addr:$uri" $awx_conn_key {
     "~^1:0:" $binary_remote_addr;
 }
 limit_req_zone $awx_api_key zone=awx_api:2m rate=10r/s;
+limit_req_zone $awx_batch_key zone=awx_batch:1m rate=1r/s;
 limit_req_zone $awx_ajax_key zone=awx_ajax:2m rate=10r/s;
 limit_req_zone $awx_comment_key zone=awx_comment:1m rate=6r/m;
 limit_conn_zone $awx_conn_key zone=awx_conn:2m;
@@ -170,7 +178,7 @@ map "$awx_endpoint:$content_length:$http_transfer_encoding" $awx_body_too_large 
     default 0;
     "~^login:[0-9]{6,}:" 1;
     "~^comment:[0-9]{7,}:" 1;
-    "~^rest:[0-9]{8,}:" 1;
+    "~^(?:rest|batch):[0-9]{8,}:" 1;
     "~*^(?:login|comment):[^:]*:.*chunked" 1;
 }
 

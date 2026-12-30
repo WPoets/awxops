@@ -650,6 +650,7 @@ pub struct WpSecurityMuPluginTemplate {
     pub require_2fa: bool,
     pub admin_alerts: bool,
     pub app_passwords: String,
+    pub lock_batch_api: bool,
     pub queue: String,
 }
 
@@ -661,6 +662,7 @@ impl WpSecurityMuPluginTemplate {
             require_2fa: sec.require_2fa,
             admin_alerts: sec.admin_alerts,
             app_passwords: sec.app_passwords.clone(),
+            lock_batch_api: sec.lock_batch_api,
             queue: format!("/var/www/{}/tmp/admin-events.log", site.domain),
         }
     }

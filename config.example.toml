@@ -54,6 +54,8 @@ hide_users = true
 require_2fa = true
 # Alert when an administrator is added or their email or password changes
 admin_alerts = true
+# Only logged-in users may send batches of requests to the REST API (/wp-json/batch/v1)
+lock_batch_api = true
 # PHP can't change the site's code; update with `awxops update`, not in WP Admin
 readonly_code = true
 # false: sites share Redis, each with its own database. true: every site gets its own instance

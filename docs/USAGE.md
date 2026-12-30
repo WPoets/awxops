@@ -321,6 +321,7 @@ A site made with `--pool=shared` runs as the same Linux user as the other shared
 | Two-factor login | Administrators and editors must set it up at their next login | `--require-2fa=off` |
 | Request filter | Requests that look like attacks get `403` | `--waf=log` |
 | PHP allowlist | A PHP file that isn't one of WordPress's own entry points gets `403` when it is opened by its URL | `--php-allowlist=log` |
+| REST batch lock | `/wp-json/batch/v1` gets `401` without a login. A public page that sends batches stops working; WooCommerce's cart uses another address | `--lock-batch-api=off` |
 | Outgoing filter | PHP can't reach private addresses. Allow one with `egress_allow` in `config.toml`, then run `awxops sync` | `--egress-filter=off` |
 
 To change what new sites start with, edit `[security]` in `/etc/awxops/config.toml`. Optional extras:

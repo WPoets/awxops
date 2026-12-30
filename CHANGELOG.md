@@ -11,6 +11,7 @@ All notable changes to `awxops` are documented in this file.
 - **The audit reports PHP files that belong to nothing**: every PHP file outside WordPress, plugins, themes and must-use plugins, whatever its age. **Your next nightly audit can alert about files of your own.** Look at them, then accept them once with `awxops secure --wp-audit <domain> --accept-changes`.
 - **`awxops secure --harden [<domain>]`** gives older and imported WordPress sites the protections of new ones in one step, with `--dry-run` and a trial mode (`--waf=log`) in which the filters only log.
 - **The audit checks plugins and themes from GitHub**: Every file is compared with the release that it came from. Changed, missing and added files are reported, and so is a version that was never released.
+- **Batches of REST API requests need a login** on new WordPress sites (`--lock-batch-api`), because one request to `/wp-json/batch/v1` can hide 25 others from rate limits and logs. Batches are also limited to 1 request a second on every site. WooCommerce's cart isn't affected. `secure --harden` turns the lock on for older sites.
 
 ### Fixes
 - **`site update --pool=isolated` now isolates the site.** It made a separate PHP pool that still ran as `www-data`, the user of all shared sites. Run it again for sites that you switched earlier; `secure --harden` names them.

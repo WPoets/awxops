@@ -114,13 +114,14 @@ has "2FA not required" 200 "$(login $other)"
 wp config set WP_ENVIRONMENT_TYPE local >/dev/null
 app=$(wp user application-password create ops_e2e mcp --porcelain)
 has "application password" 200 "$(code -u "ops_e2e:$app" "$json/users?context=edit")"
+has "batch for a logged-in user" 207 "$(code -u "ops_e2e:$app" -X POST -H 'Content-Type: application/json' -d '{"requests":[{"method":"POST","path":"/wp/v2/tags","body":{"name":"e2e"}}]}' http://127.0.0.1/wp-json/batch/v1)"
 awxops site update $site --app-passwords=editor >/dev/null
 has "application password of another role" "401|404" "$(code -u "ops_e2e:$app" "$json/users/me")"
 wp user create second second@$site --role=administrator >/dev/null
 has "new administrator is reported" '"event":"created","user":"second"' "$(cat /var/www/$site/tmp/admin-events.log 2>/dev/null; sqlite3 /var/lib/awxops/awxops.db 'select message from alerts_log' 2>/dev/null | sed 's/.*second.*created.*/"event":"created","user":"second"/')"
 
 # Turning it off gives the code back
-awxops site update $site --readonly-code=off --redis-isolation=off --require-2fa=off --hide-users=off --app-passwords=on --admin-alerts=off >/dev/null || fail=$((fail + 1))
+awxops site update $site --readonly-code=off --redis-isolation=off --require-2fa=off --hide-users=off --app-passwords=on --admin-alerts=off --lock-batch-api=off >/dev/null || fail=$((fail + 1))
 has "code owner" awx_ "$(stat -c %U $root/wp-config.php)"
 no "DISALLOW_FILE_MODS stays" grep -q DISALLOW_FILE_MODS $root/wp-config.php
 no "mu-plugin stays" test -e $root/wp-content/mu-plugins/awxops-security.php

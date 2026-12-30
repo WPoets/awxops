@@ -82,6 +82,16 @@ for u in "${allowed[@]}"; do check '200|301|302|400|404' "allow $u" --globoff "$
 check 200 "tinymce loader" "$b/wp-includes/js/tinymce/wp-tinymce.php"
 check "400|401" "MCP request reaches WordPress" -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","method":"tools/list","id":1}' "$b/wp-json/wp/v2/posts"
 
+# Batches of REST requests need a login
+update --lock-batch-api=on
+batch='{"requests":[{"method":"POST","path":"/wp/v2/posts"}]}'
+for u in /wp-json/batch/v1 "/?rest_route=/batch/v1" "/?rest_route=/batch/v1%0a"; do
+    check 401 "batch without a login $u" -X POST -H 'Content-Type: application/json' -d "$batch" "$b$u"
+done
+update --lock-batch-api=off
+check 207 "batch lock turned off" -X POST -H 'Content-Type: application/json' -d "$batch" "$b/wp-json/batch/v1"
+update --lock-batch-api=on
+
 # Exceptions and log-only mode
 update --waf-skip=xss --waf-skip-path=/wp-json/my-plugin/
 check 200 "skipped rule" --globoff "$b/?q=<script>"

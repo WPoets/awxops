@@ -264,6 +264,7 @@ php_allowlist = "block"         # block | log | off
 hide_users = true
 require_2fa = true              # administrators and editors
 admin_alerts = true
+lock_batch_api = true           # /wp-json/batch/v1 needs a login
 readonly_code = true
 redis_isolation = false         # true: own Redis instance per site
 hsts = true                     # sites with a certificate; without subdomains

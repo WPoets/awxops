@@ -445,6 +445,7 @@ if ($awx_waf_action = block) { return 403; }
 if ($awx_body_too_large) { return 413; }
 
 limit_req zone=awx_api burst=60 nodelay;
+limit_req zone=awx_batch burst=20 nodelay;
 limit_req zone=awx_ajax burst=60 nodelay;
 limit_req zone=awx_comment burst=5 nodelay;
 limit_req_status 429;

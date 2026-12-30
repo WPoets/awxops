@@ -50,6 +50,8 @@ pub struct SiteSecurity {
     pub app_passwords: String,
     pub require_2fa: bool,
     pub admin_alerts: bool,
+    /// Only logged-in users may use the REST API's batch endpoint
+    pub lock_batch_api: bool,
     /// PHP can't write to the site's code
     pub readonly_code: bool,
     /// Keep PHP away from cloud metadata, private networks and local services
@@ -85,6 +87,7 @@ impl Default for SiteSecurity {
             app_passwords: "on".to_string(),
             require_2fa: false,
             admin_alerts: false,
+            lock_batch_api: false,
             readonly_code: false,
             egress_filter: false,
             writable: Vec::new(),
@@ -113,6 +116,7 @@ impl SiteSecurity {
             hide_users: is_wp && cfg.hide_users,
             require_2fa: is_wp && cfg.require_2fa,
             admin_alerts: is_wp && cfg.admin_alerts,
+            lock_batch_api: is_wp && cfg.lock_batch_api,
             // Both rely on the site having its own Linux user
             readonly_code: is_wp && isolated && cfg.readonly_code,
             redis_isolated: is_wp && isolated && cfg.redis_isolation,
@@ -148,6 +152,7 @@ impl SiteSecurity {
         out.hide_users |= new.hide_users;
         out.require_2fa |= new.require_2fa;
         out.admin_alerts |= new.admin_alerts;
+        out.lock_batch_api |= new.lock_batch_api;
         out.readonly_code |= new.readonly_code;
         out.egress_filter |= new.egress_filter;
         out.redis_isolated |= new.redis_isolated;
@@ -267,6 +272,11 @@ impl SiteSecurity {
             ("--hide-users", &f.hide_users, &mut self.hide_users),
             ("--require-2fa", &f.require_2fa, &mut self.require_2fa),
             ("--admin-alerts", &f.admin_alerts, &mut self.admin_alerts),
+            (
+                "--lock-batch-api",
+                &f.lock_batch_api,
+                &mut self.lock_batch_api,
+            ),
             ("--readonly-code", &f.readonly_code, &mut self.readonly_code),
             ("--egress-filter", &f.egress_filter, &mut self.egress_filter),
             (
@@ -296,7 +306,11 @@ impl SiteSecurity {
 
     /// Whether any setting is enforced by the `awxops-security` mu-plugin.
     pub fn needs_mu_plugin(&self) -> bool {
-        self.hide_users || self.require_2fa || self.admin_alerts || self.app_passwords != "on"
+        self.hide_users
+            || self.require_2fa
+            || self.admin_alerts
+            || self.lock_batch_api
+            || self.app_passwords != "on"
     }
 
     /// The settings as `flag=value`, for `site info`.
@@ -311,6 +325,7 @@ impl SiteSecurity {
             ("hide-users", self.hide_users),
             ("require-2fa", self.require_2fa),
             ("admin-alerts", self.admin_alerts),
+            ("lock-batch-api", self.lock_batch_api),
             ("readonly-code", self.readonly_code),
             ("redis-isolation", self.redis_isolated),
             ("egress-filter", self.egress_filter),
@@ -546,6 +561,7 @@ mod tests {
         );
         assert!(!old.readonly_code && !old.require_2fa && !old.redis_isolated);
         assert!(old.hsts_subdomains);
+        assert!(!old.needs_mu_plugin());
 
         let new = SiteSecurity::for_new_site(&SecurityConfig::default(), true, true);
         assert_eq!(

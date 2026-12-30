@@ -150,6 +150,7 @@ What each one does is in [05 §1](05-SECURITY-MONITORING.md). New sites start fr
 | `--app-passwords` | `on`, `off` or roles | `on` | WordPress application passwords |
 | `--require-2fa` | `on`, `off` | `on` | Administrators and editors must set up two-factor login |
 | `--admin-alerts` | `on`, `off` | `on` | Alert when an administrator is added or changed |
+| `--lock-batch-api` | `on`, `off` | `on` | Only logged-in users can send batches to the REST API |
 | `--readonly-code` | `on`, `off` | `on` | PHP can't change WordPress, plugins or themes |
 | `--writable` | directories below `htdocs` or `none` | `none` | Exceptions to `--readonly-code` |
 | `--egress-filter` | `on`, `off` | `on` | PHP can't reach cloud metadata, private networks or local services |
@@ -161,7 +162,7 @@ What each one does is in [05 §1](05-SECURITY-MONITORING.md). New sites start fr
 | `--auto-update-exclude` | slugs or `none` | `none` | Plugins and themes that nightly updates leave alone |
 
 - `--readonly-code`, `--egress-filter` and `--redis-isolation` need the site's own Linux user, so with `--pool=shared` they are off by default and exit `2` when turned on.
-- `--readonly-code`, `--redis-isolation`, `--hide-users`, `--app-passwords`, `--require-2fa`, `--admin-alerts`, `--php-allowlist` and `--auto-update` apply to WordPress sites only.
+- `--readonly-code`, `--redis-isolation`, `--hide-users`, `--app-passwords`, `--require-2fa`, `--admin-alerts`, `--lock-batch-api`, `--php-allowlist` and `--auto-update` apply to WordPress sites only.
 - `site clone` copies the settings. `site info` shows them.
 
 **WordPress Provisioning Flags:**

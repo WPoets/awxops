@@ -50,6 +50,18 @@ add_filter('authenticate', function ($user) {
 }, 99);
 add_filter('shake_error_codes', fn($codes) => array_merge($codes, ['awxops_login_failed']));
 {% endif %}
+{%- if lock_batch_api %}
+// --- The REST batch endpoint needs a login -----------------------------------------------------
+// One request to it runs up to 25 others, which hides attacks from rate limits and logs. Themes
+// and plugins use it only for logged-in users.
+
+add_filter('rest_pre_dispatch', function ($result, $server, $request) {
+    if (preg_match('@^/*batch/v1\s*/*$@i', $request->get_route()) && !is_user_logged_in()) {
+        return new WP_Error('awxops_batch_login', 'Log in to use this endpoint.', ['status' => 401]);
+    }
+    return $result;
+}, 0, 3);
+{% endif %}
 {%- if app_passwords == "off" %}
 // --- Application passwords --------------------------------------------------------------------
 

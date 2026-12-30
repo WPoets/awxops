@@ -467,6 +467,34 @@ fn import_mariadb_dump(db_name: &str, sql_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ask before a local archive replaces the live site. Unlike an off-site restore, this one doesn't
+/// save the current state first.
+fn confirm_local_restore(
+    global: &GlobalOpts,
+    domain: &str,
+    archive: &Path,
+    has_db: bool,
+) -> Result<()> {
+    if !archive.is_file() {
+        return Err(AwxError::NotFound(format!(
+            "Backup {} does not exist",
+            archive.display()
+        )));
+    }
+    let what = if has_db {
+        "files and database"
+    } else {
+        "files"
+    };
+    crate::backup::confirm(
+        global,
+        &format!(
+            "Replace the current {what} of {domain} with the backup {}? Everything newer is lost, and the current state is not saved first.",
+            archive.display()
+        ),
+    )
+}
+
 fn restore_backup_archive(
     archive: &Path,
     site_base: &Path,
@@ -714,6 +742,7 @@ pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputCont
                 return Ok(());
             }
 
+            confirm_local_restore(global, &domain, &archive, site.db_name.is_some())?;
             let _lock = crate::util::lock::site_data(&site.slug)?;
             let imported_db = baseline::accept_changes_of(&site, || {
                 harden::with_code_unlocked(&site, || {
@@ -1367,6 +1396,37 @@ mod tests {
         let err = restore_backup_archive(&archive_no_sql, &dst_base, Some("wp_ex"), |_, _| Ok(()))
             .unwrap_err();
         assert!(err.to_string().contains("SQL dump missing"));
+    }
+
+    #[test]
+    fn local_restore_needs_a_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("ex_com-20261227-120000.tar.zst");
+        // `json` never prompts, so the test doesn't depend on a terminal
+        let mut global = GlobalOpts {
+            json: true,
+            dry_run: false,
+            yes: true,
+            profile: "auto".to_string(),
+            verbose: false,
+            quiet: false,
+        };
+
+        let err = confirm_local_restore(&global, "ex.com", &archive, true).unwrap_err();
+        assert!(matches!(err, AwxError::NotFound(_)), "{err}");
+
+        fs::write(&archive, "").unwrap();
+        confirm_local_restore(&global, "ex.com", &archive, true).unwrap();
+
+        global.yes = false;
+        let err = confirm_local_restore(&global, "ex.com", &archive, true).unwrap_err();
+        assert!(matches!(err, AwxError::InvalidArgs(_)), "{err}");
+        let text = err.to_string();
+        assert!(text.contains("files and database of ex.com"), "{text}");
+        assert!(text.contains(&archive.display().to_string()), "{text}");
+        assert!(text.contains("Pass --yes"), "{text}");
+        let err = confirm_local_restore(&global, "ex.com", &archive, false).unwrap_err();
+        assert!(err.to_string().contains("current files of ex.com"), "{err}");
     }
 
     #[test]

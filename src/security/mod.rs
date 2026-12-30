@@ -4,6 +4,7 @@ pub mod first_party;
 pub mod log_forward;
 pub mod policy;
 pub mod raise;
+pub mod releases;
 pub mod vulns;
 
 use std::fs;

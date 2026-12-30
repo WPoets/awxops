@@ -10,6 +10,7 @@ All notable changes to `awxops` are documented in this file.
 - **PHP allowlist**: On new WordPress sites, visitors can only open WordPress's own PHP files, so a planted script doesn't run even if its name looks like WordPress's. Older and imported sites only log what would be blocked until you set `--php-allowlist=block`. Allow a plugin's own file or folder with `--php-allow-path`. Run `sudo awxops sync` after upgrading.
 - **The audit reports PHP files that belong to nothing**: every PHP file outside WordPress, plugins, themes and must-use plugins, whatever its age. **Your next nightly audit can alert about files of your own.** Look at them, then accept them once with `awxops secure --wp-audit <domain> --accept-changes`.
 - **`awxops secure --harden [<domain>]`** gives older and imported WordPress sites the protections of new ones in one step, with `--dry-run` and a trial mode (`--waf=log`) in which the filters only log.
+- **The audit checks plugins and themes from GitHub**: Every file is compared with the release that it came from. Changed, missing and added files are reported, and so is a version that was never released.
 
 ### Fixes
 - **`site update --pool=isolated` now isolates the site.** It made a separate PHP pool that still ran as `www-data`, the user of all shared sites. Run it again for sites that you switched earlier; `secure --harden` names them.

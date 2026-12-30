@@ -19,6 +19,7 @@ use crate::error::{AwxError, Result};
 use crate::os::users::run_as_user;
 use crate::security::vulns::compare;
 use crate::util::http::{get_bytes, get_text};
+use crate::util::tx::atomic_write_file;
 
 const DIR: &str = "/var/lib/awxops/github";
 const MAX_PACKAGE: usize = 512 * 1024 * 1024;
@@ -281,6 +282,73 @@ fn is_version(tag: &str) -> bool {
         .starts_with(|c: char| c.is_ascii_digit())
 }
 
+/// SHA-256 of every file of a release, by its path.
+pub type Checksums = BTreeMap<String, String>;
+
+/// Lists kept per repository. Sites can use different versions
+const KEEP_CHECKSUMS: usize = 6;
+
+pub fn hash_file(path: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Call `each` with the path below `root` of everything in it that isn't a folder.
+pub fn walk(root: &Path, each: &mut dyn FnMut(&str, &fs::DirEntry) -> Result<()>) -> Result<()> {
+    fn inner(
+        dir: &Path,
+        below: &str,
+        each: &mut dyn FnMut(&str, &fs::DirEntry) -> Result<()>,
+    ) -> Result<()> {
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            let rel = format!("{below}{}", e.file_name().to_string_lossy());
+            if e.file_type()?.is_dir() {
+                inner(&e.path(), &format!("{rel}/"), each)?;
+            } else {
+                each(&rel, &e)?;
+            }
+        }
+        Ok(())
+    }
+    inner(root, "", each)
+}
+
+/// In the format of `sha256sum`. A name with a line break is left out, and so reported later.
+fn save_checksums(file: &Path, root: &Path) -> Result<()> {
+    let mut text = String::new();
+    walk(root, &mut |rel, e| {
+        if !rel.contains('\n') {
+            text.push_str(&format!("{}  {rel}\n", hash_file(&e.path())?));
+        }
+        Ok(())
+    })?;
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    fs::create_dir_all(dir)?;
+    atomic_write_file(file, text.as_bytes(), 0o600)?;
+
+    let mut old: Vec<_> = fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    old.sort();
+    for (_, path) in old.iter().rev().skip(KEEP_CHECKSUMS) {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
+fn load_checksums(file: &Path) -> Option<Checksums> {
+    let list: Checksums = fs::read_to_string(file)
+        .ok()?
+        .lines()
+        .filter_map(|l| l.split_once("  "))
+        .map(|(hash, name)| (name.to_string(), hash.to_string()))
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
 /// An unpacked release.
 pub struct Package {
     root: PathBuf,
@@ -343,6 +411,45 @@ impl Releases {
         Ok(compare(&latest, installed).is_gt().then_some(latest))
     }
 
+    fn checksums_file(&self, owner: &str, repo: &str, tag: &str) -> PathBuf {
+        self.dir
+            .join("checksums")
+            .join(owner)
+            .join(repo)
+            .join(format!("{tag}.sha256"))
+    }
+
+    /// The files of the release that states `version`, saved from an earlier download or
+    /// downloaded now. `None` if the project never published such a release.
+    pub fn checksums(&mut self, source: &Source, version: &str) -> Result<Option<Checksums>> {
+        // The tag can be written differently, such as `v1.2` for 1.2.0
+        let recorded = is_version(&source.tag) && compare(&source.tag, version).is_eq();
+        let tags = if recorded {
+            vec![source.tag.clone()]
+        } else if is_name(version) {
+            vec![version.to_string(), format!("v{version}")]
+        } else {
+            return Ok(None);
+        };
+        for tag in &tags {
+            let file = self.checksums_file(&source.owner, &source.repo, tag);
+            if let Some(list) = load_checksums(&file) {
+                return Ok(Some(list));
+            }
+        }
+        for tag in &tags {
+            match self.package(&source.owner, &source.repo, Some(tag)) {
+                Ok(p) => {
+                    let file = self.checksums_file(&source.owner, &source.repo, &p.tag);
+                    return Ok(load_checksums(&file));
+                }
+                Err(e) if is_missing(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
     fn package(&mut self, owner: &str, repo: &str, tag: Option<&str>) -> Result<Rc<Package>> {
         let release = self.find(owner, repo, tag)?;
         let key = format!("{owner}/{repo}@{}", release.tag);
@@ -350,13 +457,37 @@ impl Releases {
             return Ok(p.clone());
         }
         let package = Rc::new(download(&self.dir, repo, &release)?);
+        save_checksums(
+            &self.checksums_file(owner, repo, &release.tag),
+            &package.root,
+        )?;
         self.packages.insert(key, package.clone());
         Ok(package)
     }
 }
 
+/// GitHub answered, and there is no such release.
+fn is_missing(e: &AwxError) -> bool {
+    e.detail().is_some_and(|d| d.starts_with("HTTP 404"))
+}
+
 fn retry<T>(op: impl FnMut() -> Result<T>) -> Result<T> {
     crate::site::retry_on_transient(op)
+}
+
+/// Unpacked releases of a run that was killed. They can be large.
+fn remove_old_stages(dir: &Path) {
+    let old = |e: &fs::DirEntry| {
+        e.file_name().to_string_lossy().starts_with("stage-")
+            && e.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 86_400))
+    };
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if old(&e) {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 fn download(dir: &Path, repo: &str, release: &Release) -> Result<Package> {
@@ -371,6 +502,7 @@ fn download(dir: &Path, repo: &str, release: &Release) -> Result<Package> {
         }
     }
     fs::create_dir_all(dir)?;
+    remove_old_stages(dir);
     let stage = tempfile::Builder::new().prefix("stage-").tempdir_in(dir)?;
     let archive = stage.path().join("archive");
     fs::write(&archive, &bytes)?;
@@ -662,6 +794,18 @@ mod tests {
         let version = header_version(&p.root, "theme").unwrap();
         assert!(compare(&version, &p.tag).is_eq(), "{version} {}", p.tag);
         assert!(p.folder.is_none());
+        let source = Source {
+            owner: "WPoets".to_string(),
+            repo: "monomyth-fse".to_string(),
+            tag: String::new(),
+            pinned: false,
+        };
+        let list = releases.checksums(&source, &version).unwrap().unwrap();
+        assert_eq!(
+            list["style.css"],
+            hash_file(&p.root.join("style.css")).unwrap()
+        );
+        assert!(releases.checksums(&source, "0.0.0").unwrap().is_none());
     }
 
     #[test]

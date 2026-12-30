@@ -66,6 +66,19 @@ ok "option change" awxops wp $site -- option update blogdescription hello
 has "dashboard installs are off" 1 "$(wp eval 'echo defined("DISALLOW_FILE_MODS") && DISALLOW_FILE_MODS ? 1 : 0;')"
 ok "purge queue" awxops clean --queue $site
 
+# Awesome XP comes from GitHub with the default collection
+xp=$root/wp-content/plugins/awesome-xp
+ok "Awesome XP matches its release" awxops secure --wp-audit $site
+echo '// x' >>$xp/awesome-xp.php; echo '<?php' >$xp/core/x-e2e.php
+audit=$(awxops --json secure --wp-audit $site)
+has "changed release file" 'awesome-xp/awesome-xp.php \(changed\)' "$audit"
+has "added file" 'x-e2e.php \(not part of the release\)' "$audit"
+sed -i 's/^\( *\*\? *Version:\).*/\1 1.0.0/' $xp/awesome-xp.php
+has "old version is reported" 'Awesome XP 1.0.0' "$(awxops secure --vuln-check $site)"
+ok "GitHub update" awxops update $site --plugins --no-backup
+no "GitHub plugin was not updated" grep -q 'Version: 1.0.0' $xp/awesome-xp.php
+ok "clean after the update" awxops secure --wp-audit $site
+
 # PHP files that belong to nothing
 ok "a new site has a clean audit" awxops secure --wp-audit $site
 echo '<?php echo 1;' >$root/wp-e2e.php; mkdir -p $root/old; echo '<?php echo 1;' >$root/old/x.php

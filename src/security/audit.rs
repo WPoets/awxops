@@ -8,10 +8,12 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 
 use crate::cli::GlobalOpts;
+use crate::config::AwxConfig;
 use crate::db::{SiteRecord, StateDb};
 use crate::error::{Result, AUDIT_PROBLEMS_EXIT_CODE};
 use crate::os::users::{require_root, run_as_user_any_status};
 use crate::security::baseline;
+use crate::security::releases::{self, GithubCheck};
 use crate::site::harden;
 use crate::util::output::{OutputContext, PlanStep};
 use crate::wp::{is_wordpress, require_wordpress};
@@ -39,10 +41,15 @@ pub struct WpAuditSiteResult {
     pub plugin_checksums_ok: Option<bool>,
     /// Files of WordPress.org plugins that were changed or added
     pub plugin_file_issues: Vec<String>,
-    /// Plugins without official checksums, usually because they aren't from WordPress.org
+    /// Plugins without official checksums, because they are from neither WordPress.org nor GitHub,
+    /// and Git checkouts
     pub plugins_not_checked: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_check_error: Option<String>,
+    /// Files of plugins and themes from GitHub that differ from their release
+    pub github_file_issues: Vec<String>,
+    /// GitHub plugins and themes that could not be compared
+    pub github_check_errors: Vec<String>,
     /// `wp-config.php`, must-use plugins, drop-ins and administrators that differ from the
     /// accepted state
     pub changed_since_accepted: Vec<String>,
@@ -74,6 +81,7 @@ pub fn handle_audit(
     // Without root, unreadable files would silently pass as clean
     require_root()?;
 
+    let cfg = AwxConfig::load_default_path()?;
     let db = StateDb::open_default()?;
     let sites = match domain {
         Some(d) => vec![require_wordpress(&db, d)?],
@@ -81,7 +89,7 @@ pub fn handle_audit(
     };
     let results: Vec<WpAuditSiteResult> = sites
         .iter()
-        .map(|s| audit_site(s, accept_changes))
+        .map(|s| audit_site(&db, &cfg, s, accept_changes))
         .collect();
     let failed = results.iter().filter(|r| !r.ok).count();
 
@@ -156,6 +164,14 @@ fn print_result(site: &SiteRecord, r: &WpAuditSiteResult, out: &OutputContext) {
         "Plugin files that don't match WordPress.org",
         &r.plugin_file_issues,
     );
+    list(
+        "Files of GitHub plugins and themes that don't match their release",
+        &r.github_file_issues,
+    );
+    list(
+        "GitHub plugins and themes that could not be checked",
+        &r.github_check_errors,
+    );
     if let Some(ref e) = r.baseline_error {
         out.info(format!(
             "  Sensitive files and administrators could not be compared: {e}"
@@ -192,7 +208,12 @@ fn print_result(site: &SiteRecord, r: &WpAuditSiteResult, out: &OutputContext) {
     }
 }
 
-pub fn audit_site(site: &SiteRecord, accept_changes: bool) -> WpAuditSiteResult {
+pub fn audit_site(
+    db: &StateDb,
+    cfg: &AwxConfig,
+    site: &SiteRecord,
+    accept_changes: bool,
+) -> WpAuditSiteResult {
     let webroot = Path::new(&site.webroot);
     let wp_config = webroot.join("wp-config.php");
     let mode = fs::metadata(&wp_config)
@@ -205,7 +226,9 @@ pub fn audit_site(site: &SiteRecord, accept_changes: bool) -> WpAuditSiteResult 
         0o600
     };
     let core = check_core_files(site);
-    let plugins = check_plugin_files(site);
+    let github = releases::check(db, cfg, site);
+    let mut plugins = check_plugin_files(site);
+    plugins.leave_out(&github);
     let (changed, baseline_error) = match baseline::check(site, accept_changes) {
         Ok(c) => (c, None),
         Err(e) => (
@@ -232,6 +255,8 @@ pub fn audit_site(site: &SiteRecord, accept_changes: bool) -> WpAuditSiteResult 
         plugin_file_issues: plugins.issues,
         plugins_not_checked: plugins.not_checked,
         plugin_check_error: plugins.error,
+        github_file_issues: github.issues,
+        github_check_errors: github.errors,
         changed_since_accepted: changed,
         unexpected_php,
         baseline_error: baseline_error.or(php_error),
@@ -254,6 +279,8 @@ pub fn audit_site(site: &SiteRecord, accept_changes: bool) -> WpAuditSiteResult 
     r.ok = r.wp_config_mode_ok
         && r.core_checksums_ok == Some(true)
         && r.plugin_checksums_ok == Some(true)
+        && r.github_file_issues.is_empty()
+        && r.github_check_errors.is_empty()
         && r.changed_since_accepted.is_empty()
         && r.unexpected_php.is_empty()
         && r.baseline_error.is_none()
@@ -317,6 +344,24 @@ struct PluginCheck {
     issues: Vec<String>,
     not_checked: Vec<String>,
     error: Option<String>,
+}
+
+impl PluginCheck {
+    /// Forget what WordPress.org says about plugins that came from GitHub.
+    fn leave_out(&mut self, github: &GithubCheck) {
+        self.issues
+            .retain(|i| !releases::is_from_github(&github.checked, i));
+        self.not_checked
+            .retain(|n| !github.checked.contains(&format!("plugin/{n}")));
+        for name in &github.not_checked {
+            if !self.not_checked.contains(name) {
+                self.not_checked.push(name.clone());
+            }
+        }
+        if self.ok == Some(false) && self.issues.is_empty() {
+            self.ok = Some(true);
+        }
+    }
 }
 
 fn check_plugin_files(site: &SiteRecord) -> PluginCheck {
@@ -414,6 +459,14 @@ pub fn summarize(r: &WpAuditSiteResult) -> Option<String> {
     for (what, items) in [
         ("changed core files", &r.core_file_issues),
         ("changed plugin files", &r.plugin_file_issues),
+        (
+            "changed files of GitHub plugins or themes",
+            &r.github_file_issues,
+        ),
+        (
+            "GitHub plugins that could not be checked",
+            &r.github_check_errors,
+        ),
         (
             "changes to sensitive files or administrators",
             &r.changed_since_accepted,
@@ -663,6 +716,17 @@ mod tests {
             ["wp-content/plugins/classic-editor/classic-editor.php (checksum does not match)"]
         );
         assert_eq!(changed.not_checked, ["priv"]);
+
+        // The same plugin name on WordPress.org says nothing about one from GitHub
+        let mut from_github = changed;
+        from_github.leave_out(&GithubCheck {
+            checked: ["plugin/classic-editor", "plugin/priv"]
+                .map(String::from)
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(from_github.ok, Some(true));
+        assert!(from_github.issues.is_empty() && from_github.not_checked.is_empty());
 
         let clean = parse_plugin_check("Success: Verified 3 of 3 plugins.", "");
         assert_eq!(clean.ok, Some(true));

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -122,7 +122,7 @@ pub fn handle_daily(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> 
     if cfg.security.vulnerability_check {
         daily.vulnerabilities(&wordpress);
     }
-    if cfg.security.daily_digest {
+    if cfg.security.daily_digest && crate::monitor::alerts::has_channel(&cfg) {
         let text = digest(&sites, daily.now);
         daily.report("digest", "info", "digest", &text);
     }
@@ -364,12 +364,53 @@ fn parse_pending(apt: &str) -> Vec<String> {
     names
 }
 
-/// Lines of the newest part of a log, at most `max` bytes, one at a time.
-fn newest_lines(path: &str, max: u64, mut line: impl FnMut(&str)) {
+/// `name` and its rotated files in `dir` that were written to since then.
+fn rotated(dir: &Path, name: &str, since: DateTime<Utc>) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(|f| f.strip_prefix(name))
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+                .filter(|e| {
+                    e.metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| DateTime::<Utc>::from(t) >= since)
+                })
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Lines of the newest part of a log, at most `max` bytes, one at a time. Compressed logs are
+/// read from the start.
+fn newest_lines(path: &Path, max: u64, line: impl FnMut(&str)) {
+    if path.extension().is_some_and(|x| x == "gz") {
+        let child = Command::new("gzip")
+            .arg("-dc")
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else { return };
+        if let Some(text) = child.stdout.take() {
+            each_line(text.take(max), line);
+        }
+        let _ = child.wait();
+        return;
+    }
     let Ok(mut f) = File::open(path) else { return };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let _ = f.seek(SeekFrom::Start(len.saturating_sub(max)));
-    let mut reader = BufReader::new(f.take(max));
+    each_line(f.take(max), line);
+}
+
+fn each_line(text: impl Read, mut line: impl FnMut(&str)) {
+    let mut reader = BufReader::new(text);
     let mut buf = Vec::new();
     while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
         line(&String::from_utf8_lossy(&buf));
@@ -381,24 +422,21 @@ fn digest(sites: &[SiteRecord], now: DateTime<Utc>) -> String {
     let since = now - chrono::Duration::hours(24);
     let mut blocked: BTreeMap<String, u64> = BTreeMap::new();
     let mut logged = 0u64;
-    for file in ["waf.log.1", "waf.log"] {
-        newest_lines(
-            &format!("{}/{file}", crate::stack::WAF_LOG_DIR),
-            32 * 1024 * 1024,
-            |l| match waf_entry(l, since) {
-                Some((site, true)) => *blocked.entry(site.to_string()).or_default() += 1,
-                Some((_, false)) => logged += 1,
-                None => {}
-            },
-        );
+    for file in rotated(Path::new(crate::stack::WAF_LOG_DIR), "waf.log", since) {
+        newest_lines(&file, 32 * 1024 * 1024, |l| match waf_entry(l, since) {
+            Some((site, true)) => *blocked.entry(site.to_string()).or_default() += 1,
+            Some((_, false)) => logged += 1,
+            None => {}
+        });
     }
     let mut limited = 0u64;
     for site in sites {
-        newest_lines(
-            &format!("/var/www/{}/logs/access.log", site.domain),
-            32 * 1024 * 1024,
-            |l| limited += u64::from(is_limited_login(l, since)),
-        );
+        let dir = PathBuf::from(format!("/var/www/{}/logs", site.domain));
+        for file in rotated(&dir, "access.log", since) {
+            newest_lines(&file, 32 * 1024 * 1024, |l| {
+                limited += u64::from(is_limited_login(l, since))
+            });
+        }
     }
     let total: u64 = blocked.values().sum();
     let mut top: Vec<(&String, &u64)> = blocked.iter().collect();
@@ -494,6 +532,33 @@ mod tests {
                    Inst nano [1] (2 Ubuntu:24.04/noble-updates [arm64])\n\
                    Inst libc6 [1] (3 Debian-Security:12/stable-security [amd64])\nConf perl (5.2)\n";
         assert_eq!(parse_pending(apt), ["libc6 3", "perl 5.2"]);
+    }
+
+    #[test]
+    fn rotated_logs_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+        put("waf.log", "a\n");
+        put("waf.log.1", "b\nc\n");
+        put("waf.logs", "no\n");
+        put("other.log", "no\n");
+        let gz = Command::new("gzip")
+            .arg(dir.path().join("waf.log.1"))
+            .status();
+        assert!(gz.unwrap().success());
+        let read = |since| {
+            let mut lines = Vec::new();
+            for f in rotated(dir.path(), "waf.log", since) {
+                newest_lines(&f, 1024, |l| lines.push(l.trim().to_string()));
+            }
+            lines.sort();
+            lines
+        };
+        assert_eq!(
+            read(Utc::now() - chrono::Duration::hours(24)),
+            ["a", "b", "c"]
+        );
+        assert!(read(Utc::now() + chrono::Duration::hours(1)).is_empty());
     }
 
     #[test]

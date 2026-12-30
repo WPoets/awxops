@@ -118,6 +118,17 @@ map "$awx_php_found:$awx_php_action" $awx_php_log {
 log_format awxops_php '$time_iso8601 $remote_addr site=$awx_site action=$awx_php_action '
                       'rule=php, "$request_method $uri"';
 
+# --- Access logs -----------------------------------------------------------------------------
+# Every request is logged, except static files that were sent. /css/ and /js/ always are: plugins
+# such as Awesome Enterprise answer there with PHP.
+map "$status:$uri" $awx_access_log {
+    default 1;
+    "~*^(?:200|206|304):(?!(?:/(?!wp-)[^/]+)?/(?:css|js)/).*\.(?:css|js|mjs|jpe?g|gif|png|webp|avif|svgz?|ico|woff2?|ttf|eot)$" 0;
+}
+# With its query string, and only used while logs are sent to another server
+log_format awxops_forward 'site=$awx_site $remote_addr - $remote_user [$time_local] "$request" '
+                          '$status $body_bytes_sent "$http_referer" "$http_user_agent"';
+
 # --- Rate limits --------------------------------------------------------------------------
 map "$request_method:$uri?$arg_rest_route" $awx_endpoint {
     default "";

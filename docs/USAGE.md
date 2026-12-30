@@ -307,7 +307,7 @@ sudo awxops monitor test-alert                # Uses /etc/awxops/monitor.env (mo
 ```bash
 sudo awxops secure --harden old.example.com --dry-run      # what would change
 sudo awxops secure --harden old.example.com --waf=log      # 1. all protections, but filters only write to the log
-sudo grep 'site=old.example.com ' /var/log/awxops/waf/waf.log   # after a few days: exceptions needed?
+sudo zgrep -h 'site=old.example.com ' /var/log/awxops/waf/waf.log*   # after a few days: exceptions needed?
 sudo awxops secure --harden old.example.com                # 2. then let them block
 sudo awxops secure --harden                                # or every WordPress site, one after another
 ```
@@ -568,4 +568,4 @@ It is removed again from the new server and the others continue. Sites already o
 | `/var/lib/awxops/awxops.db` | SQLite inventory (`meta`, `sites`, `backups`, `backup_runs`, `backup_policies`, `alerts_log`) |
 | `/var/www/<domain>/htdocs/` | Site webroot, owned by the site user (`2750` dirs, `0640` files, `0600` `wp-config.php`); Nginx reads it through the site's group |
 | `/var/www/<domain>/conf/nginx/*.conf` | User-preserved custom Nginx includes |
-| `/var/log/awxops/` | `awxops.log` (CLI actions; `awxops log show`), `monitor.log` (alerts) and `waf/waf.log` (request filter) |
+| `/var/log/awxops/` | `awxops.log` (CLI actions; `awxops log show`), `monitor.log` (alerts) and `waf/waf.log` (request filter). How long logs are kept: [05 §2.6](05-SECURITY-MONITORING.md#26-logs-after-a-break-in) |

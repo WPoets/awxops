@@ -211,7 +211,7 @@ awxops secure [FLAGS]
 - `--vuln-check [<domain>]` : Look up the installed plugins and themes of one site, or all, on wpvulnerability.net, and check Awesome XP and Awesome Enterprise against their first safe versions (05 §2.3). Exits `7` if any is vulnerable.
 - `--harden [<domain>] [--waf=log]` : Raise the security settings of one WordPress site, or all, to what new sites start with (`[security]`, and HSTS if the site has a certificate). Never weakens a setting and keeps exceptions. `--waf=log` makes the request filter and the PHP allowlist only log. Refuses `--readonly-code` and `--egress-filter` for a site without its own Linux user and names the command that gives it one. Stops with exit `6` if a home page breaks, and prints how to undo it.
 - `--reset-2fa <domain> --user=<user>` : Remove a WordPress user's two-factor settings after they lost their device.
-- `--log-forward <host:port> --log-ca <file> [--log-cert <file> --log-key <file>]` : Send the security logs to another server over TLS (05 §2.6). `--log-forward=off` stops it.
+- `--log-forward <host:port> --log-ca <file> [--log-cert <file> --log-key <file>]` : Send the security logs and access logs to another server over TLS (05 §2.7). `--log-forward=off` stops it.
 - `--fix-perms [<domain>]` : Restore the ownership and modes of a site's files, or of every site.
 
 ---

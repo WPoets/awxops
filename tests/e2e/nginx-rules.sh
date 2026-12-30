@@ -106,6 +106,18 @@ total=$((total + 1))
 grep -q hunter2 /var/log/awxops/waf/waf.log && { echo "FAIL query string in the log"; fail=$((fail + 1)); }
 update --waf=block
 
+# Requests that need to be in the access log, and those that only fill it
+mkdir -p "$root/css"; echo x >"$root/css/e2e.css"; chown -R --reference="$root/index.php" "$root/css"; chmod 750 "$root/css"
+for u in /css/e2e.css "/js/e2e-module.js?q=1" /e2e-missing.png /e2e-dump.sql "/wp-includes/js/jquery/jquery.min.js?e2e=1"; do status "$b$u" >/dev/null; done
+sleep 6
+log=/var/www/$site/logs/access.log
+for u in /css/e2e.css "/js/e2e-module.js?q=1" /e2e-missing.png /e2e-dump.sql; do
+    total=$((total + 1)); grep -qF "GET $u " "$log" || { echo "FAIL $u is not in the access log"; fail=$((fail + 1)); }
+done
+total=$((total + 1)); grep -qF "jquery.min.js?e2e=1" "$log" && { echo "FAIL static file in the access log"; fail=$((fail + 1)); }
+rm -rf "$root/css"
+for f in awxops awxops-waf; do total=$((total + 1)); logrotate -d /etc/logrotate.d/$f 2>&1 | grep -qi '^error' && { echo "FAIL logrotate rejects $f"; fail=$((fail + 1)); }; done
+
 # PHP files that WordPress doesn't expect visitors to open
 update --php-allowlist=block --php-allow-path=none
 mkdir -p "$root/wp-content/plugins/e2e"

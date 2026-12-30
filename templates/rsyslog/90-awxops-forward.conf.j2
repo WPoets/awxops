@@ -1,9 +1,6 @@
-# Written by `awxops secure --log-forward`; `--log-forward=off` removes it.
-module(load="imfile")
-
-ruleset(name="awxops_forward") {
+{%- macro forward(name, disk, wait_ms) %}
     action(
-        name="awxops_forward"
+        name="{{ name }}"
         type="omfwd"
         target="{{ host }}"
         port="{{ port }}"
@@ -19,15 +16,22 @@ ruleset(name="awxops_forward") {
         StreamDriver.CertFile="{{ dir }}/cert.pem"
         StreamDriver.KeyFile="{{ dir }}/key.pem"
 {%- endif %}
-        # Kept on disk while the other server is away, at most 50 MB
+        # Kept on disk while the other server is away, up to this much
         queue.type="LinkedList"
         queue.size="2000"
-        queue.filename="awxops_forward"
-        queue.maxDiskSpace="50m"
+        queue.filename="{{ name }}"
+        queue.maxDiskSpace="{{ disk }}"
         queue.saveOnShutdown="on"
+        queue.timeoutEnqueue="{{ wait_ms }}"
         action.resumeRetryCount="-1"
         action.resumeInterval="30"
     )
+{%- endmacro -%}
+# Written by `awxops secure --log-forward`; `--log-forward=off` removes it.
+module(load="imfile")
+
+ruleset(name="awxops_forward") {
+{%- call forward("awxops_forward", "50m", 2000) %}
 }
 
 input(type="imfile" File="/var/log/awxops/waf/waf.log" Tag="awxops-waf:" Severity="warning" Facility="local6" ruleset="awxops_forward")
@@ -36,3 +40,10 @@ input(type="imfile" File="/var/log/fail2ban.log" Tag="fail2ban:" Severity="notic
 
 # Logins and sudo
 auth,authpriv.* call awxops_forward
+
+# Visits, with queues of their own: a flood of them must not push out or hold up the logs above.
+# When the queue is full, new lines are dropped; the sites' own logs still have them.
+ruleset(name="awxops_access" queue.type="LinkedList" queue.size="10000") {
+{%- call forward("awxops_access", "200m", 10) %}
+}
+input(type="imfile" File="/var/log/awxops/forward/access.log" Tag="awxops-access:" Severity="info" Facility="local6" ruleset="awxops_access")

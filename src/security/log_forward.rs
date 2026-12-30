@@ -6,7 +6,7 @@ use std::process::Command;
 
 use askama::Template;
 
-use crate::config::LogForwardConfig;
+use crate::config::{AwxConfig, LogForwardConfig};
 use crate::error::{AwxError, Result};
 use crate::os::systemd::restart;
 use crate::templates::RsyslogForwardTemplate;
@@ -94,6 +94,26 @@ pub fn enable(f: &LogForwardConfig) -> Result<()> {
         atomic_write_file(&path, &pem, 0o640)?;
         own(&path)?;
     }
+    install(&text)
+}
+
+/// Rewrite rsyslog's part after an update of awxops. The certificates are already in place.
+pub fn refresh() -> Result<()> {
+    if !Path::new(CONF).exists() {
+        return Ok(());
+    }
+    let cfg = AwxConfig::load_default_path()?.security.log_forward;
+    if cfg.target.is_empty() {
+        return Ok(());
+    }
+    let text = render(&cfg)?;
+    if fs::read_to_string(CONF)? == text {
+        return Ok(());
+    }
+    install(&text)
+}
+
+fn install(text: &str) -> Result<()> {
     let before = fs::read(CONF).ok();
     atomic_write_file(Path::new(CONF), text.as_bytes(), 0o644)?;
     let check = Command::new("rsyslogd").args(["-N1"]).output()?;
@@ -148,5 +168,6 @@ mod tests {
         f.cert_file = "/cert".into();
         let text = render(&f).unwrap();
         assert!(text.contains("KeyFile") && text.contains("StreamDriverPermittedPeers=\"a.com\""));
+        assert!(text.contains("queue.filename=\"awxops_access\""));
     }
 }

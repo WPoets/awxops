@@ -381,6 +381,11 @@ fn handle_log_forward(
     let mut cfg = AwxConfig::load_default_path()?;
     cfg.security.log_forward = forward.unwrap_or_default();
     cfg.save_to(Path::new(CONFIG_PATH))?;
+    // Nginx writes a copy of the access logs for rsyslog only while they are sent
+    if Path::new("/etc/nginx/nginx.conf").exists() {
+        crate::stack::ensure_waf_log()?;
+        crate::stack::apply_nginx_shared_configs(&cfg)?;
+    }
     if global.json {
         out.print_json_ok(&serde_json::json!({ "actions": [action] }));
     } else {

@@ -15,28 +15,24 @@
 # Block dotfiles except ACME /.well-known/
 location ~ /\.(?!well-known).* {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
 # Block wp-config copies, database files, credentials, backups, logs & config files, whatever their name
 location ~* (?:/(?:readme\.html|license\.txt|error_log|wp-config[^/]*\.(?:php[^/]*|txt))|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|db|sqlite3?|mysql|cfg|pass|pwd|conf|dist|inc|ini|log|sh)|~)$ {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
 # Block copies of the whole site or its database left in the web root
 location ~* ^/(?:db|database|mysql|sql|dump|wp|wordpress|www|web|website|site|html|htdocs|public_html|backups?|full)(?:[-_.]?[0-9][-_.0-9]*)?\.(?:zip|rar|7z|tar|tgz|tbz2?|txz|(?:tar\.)?(?:gz|bz2|xz|zst))$ {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
 # Block the folders where backup plugins keep copies of the site
 location ~* /wp-content/(?:updraft|ai1wm-backups|backup-db|backups|backups-dup-(?:lite|pro)|wpvividbackups|backup-guard|backupwordpress-[^/]*|uploads/(?:backwpup|backupbuddy)[^/]*)(?:/|$) {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
@@ -117,7 +113,6 @@ location = /xmlrpc.php {
 
 # Scripts inside an uploaded SVG or HTML file would run as part of this site
 location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\.svgz?$ {
-    access_log off;
     log_not_found off;
     include /etc/nginx/snippets/security-headers-base.conf;
     add_header Content-Security-Policy "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; sandbox" always;
@@ -129,9 +124,8 @@ location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\
     add_header Content-Disposition "attachment" always;
 }
 
-# Static asset caching + suppress noisy logs
+# Static asset caching
 location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
-    access_log off;
     log_not_found off;
     include /etc/nginx/snippets/security-headers.conf;
     add_header Cache-Control "public, max-age=15552000, immutable";

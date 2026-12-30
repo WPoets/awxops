@@ -78,7 +78,9 @@ scheduled_audit = true
 # WordPress version, not the site's name)
 vulnerability_check = true
 # Daily summary of blocked requests and failed logins through the alert channels
-daily_digest = false
+daily_digest = true
+# How many days the access and error logs of the sites are kept
+log_days = 90
 
 # Set with `awxops secure --log-forward <host:port> --log-ca <file>`
 [security.log_forward]

@@ -43,12 +43,14 @@ fs.protected_symlinks = 1
 ```
 
 ### 1.3 Systemd Journald Cap (`/etc/systemd/journald.conf.d/99-awxops.conf`)
-Prevents `systemd-journald` from consuming 100+ MB of `/var/log/journal` cache/RAM on small VPS disks:
+Keeps 90 days of system logs, such as logins and `sudo`, in at most 500 MB on disk:
 ```ini
 [Journal]
-SystemMaxUse=100M
+Storage=persistent
+SystemMaxUse=500M
+SystemMaxFileSize=32M
 RuntimeMaxUse=32M
-MaxRetentionSec=14day
+MaxRetentionSec=90day
 Compress=yes
 ```
 
@@ -250,28 +252,24 @@ Included in every WordPress site vhost, **before** `wpfc.conf`. Nginx uses the f
 # Block dotfiles except ACME /.well-known/
 location ~ /\.(?!well-known).* {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
 # Block wp-config copies, database files, credentials, backups, logs & config files, whatever their name
 location ~* (?:/(?:readme\.html|license\.txt|error_log|wp-config[^/]*\.(?:php[^/]*|txt))|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|db|sqlite3?|mysql|cfg|pass|pwd|conf|dist|inc|ini|log|sh)|~)$ {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
 # Block copies of the whole site or its database left in the web root
 location ~* ^/(?:db|database|mysql|sql|dump|wp|wordpress|www|web|website|site|html|htdocs|public_html|backups?|full)(?:[-_.]?[0-9][-_.0-9]*)?\.(?:zip|rar|7z|tar|tgz|tbz2?|txz|(?:tar\.)?(?:gz|bz2|xz|zst))$ {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
 # Block the folders where backup plugins keep copies of the site
 location ~* /wp-content/(?:updraft|ai1wm-backups|backup-db|backups|backups-dup-(?:lite|pro)|wpvividbackups|backup-guard|backupwordpress-[^/]*|uploads/(?:backwpup|backupbuddy)[^/]*)(?:/|$) {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
@@ -336,7 +334,6 @@ location = /xmlrpc.php {
 
 # Scripts inside an uploaded SVG or HTML file would run as part of this site
 location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\.svgz?$ {
-    access_log off;
     log_not_found off;
     include /etc/nginx/snippets/security-headers-base.conf;
     add_header Content-Security-Policy "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; sandbox" always;
@@ -348,9 +345,8 @@ location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\
     add_header Content-Disposition "attachment" always;
 }
 
-# Static asset caching + suppress noisy logs
+# Static asset caching
 location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
-    access_log off;
     log_not_found off;
     include /etc/nginx/snippets/security-headers.conf;
     add_header Cache-Control "public, max-age=15552000, immutable";
@@ -390,7 +386,7 @@ server {
     root /var/www/{{ domain }}/htdocs;
     index index.php index.html;
 
-    access_log /var/www/{{ domain }}/logs/access.log combined buffer=32k flush=5s;
+    access_log /var/www/{{ domain }}/logs/access.log combined buffer=32k flush=5s if=$awx_access_log;
     error_log  /var/www/{{ domain }}/logs/error.log warn;
 
     ssl_certificate     {{ ssl_cert_path }};
@@ -438,6 +434,8 @@ server {
 **Request filter and limits**: `/etc/nginx/conf.d/02-awxops-security.conf` holds one `map` per filter rule, the rate-limit zones, the request size limits and the access rules, once for all sites (05 §1). Its comments explain each pattern. It also sets `client_header_timeout 15s`, `client_body_timeout 30s` and `send_timeout 30s`, unless `nginx.conf` or another file does. `/etc/nginx/common/request-guard.conf` applies it in every vhost, before the page cache and PHP:
 ```nginx
 access_log /var/log/awxops/waf/waf.log awxops_waf if=$awx_waf_action;
+# Only while `secure --log-forward` is on
+access_log /var/log/awxops/forward/access.log awxops_forward buffer=32k flush=5s if=$awx_access_log;
 
 if ($awx_origin_denied) { return 403; }
 if ($awx_login_denied) { return 403; }
@@ -696,9 +694,11 @@ databases 64
 ### 6.1 Logrotate (`/etc/logrotate.d/awxops`)
 Prevents Nginx, PHP slow logs, MariaDB slow logs, and `awxops` logs from exhausting small VPS disks:
 ```text
-/var/www/*/logs/*.log /var/log/awxops/*.log /var/log/mysql/mariadb-slow.log {
+# Long enough to find out how somebody got in: [security].log_days in /etc/awxops/config.toml
+/var/www/*/logs/*.log /var/log/awxops/*.log {
     daily
-    rotate 14
+    rotate 90
+    maxage 90
     missingok
     notifempty
     compress
@@ -708,6 +708,14 @@ Prevents Nginx, PHP slow logs, MariaDB slow logs, and `awxops` logs from exhaust
         [ -s /run/nginx.pid ] && kill -USR1 $(cat /run/nginx.pid) || true
     endscript
 }
+/var/log/mysql/mariadb-slow.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+}
 ```
 
 `/etc/logrotate.d/awxops-waf`, for the request filter's log:
@@ -716,10 +724,24 @@ Prevents Nginx, PHP slow logs, MariaDB slow logs, and `awxops` logs from exhaust
 /var/log/awxops/waf/*.log {
     daily
     maxsize 10M
-    rotate 7
+    # 30 days, unless a flood of requests fills 300 files first
+    rotate 300
+    maxage 30
     missingok
     notifempty
     compress
+    sharedscripts
+    postrotate
+        [ -s /run/nginx.pid ] && kill -USR1 $(cat /run/nginx.pid) || true
+    endscript
+}
+# Only a buffer for rsyslog; the sites' own logs are kept for longer
+/var/log/awxops/forward/*.log {
+    daily
+    maxsize 50M
+    rotate 1
+    missingok
+    notifempty
     sharedscripts
     postrotate
         [ -s /run/nginx.pid ] && kill -USR1 $(cat /run/nginx.pid) || true

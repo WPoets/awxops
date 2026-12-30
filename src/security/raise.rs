@@ -161,7 +161,7 @@ pub fn handle(
         out.info("Administrators and editors must set up two-factor login at their next login.");
     }
     if trial {
-        out.info("The request filter and the PHP allowlist only log. Look at /var/log/awxops/waf/waf.log for a few days, add exceptions, then run this again without --waf=log.");
+        out.info("The request filter and the PHP allowlist only log. Look at /var/log/awxops/waf/ for a few days, add exceptions, then run this again without --waf=log.");
     }
     Ok(())
 }

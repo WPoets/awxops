@@ -67,7 +67,10 @@ pub struct NginxSecurityTemplate {
 
 #[derive(Template)]
 #[template(path = "nginx/common/request-guard.conf.j2", escape = "none")]
-pub struct RequestGuardTemplate;
+pub struct RequestGuardTemplate {
+    /// Security logs go to another server, so write a copy of the access logs for rsyslog
+    pub forward_access: bool,
+}
 
 #[derive(Debug, Template)]
 #[template(path = "nginx/common/php-allowlist.conf.j2", escape = "none")]
@@ -539,7 +542,9 @@ impl RedisConfTemplate {
 
 #[derive(Template)]
 #[template(path = "logrotate/awxops.j2", escape = "none")]
-pub struct LogrotateTemplate;
+pub struct LogrotateTemplate {
+    pub days: u32,
+}
 
 #[derive(Template)]
 #[template(path = "sysctl/99-awxops.conf.j2", escape = "none")]

@@ -1,21 +1,18 @@
 # Block dotfiles except ACME /.well-known/
 location ~ /\.(?!well-known).* {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
 # Block database files, credentials & backup copies of files
 location ~* (?:/error_log|\.(?:bak|old|orig|save|sw[op]|sql(?:\.(?:tar\.)?(?:gz|bz2|xz|zst|zip|7z))?|db|sqlite3?|mysql|cfg|pass|pwd)|~)$ {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
 # Block copies of the whole site or its database left in the web root
 location ~* ^/(?:db|database|mysql|sql|dump|wp|wordpress|www|web|website|site|html|htdocs|public_html|backups?|full)(?:[-_.]?[0-9][-_.0-9]*)?\.(?:zip|rar|7z|tar|tgz|tbz2?|txz|(?:tar\.)?(?:gz|bz2|xz|zst))$ {
     deny all;
-    access_log off;
     log_not_found off;
 }
 
@@ -26,7 +23,6 @@ location ~* \.(?:phtml|phar|pht|phps|php[0-9]+)(?:/|$) {
 
 # Scripts inside an uploaded SVG or HTML file would run as part of this site
 location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\.svgz?$ {
-    access_log off;
     log_not_found off;
     include /etc/nginx/snippets/security-headers-base.conf;
     add_header Content-Security-Policy "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; sandbox" always;
@@ -38,9 +34,8 @@ location ~* ^(?:/[^/]+)?/(?:wp-content/(?:uploads|blogs\.dir)|uploads|files)/.*\
     add_header Content-Disposition "attachment" always;
 }
 
-# Static asset caching + suppress noisy logs
+# Static asset caching
 location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
-    access_log off;
     log_not_found off;
     include /etc/nginx/snippets/security-headers.conf;
     add_header Cache-Control "public, max-age=15552000, immutable";

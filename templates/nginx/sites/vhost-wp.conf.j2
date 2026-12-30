@@ -33,7 +33,7 @@ server {
     root /var/www/{{ domain }}/htdocs;
     index index.php index.html;
 
-    access_log /var/www/{{ domain }}/logs/access.log awxops_cache buffer=32k flush=5s;
+    access_log /var/www/{{ domain }}/logs/access.log awxops_cache buffer=32k flush=5s if=$awx_access_log;
     error_log  /var/www/{{ domain }}/logs/error.log warn;
 
     ssl_certificate     {{ ssl_cert_path }};
@@ -111,7 +111,7 @@ server {
     root /var/www/{{ domain }}/htdocs;
     index index.php index.html;
 
-    access_log /var/www/{{ domain }}/logs/access.log awxops_cache buffer=32k flush=5s;
+    access_log /var/www/{{ domain }}/logs/access.log awxops_cache buffer=32k flush=5s if=$awx_access_log;
     error_log  /var/www/{{ domain }}/logs/error.log warn;
 
     location ^~ /.well-known/acme-challenge/ {

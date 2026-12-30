@@ -134,6 +134,12 @@ pub fn log_line(severity: &str, category: &str, message: &str) {
         });
 }
 
+/// Whether alerts go anywhere but to the log on this server.
+pub fn has_channel(cfg: &AwxConfig) -> bool {
+    let a = &cfg.alerts;
+    a.telegram.enabled || a.webhook.enabled || a.slack.enabled || a.teams.enabled || a.smtp.enabled
+}
+
 /// Send one alert everywhere. Returns the channels that accepted it, and warnings about the rest.
 pub fn dispatch(
     cfg: &AwxConfig,

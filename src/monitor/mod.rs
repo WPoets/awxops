@@ -550,7 +550,7 @@ fn medium_checks(
     for (key, message) in crate::backup::overdue(cfg, db, chrono::Utc::now()) {
         alerter.send(&key, "critical", "backup", &message);
     }
-    rotate_waf_log();
+    rotate_large_logs();
 }
 
 fn nginx_status_expected() -> bool {
@@ -559,9 +559,13 @@ fn nginx_status_expected() -> bool {
 }
 
 /// logrotate itself only runs once a day, and an attack can fill the log much faster.
-fn rotate_waf_log() {
-    let log = Path::new(crate::stack::WAF_LOG_DIR).join("waf.log");
-    if fs::metadata(log).is_ok_and(|m| m.len() > 10 * 1024 * 1024) {
+fn rotate_large_logs() {
+    let over = |dir: &str, file: &str, mb: u64| {
+        fs::metadata(Path::new(dir).join(file)).is_ok_and(|m| m.len() > mb * 1024 * 1024)
+    };
+    if over(crate::stack::WAF_LOG_DIR, "waf.log", 10)
+        || over(crate::stack::FORWARD_LOG_DIR, "access.log", 50)
+    {
         let _ = Command::new("logrotate")
             .arg("/etc/logrotate.d/awxops-waf")
             .output();

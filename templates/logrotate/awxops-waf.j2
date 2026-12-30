@@ -2,10 +2,24 @@
 /var/log/awxops/waf/*.log {
     daily
     maxsize 10M
-    rotate 7
+    # 30 days, unless a flood of requests fills 300 files first
+    rotate 300
+    maxage 30
     missingok
     notifempty
     compress
+    sharedscripts
+    postrotate
+        [ -s /run/nginx.pid ] && kill -USR1 $(cat /run/nginx.pid) || true
+    endscript
+}
+# Only a buffer for rsyslog; the sites' own logs are kept for longer
+/var/log/awxops/forward/*.log {
+    daily
+    maxsize 50M
+    rotate 1
+    missingok
+    notifempty
     sharedscripts
     postrotate
         [ -s /run/nginx.pid ] && kill -USR1 $(cat /run/nginx.pid) || true

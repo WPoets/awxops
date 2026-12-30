@@ -28,7 +28,7 @@ On a **1 GB RAM VPS**, traditional monitoring & security suites (Netdata ~200 MB
   | `rce` | PHP stream wrappers, PHP code and remote file inclusion; parameters with a normal `https://` URL are fine |
   | `scanner` | User agents of tools such as `sqlmap`, `nikto` and `masscan` |
 
-  Matches go to `/var/log/awxops/waf/waf.log` with the time, address, site, rule, method and path. The query string is left out, because it can hold passwords and tokens. The log rotates daily or at 10 MB, and 7 files are kept. If a rule gets in the way of a plugin, use `--waf-skip=<rule>` or `--waf-skip-path=<path>`. The filter doesn't read POST bodies.
+  Matches go to `/var/log/awxops/waf/waf.log` with the time, address, site, rule, method and path. The query string is left out, because it can hold passwords and tokens. The log rotates daily or at 10 MB. It is kept for 30 days, or 300 files if a flood of requests fills them sooner. If a rule gets in the way of a plugin, use `--waf-skip=<rule>` or `--waf-skip-path=<path>`. The filter doesn't read POST bodies.
 - **PHP allowlist** (`--php-allowlist`, `block` on new WordPress sites, `log` on older and imported ones): visitors can only start the PHP files that WordPress expects them to open: `index.php`, `wp-login.php`, `wp-cron.php`, `wp-comments-post.php`, a few more by exact name, and the files directly in `wp-admin`, `wp-admin/network` and `wp-admin/user`. Every other PHP file that exists answers `403`, so a planted `wp-xz.php` or `wp-content/plugins/x/shell.php` doesn't run. Code that WordPress loads itself isn't affected.
   - Some plugins have a file that a browser or payment provider opens directly. Allow it with `--php-allow-path=/wp-content/plugins/my-plugin/` (a folder and everything in it) or `--php-allow-path=/index-bootstrap.php` (one file). PHP in uploads, cache and upgrade folders stays blocked.
   - Matches go to the same log with `rule=php`. They don't count for a Fail2Ban ban, because a normal visitor can open such a file too.
@@ -127,7 +127,7 @@ The command exits `7` if it finds a problem or can't finish a check, so a failed
 - **WordPress updates** for sites with `--auto-update`, after a backup, and with an alert if one fails.
 - **Operating system**: alerts about pending security updates and a needed restart. With automatic updates on, it waits 2 days for them. `stack install` and `sync` install `unattended-upgrades` and turn it on, unless the server explicitly has it turned off.
 - **Cloudflare addresses** for visitor IPs and `--cloudflare-only`.
-- **Daily summary** (`[security].daily_digest`, off by default): blocked requests, limited logins and failed SSH logins, with the addresses that tried most.
+- **Daily summary** (`[security].daily_digest`, on by default): blocked requests, limited logins and failed SSH logins of the last 24 hours. It is sent once an alert channel is turned on.
 
 A finding that stays the same is reported again after a week, not every night. The job takes the same locks as `awxops update` and `backup`, so they never overlap.
 
@@ -266,13 +266,27 @@ critical_mentions = [
 - `awxops monitor audit`: On-demand security & WP checksum audit across all sites.
 - `awxops monitor test-alert`: Sends a synthetic alert to verify Telegram/Slack/Microsoft Teams/Webhook/SMTP delivery.
 
-### 2.6 Sending Security Logs to Another Server
+### 2.6 Logs After a Break-in
+A break-in is often noticed weeks later, so the logs that show how it happened are kept for that long:
+
+| Log | Kept | Where |
+| :--- | :--- | :--- |
+| Access, error and PHP slow logs of every site | 90 days (`[security].log_days`, then `awxops sync`) | `/var/www/<domain>/logs/` |
+| Request filter and PHP allowlist | 30 days or 300 files | `/var/log/awxops/waf/` |
+| Alerts and `awxops` commands | as long as the sites' logs | `/var/log/awxops/` |
+| Logins, `sudo` and services | 90 days or 500 MB | `journalctl` |
+
+- **Disk space:** a compressed access log takes roughly a tenth of its size. On a busy site with a small disk, lower `log_days`. Then delete older files yourself, because logrotate forgets about them.
+- **Every request is logged, except static files that were sent successfully.** Blocked and missing files are logged, and so is everything under `/css/` and `/js/`: Awesome Enterprise answers there with PHP.
+
+### 2.7 Sending Security Logs to Another Server
 A hacker with root access can erase local logs, so copies on another server are worth having. `awxops` uses the `rsyslog` that Ubuntu and Debian provide:
 ```bash
 sudo awxops secure --log-forward logs.example.com:6514 --log-ca /root/ca.pem \
   --log-cert /root/web-01.pem --log-key /root/web-01.key
 ```
-- **Sent:** requests that the filter matched, `awxops` alerts, Fail2Ban bans, and logins and `sudo` use.
+- **Sent:** requests that the filter matched, `awxops` alerts, Fail2Ban bans, logins and `sudo` use, and the access logs of every site.
+- **Access logs contain visitors' IP addresses and complete URLs**, query strings included, because that is where an attack shows. The log server must be allowed to hold them. Nginx writes the copy to `/var/log/awxops/forward/access.log`, and only while forwarding is on.
 - **Encrypted and checked in both directions:** TLS only. The other server must show a certificate for the given host name, signed by `--log-ca`. With `--log-cert` and `--log-key`, this server proves who it is; have the log server require that.
-- While the other server is away, up to 50 MB waits on disk.
+- While the other server is away, up to 50 MB of security logs and 200 MB of access logs wait on disk. Beyond that, new lines are only kept on this server.
 - `--log-forward=off` stops it.

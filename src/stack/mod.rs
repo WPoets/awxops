@@ -411,7 +411,7 @@ fn install_stack(
             0o644,
         )?;
         atomic_write_file(
-            Path::new("/etc/systemd/journald.conf.d/99-awxops.conf"),
+            Path::new(JOURNALD_CONF),
             JournaldTemplate.render()?.as_bytes(),
             0o644,
         )?;
@@ -949,8 +949,9 @@ fn ensure_nginx_logs() {
     }
 }
 
-/// Nginx can't create the directory, and Fail2Ban doesn't start a jail without its log file.
+/// Nginx can't create the directories, and Fail2Ban doesn't start a jail without its log file.
 pub fn ensure_waf_log() -> Result<()> {
+    fs::create_dir_all(FORWARD_LOG_DIR)?;
     fs::create_dir_all(WAF_LOG_DIR)?;
     fs::OpenOptions::new()
         .create(true)
@@ -1006,6 +1007,8 @@ const NGINX_SECURITY_CONF: &str = "/etc/nginx/conf.d/02-awxops-security.conf";
 const REQUEST_GUARD_CONF: &str = "/etc/nginx/common/request-guard.conf";
 const PHP_ALLOWLIST_CONF: &str = "/etc/nginx/common/php-allowlist.conf";
 pub const WAF_LOG_DIR: &str = "/var/log/awxops/waf";
+pub const FORWARD_LOG_DIR: &str = "/var/log/awxops/forward";
+const JOURNALD_CONF: &str = "/etc/systemd/journald.conf.d/99-awxops.conf";
 pub const AWXOPS_LOG_FORMAT_CONF: &str = "/etc/nginx/conf.d/00-awxops-log-format.conf";
 pub const WPROCKET_COMMON_CONF: &str = "/etc/nginx/common/wprocket.conf";
 pub const AWXOPS_LOG_FORMAT_CONTENT: &str = "\
@@ -1124,7 +1127,14 @@ pub fn stage_nginx_shared_configs(
         .render()?,
         0o644,
     );
-    tx.write_file(REQUEST_GUARD_CONF, RequestGuardTemplate.render()?, 0o644);
+    tx.write_file(
+        REQUEST_GUARD_CONF,
+        RequestGuardTemplate {
+            forward_access: !cfg.security.log_forward.target.is_empty(),
+        }
+        .render()?,
+        0o644,
+    );
     tx.write_file(PHP_ALLOWLIST_CONF, PhpAllowlistTemplate.render()?, 0o644);
     tx.write_file(
         "/etc/nginx/snippets/security-headers-base.conf",
@@ -1573,7 +1583,11 @@ fn write_core_units() -> Result<bool> {
 }
 
 fn write_logrotate() -> Result<()> {
-    write_if_changed("/etc/logrotate.d/awxops", &LogrotateTemplate.render()?)?;
+    let days = AwxConfig::load_default_path()?.security.log_days.max(1);
+    write_if_changed(
+        "/etc/logrotate.d/awxops",
+        &LogrotateTemplate { days }.render()?,
+    )?;
     write_if_changed(
         "/etc/logrotate.d/awxops-waf",
         &LogrotateWafTemplate.render()?,
@@ -1635,6 +1649,14 @@ pub fn refresh_system_files(out: &mut OutputContext) -> Result<()> {
         }
     }
     write_logrotate()?;
+    if write_if_changed(JOURNALD_CONF, &JournaldTemplate.render()?)? {
+        restart("systemd-journald.service")?;
+    }
+    if let Err(e) = crate::security::log_forward::refresh() {
+        out.warn(format!(
+            "Sending logs to another server was not updated: {e}"
+        ));
+    }
     if changed || !restart_php.is_empty() {
         daemon_reload()?;
     }

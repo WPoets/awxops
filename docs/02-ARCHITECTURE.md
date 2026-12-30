@@ -275,7 +275,8 @@ auto_update = []                # any of "core", "plugins", "themes"
 egress_allow = []               # "address" or "address:port" that filtered sites may reach anyway
 scheduled_audit = true          # nightly WordPress audit
 vulnerability_check = true      # nightly lookup on wpvulnerability.net
-daily_digest = false            # daily summary through the alert channels
+daily_digest = true             # daily summary, once an alert channel is on
+log_days = 90                   # access and error logs of the sites
 
 [security.log_forward]          # set by `awxops secure --log-forward`
 target = ""                     # host:port

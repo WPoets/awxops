@@ -208,7 +208,7 @@ Settled on 2026-12-28 (v0.2.0):
 - **New sites start hardened; existing sites don't change until you ask.** Older sites only log what the request filter would block. Every setting can be changed per site (04 §2.2).
 - **PHP can't change a new site's code.** Plugins are installed and updated with `awxops`, not in WP Admin. `--readonly-code=off` brings the dashboard's buttons back (05 §1).
 - **Vulnerability checks use wpvulnerability.net**, which gets plugin and theme slugs and the WordPress version (05 §2.3).
-- **Forwarded logs go through the system's `rsyslog`**, over TLS only (05 §2.6).
+- **Forwarded logs go through the system's `rsyslog`**, over TLS only (05 §2.7).
 
 ## Out of scope (v1)
 

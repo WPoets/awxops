@@ -210,6 +210,8 @@ pub struct SecurityConfig {
     pub vulnerability_check: bool,
     /// Daily summary of blocked requests and logins through the alert channels
     pub daily_digest: bool,
+    /// How long the access and error logs of the sites are kept
+    pub log_days: u32,
     pub log_forward: LogForwardConfig,
 }
 
@@ -231,7 +233,8 @@ impl Default for SecurityConfig {
             egress_allow: Vec::new(),
             scheduled_audit: true,
             vulnerability_check: true,
-            daily_digest: false,
+            daily_digest: true,
+            log_days: 90,
             log_forward: LogForwardConfig::default(),
         }
     }

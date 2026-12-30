@@ -1,5 +1,7 @@
 //! `awxops wp` (WP-CLI passthrough) and `awxops update` (backup + update + cache purge).
 
+pub mod github;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -108,6 +110,17 @@ impl<'a> SiteWp<'a> {
             env.push(("TMPDIR", format!("{}/wp", self.tmp_dir)));
         }
         env
+    }
+
+    /// Change files with the same user and environment, without WP-CLI.
+    fn with_target<T>(&self, work: impl FnOnce(&github::Target) -> T) -> T {
+        let env = self.env();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        work(&github::Target {
+            site: self.site,
+            user: &self.user,
+            env: &env,
+        })
     }
 
     fn path_flag(&self) -> String {
@@ -251,6 +264,8 @@ pub fn handle_wp(args: WpArgs, global: &GlobalOpts, out: &mut OutputContext) -> 
 #[serde(rename_all = "snake_case")]
 enum ItemStatus {
     Available,
+    /// Newer than the release that this site was told to use
+    Pinned,
     Updated,
     Failed,
 }
@@ -262,6 +277,9 @@ struct UpdateItem {
     from: String,
     to: String,
     status: ItemStatus,
+    /// Installed from GitHub, so WordPress can't update it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github: Option<github::Source>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -350,6 +368,7 @@ fn available_updates(wp: &SiteWp, scope: &UpdateScope) -> Result<Vec<UpdateItem>
                 from: core_version(wp)?,
                 to: row.version,
                 status: ItemStatus::Available,
+                github: None,
             });
         }
     }
@@ -371,10 +390,58 @@ fn available_updates(wp: &SiteWp, scope: &UpdateScope) -> Result<Vec<UpdateItem>
                 from: row.version,
                 to: row.update_version.unwrap_or_default(),
                 status: ItemStatus::Available,
+                github: None,
             });
         }
     }
     Ok(items)
+}
+
+/// Newer GitHub releases of what a site has installed. They replace what WP-CLI found under the
+/// same name: some plugins bring their own updater, and WordPress.org can have another plugin
+/// with that name.
+fn add_github_updates(
+    site: &SiteRecord,
+    sources: &github::Sources,
+    releases: &mut github::Releases,
+    scope: &UpdateScope,
+    report: &mut SiteUpdateReport,
+) {
+    for (key, source) in sources {
+        let Some((kind, name)) = key.split_once('/') else {
+            continue;
+        };
+        let Some(kind) = scope.kinds.iter().find(|k| **k == kind) else {
+            continue;
+        };
+        if scope.exclude.iter().any(|e| e.trim() == name) {
+            continue;
+        }
+        report.items.retain(|i| i.kind != *kind || i.name != name);
+        let dir = github::item_dir(&site.webroot, kind, name);
+        let Some(from) = github::header_version(&dir, kind) else {
+            report
+                .errors
+                .push(format!("{kind} {name}: it does not state its version"));
+            continue;
+        };
+        match releases.newer(source, &from) {
+            Ok(Some(to)) => report.items.push(UpdateItem {
+                kind,
+                name: name.to_string(),
+                from,
+                to,
+                status: if source.pinned {
+                    ItemStatus::Pinned
+                } else {
+                    ItemStatus::Available
+                },
+                github: Some(source.clone()),
+            }),
+            Ok(None) => {}
+            Err(e) => report.errors.push(format!("{kind} {name}: {}", brief(&e))),
+        }
+    }
 }
 
 fn version_key(v: &str) -> Vec<u64> {
@@ -402,18 +469,41 @@ fn brief(e: &AwxError) -> String {
 }
 
 /// Install the updates listed in `report.items` and record what really changed on disk.
-fn install_updates(wp: &SiteWp, report: &mut SiteUpdateReport) {
+fn install_updates(
+    db: &StateDb,
+    releases: &mut github::Releases,
+    wp: &SiteWp,
+    report: &mut SiteUpdateReport,
+) {
     for kind in ["core", "plugin", "theme"] {
-        let names: Vec<String> = report
+        let (from_github, others): (Vec<UpdateItem>, Vec<UpdateItem>) = report
             .items
             .iter()
-            .filter(|i| i.kind == kind)
-            .map(|i| i.name.clone())
-            .collect();
-        if names.is_empty() {
+            .filter(|i| i.kind == kind && i.status == ItemStatus::Available)
+            .cloned()
+            .partition(|i| i.github.is_some());
+        if from_github.is_empty() && others.is_empty() {
             continue;
         }
-        let res = if kind == "core" {
+        for item in &from_github {
+            let Some(ref source) = item.github else {
+                continue;
+            };
+            let res = wp.with_target(|t| {
+                t.update(db, releases, (kind, &item.name), source, &item.to, || {
+                    wp.run(&["option", "get", "siteurl"]).map(|_| ())
+                })
+            });
+            if let Err(e) = res {
+                report
+                    .errors
+                    .push(format!("{kind} {}: {}", item.name, brief(&e)));
+            }
+        }
+        let names: Vec<String> = others.into_iter().map(|i| i.name).collect();
+        let res = if names.is_empty() {
+            Ok(())
+        } else if kind == "core" {
             update_core(wp)
         } else {
             let mut args = vec![kind, "update"];
@@ -440,14 +530,14 @@ fn install_updates(wp: &SiteWp, report: &mut SiteUpdateReport) {
                     ));
                 }
                 report.errors.push(msg);
-                for item in report.items.iter_mut().filter(|i| i.kind == kind) {
+                for item in report.items.iter_mut().filter(|i| is_due(i, kind)) {
                     item.status = ItemStatus::Failed;
                 }
                 // Don't change anything else on a broken site
                 return;
             }
         };
-        for item in report.items.iter_mut().filter(|i| i.kind == kind) {
+        for item in report.items.iter_mut().filter(|i| is_due(i, kind)) {
             match versions.iter().find(|(name, _)| *name == item.name) {
                 Some((_, now)) if *now != item.from => {
                     item.to = now.clone();
@@ -457,6 +547,10 @@ fn install_updates(wp: &SiteWp, report: &mut SiteUpdateReport) {
             }
         }
     }
+}
+
+fn is_due(item: &UpdateItem, kind: &str) -> bool {
+    item.kind == kind && item.status == ItemStatus::Available
 }
 
 fn update_core(wp: &SiteWp) -> Result<()> {
@@ -510,6 +604,7 @@ fn update_site(
     cfg: &AwxConfig,
     site: &SiteRecord,
     args: &UpdateArgs,
+    releases: &mut github::Releases,
     out: &mut OutputContext,
 ) -> SiteUpdateReport {
     let mut report = SiteUpdateReport {
@@ -534,7 +629,16 @@ fn update_site(
             return report;
         }
     }
-    if args.check || report.items.is_empty() {
+    match github::sources(db, cfg, site) {
+        Ok(sources) => add_github_updates(site, &sources, releases, &scope, &mut report),
+        Err(e) => report.errors.push(format!("GitHub plugins: {}", brief(&e))),
+    }
+    let due = report
+        .items
+        .iter()
+        .filter(|i| i.status == ItemStatus::Available)
+        .count();
+    if args.check || due == 0 {
         return report;
     }
 
@@ -573,13 +677,9 @@ fn update_site(
         }
     }
 
-    out.info(format!(
-        "{}: installing {} update(s)...",
-        site.domain,
-        report.items.len()
-    ));
+    out.info(format!("{}: installing {due} update(s)...", site.domain));
     baseline::accept_changes_of(site, || match SiteWp::for_code(site) {
-        Ok(wp) => install_updates(&wp, &mut report),
+        Ok(wp) => install_updates(db, releases, &wp, &mut report),
         Err(e) => report.errors.push(e.to_string()),
     });
     if harden::is_readonly(site) {
@@ -599,6 +699,7 @@ pub fn auto_update_site(
     db: &StateDb,
     cfg: &AwxConfig,
     site: &SiteRecord,
+    releases: &mut github::Releases,
     out: &mut OutputContext,
 ) -> (Vec<String>, Vec<String>) {
     let wants = |kind: &str| site.security.auto_update.iter().any(|k| k == kind);
@@ -613,7 +714,7 @@ pub fn auto_update_site(
         no_backup: false,
         keep_backups: 3,
     };
-    let report = update_site(db, cfg, site, &args, out);
+    let report = update_site(db, cfg, site, &args, releases, out);
     let mut updated = Vec::new();
     let mut problems = report.errors;
     for i in &report.items {
@@ -621,7 +722,7 @@ pub fn auto_update_site(
         match i.status {
             ItemStatus::Updated => updated.push(text),
             ItemStatus::Failed => problems.push(format!("{text} failed")),
-            ItemStatus::Available => {}
+            ItemStatus::Available | ItemStatus::Pinned => {}
         }
     }
     (updated, problems)
@@ -636,12 +737,22 @@ fn print_report(report: &SiteUpdateReport, out: &OutputContext) {
     for i in &report.items {
         let status = match i.status {
             ItemStatus::Available => "available",
+            ItemStatus::Pinned => "pinned",
             ItemStatus::Updated => "updated",
             ItemStatus::Failed => "FAILED",
         };
         out.info(format!(
-            "  {status:<9} {} {} {} -> {}",
-            i.kind, i.name, i.from, i.to
+            "  {status:<9} {} {} {} -> {}{}",
+            i.kind,
+            i.name,
+            i.from,
+            i.to,
+            match i.github {
+                Some(_) if i.status == ItemStatus::Pinned =>
+                    " (installed as a fixed release; not updated)",
+                Some(_) => " (GitHub)",
+                None => "",
+            }
         ));
     }
     if let Some(ref b) = report.backup {
@@ -683,8 +794,9 @@ pub fn handle_update(args: UpdateArgs, global: &GlobalOpts, out: &mut OutputCont
     };
 
     let mut reports = Vec::new();
+    let mut releases = github::Releases::default();
     for site in &sites {
-        let report = update_site(&db, &cfg, site, &args, out);
+        let report = update_site(&db, &cfg, site, &args, &mut releases, out);
         if !global.json {
             print_report(&report, out);
         }
@@ -749,6 +861,37 @@ mod tests {
         assert_eq!(rows[0].update_version.as_deref(), Some("1.1"));
         assert!(parse_wp_json::<WpListRow>("[]").unwrap().is_empty());
         assert!(parse_wp_json::<WpListRow>("Success: latest version.").is_err());
+    }
+
+    #[test]
+    fn excluded_and_other_kinds_are_not_looked_up() {
+        // Without an answer in the cache, a lookup would add an error
+        let source = github::Source {
+            owner: "a".to_string(),
+            repo: "b".to_string(),
+            tag: String::new(),
+            pinned: false,
+        };
+        let sources = github::Sources::from([
+            ("plugin/b".to_string(), source.clone()),
+            ("theme/c".to_string(), source),
+        ]);
+        let exclude = ["b".to_string()];
+        let scope = UpdateScope {
+            kinds: vec!["plugin"],
+            core: false,
+            exclude: &exclude,
+        };
+        let mut report = SiteUpdateReport::default();
+        let mut releases = github::Releases::default();
+        add_github_updates(
+            &SiteRecord::default(),
+            &sources,
+            &mut releases,
+            &scope,
+            &mut report,
+        );
+        assert!(report.items.is_empty() && report.errors.is_empty());
     }
 
     #[test]

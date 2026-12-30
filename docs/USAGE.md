@@ -243,7 +243,14 @@ Backups go to `/var/www/<domain>/backups/*-preupdate.tar.zst`. The newest 3 are 
 
 If WordPress no longer loads after an update, the command stops on that site and prints the `awxops backup restore` command that puts the old files back. Restoring also puts the database back, so anything written since the backup is lost.
 
-Plugins installed from GitHub appear here only if they include their own updater. Otherwise re-apply their collection, or reinstall the release zip with `awxops wp <domain> plugin install <zip-url> --force`.
+**Plugins and themes from GitHub releases** are updated too, although WordPress doesn't know about them. This covers what a collection installed from GitHub, and Awesome XP, Awesome Enterprise WP and Monomyth FSE however they got there. awxops:
+- compares the installed version with the newest release that isn't a pre-release;
+- checks GitHub's checksum if the release has its own zip file (GitHub states none for source archives), and that the files state the version of the release;
+- puts the old files back if WordPress doesn't load with the new ones.
+
+A plugin installed as a fixed release (`github:owner/repo@1.2.3`) is listed as `pinned` and stays at that version. To let it follow new releases, apply a collection that names it without a version. Folders that are links or Git checkouts are left alone. A plugin that you install yourself with `awxops wp <domain> plugin install <zip-url>` isn't covered unless one of your collections names its repository.
+
+The Awesome Enterprise library (`AWESOME_PATH` in `wp-config.php`) is not a plugin, and awxops can't update it. Update it with Composer.
 
 > **Upgrading from v0.1.17 or earlier:** run `sudo awxops secure --fix-perms` once to convert existing sites.
 

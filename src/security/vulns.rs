@@ -82,7 +82,7 @@ fn is_set(v: &serde_json::Value) -> bool {
 }
 
 /// Compare versions the way PHP's `version_compare` orders them, for the forms plugins use.
-fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
     fn parts(v: &str) -> Vec<(i64, u64)> {
         let mut out = Vec::new();
         let mut rest = v.trim().trim_start_matches(['v', 'V']);

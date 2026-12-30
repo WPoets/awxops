@@ -208,12 +208,13 @@ impl Daily<'_> {
     }
 
     fn site_updates(&mut self, sites: &[&SiteRecord]) {
+        let mut releases = crate::wp::github::Releases::default();
         for site in sites {
             if site.security.auto_update.is_empty() {
                 continue;
             }
             let (updated, problems) =
-                crate::wp::auto_update_site(self.db, self.cfg, site, self.out);
+                crate::wp::auto_update_site(self.db, self.cfg, site, &mut releases, self.out);
             if !problems.is_empty() {
                 self.report(
                     &format!("update_{}", site.domain),

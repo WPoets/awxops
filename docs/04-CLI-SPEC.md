@@ -179,6 +179,7 @@ awxops wp <domain> <wp-cli command...>  # Any WP-CLI command as the site's Linux
 awxops update <domain> | --all-sites    # Back up, then update plugins + themes
   [--check] [--plugins] [--themes] [--core] [--exclude=<slug,...>] [--no-backup] [--keep-backups=<n>]
 ```
+Plugins and themes that came from GitHub releases are compared with the newest release and replaced by it. Their repository is kept in the state database (`github_<slug>`). An item installed as a fixed release is reported as `pinned` and not updated.
 
 ### 2.3 `awxops clean` (Cache Clearing)
 ```text

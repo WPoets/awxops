@@ -11,15 +11,15 @@ fn failed(url: &str, detail: String) -> AwxError {
     }
 }
 
-/// GET `url` and return its body as text. Fails on any status but 2xx, and on bodies over `limit`.
-pub fn get_text(url: &str, limit: usize) -> Result<String> {
+/// GET `url` and return its body. Fails on any status but 2xx, and on bodies over `limit`.
+pub fn get_bytes(url: &str, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
         let client = reqwest::Client::builder()
             .user_agent("awxops")
-            .timeout(Duration::from_secs(20))
+            .timeout(timeout)
             .build()
             .map_err(|e| failed(url, e.to_string()))?;
         let mut res = client
@@ -37,6 +37,12 @@ pub fn get_text(url: &str, limit: usize) -> Result<String> {
                 return Err(failed(url, format!("more than {limit} bytes")));
             }
         }
-        String::from_utf8(body).map_err(|e| failed(url, e.to_string()))
+        Ok(body)
     })
+}
+
+/// Like [`get_bytes`], for a short text.
+pub fn get_text(url: &str, limit: usize) -> Result<String> {
+    let body = get_bytes(url, limit, Duration::from_secs(20))?;
+    String::from_utf8(body).map_err(|e| failed(url, e.to_string()))
 }

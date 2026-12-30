@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [Unreleased]
+
+### What Changed
+- **`awxops update` also updates plugins and themes from GitHub releases**, by hand and with `--auto-update`. awxops remembers the repository of everything it installs from GitHub, and recognises Awesome XP, Awesome Enterprise WP, Monomyth FSE and the GitHub plugins of your collections on sites that already have them. A release must state the version it was published as, and the old files are put back if WordPress doesn't load with the new ones. A plugin that was installed as a fixed release (`github:owner/repo@1.2.3`) is listed but not updated.
+
 ## [v0.2.2] - 2026-12-29
 
 ### Fixes

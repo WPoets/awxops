@@ -9,7 +9,7 @@ use crate::security::policy::SiteSecurity;
 
 pub const DB_PATH: &str = "/var/lib/awxops/awxops.db";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SiteRecord {
     pub id: i64,
     pub domain: String,

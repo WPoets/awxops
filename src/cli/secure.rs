@@ -43,7 +43,7 @@ pub struct SecureArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub wp_audit: Option<String>,
 
-    /// With --wp-audit: accept the current wp-config.php, must-use plugins, drop-ins and administrators
+    /// With --wp-audit: accept the current wp-config.php, must-use plugins, drop-ins, administrators and other PHP files
     #[arg(long, requires = "wp_audit")]
     pub accept_changes: bool,
 

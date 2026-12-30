@@ -27,7 +27,7 @@ const MU_PLUGIN: &str = "wp-content/mu-plugins/awxops-security.php";
 const CODE_TMP_ROOT: &str = "/var/lib/awxops/code-tmp";
 
 /// Data folders of common plugins. PHP may write to those that exist.
-const DATA_DIRS: [&str; 9] = [
+pub const DATA_DIRS: [&str; 9] = [
     "wp-content/uploads",
     "wp-content/blogs.dir",
     "wp-content/cache",

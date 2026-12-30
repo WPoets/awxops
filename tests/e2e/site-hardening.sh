@@ -66,6 +66,22 @@ ok "option change" awxops wp $site -- option update blogdescription hello
 has "dashboard installs are off" 1 "$(wp eval 'echo defined("DISALLOW_FILE_MODS") && DISALLOW_FILE_MODS ? 1 : 0;')"
 ok "purge queue" awxops clean --queue $site
 
+# PHP files that belong to nothing
+ok "a new site has a clean audit" awxops secure --wp-audit $site
+echo '<?php echo 1;' >$root/wp-e2e.php; mkdir -p $root/old; echo '<?php echo 1;' >$root/old/x.php
+awxops secure --fix-perms $site >/dev/null
+touch -d '2020-01-01' $root/wp-e2e.php $root/old/x.php
+audit=$(awxops --json secure --wp-audit $site); has "exit code of the audit" 7 $?
+has "old file in the root" 'wp-e2e.php \(new\)' "$audit"
+has "old file in a folder" 'old/x.php \(new\)' "$audit"
+rm -rf $root/wp-e2e.php $root/old/x.php
+echo '<?php echo 2;' >$root/old/mine.php; awxops secure --fix-perms $site >/dev/null
+awxops secure --wp-audit $site --accept-changes >/dev/null
+ok "accepted file" awxops secure --wp-audit $site
+echo '<?php echo 3;' >$root/old/mine.php
+has "accepted file that changed" 'old/mine.php \(changed\)' "$(awxops --json secure --wp-audit $site)"
+rm -rf $root/old
+
 # Accounts
 json=http://127.0.0.1/wp-json/wp/v2
 has "users endpoint" 404 "$(code $json/users)"

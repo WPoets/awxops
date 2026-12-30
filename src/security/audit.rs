@@ -46,6 +46,9 @@ pub struct WpAuditSiteResult {
     /// `wp-config.php`, must-use plugins, drop-ins and administrators that differ from the
     /// accepted state
     pub changed_since_accepted: Vec<String>,
+    /// PHP files that belong neither to WordPress nor to a plugin or theme, and that nobody has
+    /// accepted
+    pub unexpected_php: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_error: Option<String>,
     pub suspicious_uploads: Vec<String>,
@@ -162,9 +165,13 @@ fn print_result(site: &SiteRecord, r: &WpAuditSiteResult, out: &OutputContext) {
         "Changed since you last accepted them",
         &r.changed_since_accepted,
     );
-    if !r.changed_since_accepted.is_empty() {
+    list(
+        "PHP files that belong to neither WordPress nor a plugin or theme",
+        &r.unexpected_php,
+    );
+    if !r.changed_since_accepted.is_empty() || !r.unexpected_php.is_empty() {
         out.info(format!(
-            "    If you made these changes: sudo awxops secure --wp-audit {} --accept-changes",
+            "    Look at each of them first. If they are yours: sudo awxops secure --wp-audit {} --accept-changes",
             r.domain
         ));
     }
@@ -207,6 +214,11 @@ pub fn audit_site(site: &SiteRecord, accept_changes: bool) -> WpAuditSiteResult 
         ),
     };
 
+    let (unexpected_php, php_error) = match baseline::check_php(site, accept_changes) {
+        Ok(found) => (found, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+
     let mut r = WpAuditSiteResult {
         domain: site.domain.clone(),
         wp_config_mode_ok: mode == Some(expected_mode),
@@ -221,7 +233,8 @@ pub fn audit_site(site: &SiteRecord, accept_changes: bool) -> WpAuditSiteResult 
         plugins_not_checked: plugins.not_checked,
         plugin_check_error: plugins.error,
         changed_since_accepted: changed,
-        baseline_error,
+        unexpected_php,
+        baseline_error: baseline_error.or(php_error),
         ..Default::default()
     };
     scan_uploads_for_php(
@@ -242,6 +255,7 @@ pub fn audit_site(site: &SiteRecord, accept_changes: bool) -> WpAuditSiteResult 
         && r.core_checksums_ok == Some(true)
         && r.plugin_checksums_ok == Some(true)
         && r.changed_since_accepted.is_empty()
+        && r.unexpected_php.is_empty()
         && r.baseline_error.is_none()
         && r.suspicious_uploads.is_empty()
         && r.recent_webshell_hits.is_empty()
@@ -404,6 +418,10 @@ pub fn summarize(r: &WpAuditSiteResult) -> Option<String> {
             "changes to sensitive files or administrators",
             &r.changed_since_accepted,
         ),
+        (
+            "PHP files outside WordPress, plugins and themes",
+            &r.unexpected_php,
+        ),
         ("PHP files in uploads", &r.suspicious_uploads),
         ("suspicious new code", &r.recent_webshell_hits),
         ("world-writable paths", &r.world_writable_paths),
@@ -482,7 +500,7 @@ fn disallows_file_edit(wp_config: &str) -> bool {
     })
 }
 
-fn is_php_file(path: &Path) -> bool {
+pub fn is_php_file(path: &Path) -> bool {
     path.extension().and_then(|s| s.to_str()).is_some_and(|e| {
         matches!(
             e.to_ascii_lowercase().as_str(),
@@ -493,7 +511,7 @@ fn is_php_file(path: &Path) -> bool {
 
 /// Plugins put an empty `index.php` in their upload directories to prevent listings.
 /// Only exact, known contents count, so nothing can hide behind a comment.
-fn is_empty_index(path: &Path) -> bool {
+pub fn is_empty_index(path: &Path) -> bool {
     if path.file_name().is_none_or(|n| n != "index.php")
         || fs::metadata(path).map_or(true, |m| m.len() > 128)
     {

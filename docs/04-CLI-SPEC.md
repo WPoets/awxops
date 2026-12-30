@@ -206,7 +206,7 @@ awxops secure [FLAGS]
 - `--sshport <port>` : Change SSH port and update firewall rules atomically before restarting `sshd`.
 - `--allowpassword` : Keep SSH password authentication enabled during `--ssh` hardening.
 - `--wp-admin [<domain>] [--user=<u_name> --pass=<p_word>] [--off]` : Add/remove optional HTTP Basic Auth gate in front of `wp-login.php` & `/wp-admin/` (excluding `admin-ajax.php`), following `wo secure --auth` syntax.
-- `--wp-audit [<domain>] [--accept-changes]` : Audit one WordPress site, or all (05 §2.3). Exits `7` if it finds problems. `--accept-changes` records the current `wp-config.php`, must-use plugins, drop-ins and administrators as correct.
+- `--wp-audit [<domain>] [--accept-changes]` : Audit one WordPress site, or all (05 §2.3). Exits `7` if it finds problems. `--accept-changes` records the current `wp-config.php`, must-use plugins, drop-ins, administrators and other PHP files as correct.
 - `--vuln-check [<domain>]` : Look up the installed plugins and themes of one site, or all, on wpvulnerability.net, and check Awesome XP and Awesome Enterprise against their first safe versions (05 §2.3). Exits `7` if any is vulnerable.
 - `--reset-2fa <domain> --user=<user>` : Remove a WordPress user's two-factor settings after they lost their device.
 - `--log-forward <host:port> --log-ca <file> [--log-cert <file> --log-key <file>]` : Send the security logs to another server over TLS (05 §2.6). `--log-forward=off` stops it.

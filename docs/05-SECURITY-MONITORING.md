@@ -86,7 +86,7 @@ When installing WordPress via WP-CLI, `awxops` automatically configures:
 - Expected steady-state RSS: **4 MB – 9 MB**.
 - Polling cadence:
   - Fast loop (`15s`): Memory/Swap/ZRAM pressure, load average, critical service liveness (`nginx`, `php*-fpm`, `mariadb`, `redis-server`).
-  - Medium loop (`5m`): Disk space usage, Nginx `stub_status` active connections & request rate, PHP-FPM pool `active/idle/listen queue` depth, MariaDB active threads, administrator changes and, once off-site backups are set up, the age of each site's last good backup ([08 §7](08-BACKUPS.md)).
+  - Medium loop (`5m`): Disk space usage, Nginx `stub_status` active connections & request rate, PHP-FPM pool `active/idle/listen queue` depth, MariaDB active threads, administrator changes, attempts by site users to become root and, once off-site backups are set up, the age of each site's last good backup ([08 §7](08-BACKUPS.md)).
   - Slow loop (`6h`): SSL certificate expiry check (`< 14 days` warn, `< 5 days` critical).
   - Nightly (`awxops-daily.timer`, §2.3): pending operating system security updates and WordPress audits. They run outside the daemon, so it stays small.
 - What raises an alert:
@@ -98,6 +98,7 @@ When installing WordPress via WP-CLI, `awxops` automatically configures:
   | Load | 5-minute average above `load_warn_per_core` × CPU cores |
   | Services | `nginx`, `mariadb`, `redis-server`, every PHP version in use or a site's own Redis isn't running |
   | Disk | Above `disk_warn_percent` |
+  | Site users | `sudo`, `su`, `pkexec`, polkit or `newgrp` refused one of them (§2.3) |
   | PHP-FPM | 5 or more requests waiting for a worker, or the pool doesn't answer |
   | MariaDB | 90% or more of `max_connections` in use |
 
@@ -130,6 +131,11 @@ The command exits `7` if it finds a problem or can't finish a check, so a failed
 - **Daily summary** (`[security].daily_digest`, on by default): blocked requests, limited logins and failed SSH logins of the last 24 hours. It is sent once an alert channel is turned on.
 
 A finding that stays the same is reported again after a week, not every night. The job takes the same locks as `awxops update` and `backup`, so they never overlap.
+
+**Attempts to become root.** Every 5 minutes, the monitor reads the system journal for site users (`awx_*`, `awc_*` and `www-data`) that `sudo`, `su`, `pkexec`, polkit or `newgrp` refused. Websites never need these programs, so the alert is `critical` and names the site.
+- The alert quotes one log line without the arguments of the command, because they can hold passwords.
+- A command that your own `sudoers` file allows, for example for a deployment script, raises no alert.
+- **It doesn't see everything.** `NoNewPrivileges` stops `sudo` in PHP before it can write to the log. That blocks the attempt, but nothing reports it. An attack on the kernel leaves no such line either.
 
 ### 2.4 Alerting Channels (`/etc/awxops/config.toml`)
 Thresholds and channels live in the `[monitor]` and `[alerts]` sections of `/etc/awxops/config.toml`. [02 §4.5](02-ARCHITECTURE.md) owns the keys and defaults; they aren't repeated here, so the two docs can't drift apart.
@@ -285,7 +291,7 @@ A hacker with root access can erase local logs, so copies on another server are 
 sudo awxops secure --log-forward logs.example.com:6514 --log-ca /root/ca.pem \
   --log-cert /root/web-01.pem --log-key /root/web-01.key
 ```
-- **Sent:** requests that the filter matched, `awxops` alerts, Fail2Ban bans, logins and `sudo` use, and the access logs of every site.
+- **Sent:** requests that the filter matched, `awxops` alerts, Fail2Ban bans, logins, `sudo` and polkit use, and the access logs of every site.
 - **Access logs contain visitors' IP addresses and complete URLs**, query strings included, because that is where an attack shows. The log server must be allowed to hold them. Nginx writes the copy to `/var/log/awxops/forward/access.log`, and only while forwarding is on.
 - **Encrypted and checked in both directions:** TLS only. The other server must show a certificate for the given host name, signed by `--log-ca`. With `--log-cert` and `--log-key`, this server proves who it is; have the log server require that.
 - While the other server is away, up to 50 MB of security logs and 200 MB of access logs wait on disk. Beyond that, new lines are only kept on this server.

@@ -120,6 +120,11 @@ has "application password of another role" "401|404" "$(code -u "ops_e2e:$app" "
 wp user create second second@$site --role=administrator >/dev/null
 has "new administrator is reported" '"event":"created","user":"second"' "$(cat /var/www/$site/tmp/admin-events.log 2>/dev/null; sqlite3 /var/lib/awxops/awxops.db 'select message from alerts_log' 2>/dev/null | sed 's/.*second.*created.*/"event":"created","user":"second"/')"
 
+# A site user that tries to become root
+runuser -u "$(stat -c %U /var/www/$site/tmp)" -- sudo -S true </dev/null >/dev/null 2>&1
+systemctl restart awxops-monitor; sleep 25
+has "attempt to become root is reported" "critical.*$site .*was refused" "$(tail -20 /var/log/awxops/monitor.log)"
+
 # Turning it off gives the code back
 awxops site update $site --readonly-code=off --redis-isolation=off --require-2fa=off --hide-users=off --app-passwords=on --admin-alerts=off --lock-batch-api=off >/dev/null || fail=$((fail + 1))
 has "code owner" awx_ "$(stat -c %U $root/wp-config.php)"

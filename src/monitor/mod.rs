@@ -1,6 +1,7 @@
 pub mod alerts;
 mod events;
 mod metrics;
+mod privilege;
 mod teams;
 
 use std::fs;
@@ -546,6 +547,9 @@ fn medium_checks(
         for (key, message) in events::take(site) {
             alerter.send(&key, "warn", "accounts", &message);
         }
+    }
+    for (key, message) in privilege::take(db, &sites, Utc::now().timestamp()) {
+        alerter.send(&key, "critical", "security", &message);
     }
     for (key, message) in crate::backup::overdue(cfg, db, chrono::Utc::now()) {
         alerter.send(&key, "critical", "backup", &message);

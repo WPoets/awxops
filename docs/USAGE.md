@@ -354,6 +354,8 @@ sudo systemctl restart awxops-monitor
 sudo awxops monitor test-alert
 ```
 
+**"… tried to get the rights of another user and was refused".** A site's Linux user tried `sudo` or something similar. If you didn't do that yourself, for example with `runuser` or a cron job, treat the site as hacked and follow [After a break-in](08-BACKUPS.md#after-a-break-in).
+
 **Blocked files.** Nginx answers `403` for database dumps (`.sql`, `.sql.gz`) and backup copies (`.bak`, `.old`, `.orig`, `.save`, `.swp`, `~`). On WordPress sites it also blocks copies of `wp-config.php`, database files, archives of the whole site, backup plugins' folders, and `.log`, `.conf`, `.cfg`, `.ini`, `.inc`, `.dist` and `.sh` files. To offer one for download, add `location = /path/file.sh { }` to a `.conf` file in `/var/www/<domain>/conf/nginx/`, then run `sudo nginx -t && sudo systemctl reload nginx`. Uploaded HTML files are downloaded instead of opened. If you host HTML courses in `uploads`, add `location ^~ /wp-content/uploads/courses/ { }` the same way.
 
 **Bans.** Fail2Ban blocks an address on ports 80 and 443 for an hour after 8 failed WordPress logins in 2 minutes, 5 wrong `--wp-admin` passwords in 10 minutes, 5 scans for tools such as phpMyAdmin in 10 minutes, or 10 requests blocked by the filter in 10 minutes.

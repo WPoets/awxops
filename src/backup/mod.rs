@@ -100,11 +100,13 @@ pub fn handle(
             site,
             before,
             from_copy,
+            rotate_secrets,
         } => recover::recover(
             &bucket,
             from_copy,
             site.as_deref(),
             before.as_deref(),
+            rotate_secrets,
             global,
             out,
         ),
@@ -285,7 +287,7 @@ fn init(bucket: &str, kit: &Path, global: &GlobalOpts, out: &mut OutputContext) 
         global,
         out,
         &format!(
-            "Off-site backups are on.\n\nMove the recovery kit off this server now: {}\nWithout it, nobody can read the backups if this server is lost. Then run:\n  sudo awxops backup confirm-kit",
+            "Off-site backups are on.\n\nMove the recovery kit off this server now: {}\nWithout it, nobody can read the backups if this server is lost. Then run:\n  sudo awxops backup confirm-kit\n\nA backup only counts once a restore of it was tested. That happens for one site every 15 minutes from now on; see `sudo awxops backup status`.",
             kit.display()
         ),
         serde_json::json!({ "bucket": bucket, "kit": kit, "failed": failed }),
@@ -1261,6 +1263,49 @@ fn scheduled_site(
     Ok(())
 }
 
+/// What is still missing before the backups can save this server from a failed disk or an
+/// intruder. A backup only counts after a restore of it was tested.
+pub fn missing(cfg: &AwxConfig, db: &StateDb, now: DateTime<Utc>) -> Vec<String> {
+    if !cfg.backup.enabled {
+        return vec!["There are no off-site backups. If this server fails or is hacked, its sites can't be rebuilt. `awxops backup b2-template` shows what to create; then run: sudo awxops backup init".to_string()];
+    }
+    let mut out = Vec::new();
+    let noted = |key: &str| db.get_meta(key).ok().flatten().is_some();
+    if !noted("backup_kit_confirmed") {
+        out.push("The recovery kit is not confirmed. If this server is lost, nobody can read the backups. Move the kit elsewhere and run: sudo awxops backup confirm-kit".to_string());
+    }
+    if restic::is_local(&cfg.backup.bucket) {
+        out.push("The backups are on this server, so they are lost with it.".to_string());
+    }
+    if !noted("backup_copy_confirmed") {
+        out.push("There is no independent copy: whoever takes over this server could delete every backup, and after 30 days nobody can get them back. `awxops backup copy b2-template` shows how to set one up on another machine; then run: sudo awxops backup confirm-copy".to_string());
+    }
+    let is_older = |t: &str, days: i64| parse_time(t).is_none_or(|t| (now - t).num_days() >= days);
+    let untested: Vec<String> = db
+        .list_sites()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !matches!(s.site_type.as_str(), "proxy" | "alias"))
+        // The first test follows the first backup
+        .filter(|s| is_older(&s.created_at, 2))
+        .filter(|s| {
+            let test = db.last_backup_run(&site_key(s), Some("test_restore"));
+            // Each site's turn comes every 30 days
+            test.ok()
+                .flatten()
+                .is_none_or(|r| is_older(&r.started_at, 45))
+        })
+        .map(|s| s.domain)
+        .collect();
+    if !untested.is_empty() {
+        out.push(format!(
+            "Not proven to work: no restore was tested in the last 45 days for {}. Run: sudo awxops backup verify",
+            untested.join(", ")
+        ));
+    }
+    out
+}
+
 /// Messages for sites whose newest good backup is too old. Used by the monitor.
 pub fn overdue(cfg: &AwxConfig, db: &StateDb, now: DateTime<Utc>) -> Vec<(String, String)> {
     if !cfg.backup.enabled {
@@ -1387,6 +1432,8 @@ fn restore_site(args: RestoreArgs, global: &GlobalOpts, out: &mut OutputContext)
     let domain = &args.domain;
     let live = args.target.is_none();
     let (want_files, want_db) = (!args.db, !args.files);
+    let before = args.before.as_deref().map(recover::parse_before);
+    let before = before.transpose()?;
     if plan(
         global,
         out,
@@ -1413,6 +1460,7 @@ fn restore_site(args: RestoreArgs, global: &GlobalOpts, out: &mut OutputContext)
         None => runs
             .iter()
             .filter(|r| r.ok && r.domain == *domain)
+            .filter(|r| before.is_none_or(|b| r.time < b))
             .filter(|r| key.as_ref().is_none_or(|k| *k == r.site_key))
             .find(|r| r.kind == "full" || !want_files)
             .ok_or_else(|| AwxError::NotFound(format!("No good off-site backup of {domain}")))?,
@@ -1531,7 +1579,7 @@ fn warn_removed(removed: &[String], out: &mut OutputContext) {
     }
 }
 
-fn confirm(global: &GlobalOpts, question: &str) -> Result<()> {
+pub(crate) fn confirm(global: &GlobalOpts, question: &str) -> Result<()> {
     if global.yes {
         return Ok(());
     }
@@ -1611,17 +1659,8 @@ fn status(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
             "notes": o.notes(&key),
         }));
     }
-    let mut warnings = Vec::new();
-    if o.db.get_meta("backup_kit_confirmed")?.is_none() {
-        warnings.push("The recovery kit is not confirmed. If this server is lost, nobody can read the backups. Move the kit elsewhere and run: sudo awxops backup confirm-kit".to_string());
-    }
-    if restic::is_local(&o.cfg.backup.bucket) {
-        warnings.push("The backups are on this server, so they are lost with it.".to_string());
-    }
+    let mut warnings = missing(&o.cfg, &o.db, Utc::now());
     let copy = o.marked("backup_copy_confirmed");
-    if copy.is_none() {
-        warnings.push("There is no independent copy: whoever takes over this server could delete every backup, and after 30 days nobody can get them back. `awxops backup copy b2-template` shows how to set one up on another machine; then run: sudo awxops backup confirm-copy".to_string());
-    }
     if let Some(why) = o.db.get_meta(&format!("backup_paused:{SERVER}"))? {
         warnings.push(format!("Old backups are not deleted: {why}"));
     }
@@ -1818,6 +1857,54 @@ fn set_policy(args: PolicyArgs, global: &GlobalOpts, out: &mut OutputContext) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_counts_after_a_tested_restore() {
+        let db = StateDb::open_in_memory().unwrap();
+        let mut cfg = AwxConfig::default();
+        let now = Utc::now();
+        let has = |cfg: &AwxConfig, days: i64, what: &str| {
+            let list = missing(cfg, &db, now + chrono::Duration::days(days));
+            list.iter().any(|m| m.contains(what))
+        };
+        assert_eq!(missing(&cfg, &db, now).len(), 1);
+        assert!(has(&cfg, 0, "no off-site backups"));
+
+        cfg.backup.enabled = true;
+        cfg.backup.bucket = "bucket".into();
+        let site = db
+            .insert_site(&crate::db::NewSite {
+                domain: "a.test".into(),
+                slug: "a_test".into(),
+                site_type: "wp".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(has(&cfg, 0, "recovery kit") && has(&cfg, 0, "independent copy"));
+        for key in ["backup_kit_confirmed", "backup_copy_confirmed"] {
+            db.set_meta(key, "1").unwrap();
+        }
+        // A new site has two days for its first test
+        assert!(missing(&cfg, &db, now).is_empty());
+        assert!(has(
+            &cfg,
+            3,
+            "no restore was tested in the last 45 days for a.test"
+        ));
+        let mut run = BackupRun {
+            id: "t".into(),
+            site_key: site_key(&site),
+            kind: "test_restore".into(),
+            status: "failed".into(),
+            started_at: now.to_rfc3339(),
+            ..Default::default()
+        };
+        db.save_backup_run(&run).unwrap();
+        assert!(has(&cfg, 3, "a.test"));
+        run.status = "ok".into();
+        db.save_backup_run(&run).unwrap();
+        assert!(!has(&cfg, 44, "a.test") && has(&cfg, 46, "a.test"));
+    }
 
     #[test]
     fn runs_are_read_back_from_tags() {

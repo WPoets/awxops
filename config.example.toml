@@ -109,6 +109,9 @@ limit_upload_kib = 0
 max_age_hours = 0
 # Environment variable with a URL that is called after every good backup round
 heartbeat_url_env = "AWXOPS_BACKUP_HEARTBEAT_URL"
+# Remind weekly of what is missing: off-site backups, the recovery kit, an independent copy, or a
+# tested restore. Set to false if you back up this server in another way
+remind = true
 
 [monitor]
 enabled = true

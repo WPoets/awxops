@@ -123,7 +123,7 @@ pub fn with_code_unlocked<T>(site: &SiteRecord, work: impl FnOnce() -> Result<T>
 }
 
 /// Rewrite `wp-config.php` and keep its owner and mode.
-fn edit_wp_config(site: &SiteRecord, edit: impl FnOnce(&str) -> String) -> Result<bool> {
+pub(crate) fn edit_wp_config(site: &SiteRecord, edit: impl FnOnce(&str) -> String) -> Result<bool> {
     let path = wp_config(site);
     let meta = fs::symlink_metadata(&path)?;
     if !meta.is_file() {

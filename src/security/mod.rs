@@ -5,6 +5,7 @@ pub mod log_forward;
 pub mod policy;
 pub mod raise;
 pub mod releases;
+pub mod rotate;
 pub mod vulns;
 
 use std::fs;
@@ -35,6 +36,9 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
     if let Some(ref target) = args.wp_audit {
         let domain = Some(target.as_str()).filter(|d| !d.is_empty());
         return audit::handle_audit(domain, args.accept_changes, global, out);
+    }
+    if let Some(ref target) = args.rotate_secrets {
+        return rotate::handle(target, global, out);
     }
     if let Some(ref target) = args.harden {
         return raise::handle(target, args.waf.is_some(), global, out);

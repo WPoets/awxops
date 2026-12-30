@@ -55,6 +55,10 @@ pub struct SecureArgs {
     #[arg(long, requires = "harden", value_name = "log", value_parser = ["log"])]
     pub waf: Option<String>,
 
+    /// After a break-in: new database password, salts and administrator passwords for one WordPress site, or all
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "DOMAIN")]
+    pub rotate_secrets: Option<String>,
+
     /// Look for known vulnerabilities, abandoned and unused plugins and themes on one site or all (exits 7 if any are vulnerable)
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub vuln_check: Option<String>,

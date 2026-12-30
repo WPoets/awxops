@@ -54,6 +54,32 @@ fn stack_remove_redis_exits_2() {
 }
 
 #[test]
+fn recovery_after_a_break_in_is_planned() {
+    let recover = |args: &[&str]| {
+        let mut c = Command::cargo_bin("awxops").unwrap();
+        c.args(["backup", "recover", "--bucket=my-bucket", "--dry-run"])
+            .args(args)
+            .assert()
+    };
+    recover(&["--before=2026-12-12", "--rotate-secrets"])
+        .success()
+        .stdout(
+            predicate::str::contains("from before 2026-12-12 00:00 UTC")
+                .and(predicate::str::contains("change the database passwords")),
+        );
+    recover(&[])
+        .success()
+        .stdout(predicate::str::contains("change the database passwords").not());
+    recover(&["--before=yesterday"]).code(2);
+    // Local archives are chosen by file
+    Command::cargo_bin("awxops")
+        .unwrap()
+        .args(["backup", "restore", "a.test", "--before=2026-12-12"])
+        .assert()
+        .code(2);
+}
+
+#[test]
 fn independent_copy_is_checked_before_it_starts() {
     let init = |args: &[&str]| {
         let mut c = Command::cargo_bin("awxops").unwrap();

@@ -17,6 +17,9 @@ All notable changes to `awxops` are documented in this file.
 - **More requests are logged**: files that are blocked or missing, and everything under `/css/` and `/js/`, where Awesome Enterprise answers with PHP. Static files that were sent are still left out.
 - **`secure --log-forward` also sends the access logs of every site**, with visitors' addresses and complete URLs. If you already forward logs, this starts with your next `sudo awxops sync`.
 - **The daily summary is on by default** once an alert channel is turned on. If `config.toml` already contains `daily_digest = false`, it stays off.
+- **Recovery after a break-in**: `backup recover --before=<date> --rotate-secrets` rebuilds a server from backups older than the break-in, then changes what the intruder could read. `backup restore --before=<date>` does the first part for one site. [08 §6](https://github.com/WPoets/awxops/blob/main/docs/08-BACKUPS.md#after-a-break-in) has every step.
+- **`awxops secure --rotate-secrets [<domain>]`** gives WordPress sites a new database password, new salts and new administrator passwords, deletes application passwords and logs everybody out. It names other secrets in `wp-config.php` for you to replace.
+- **Reminders until the backups can save the server**: `stack install` and a weekly alert say if off-site backups, the recovery kit, the independent copy or a tested restore are missing. Turn it off with `remind = false` under `[backup]`.
 
 ### Fixes
 - **The daily summary counts the whole last 24 hours.** It skipped everything before the nightly log rotation.

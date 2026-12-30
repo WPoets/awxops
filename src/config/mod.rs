@@ -269,6 +269,8 @@ pub struct BackupConfig {
     /// Age that raises an alert; 0 = derived from each site's frequency
     pub max_age_hours: u32,
     pub heartbeat_url_env: String,
+    /// Weekly reminder of what is missing before the backups can save this server
+    pub remind: bool,
 }
 
 impl Default for BackupConfig {
@@ -285,6 +287,7 @@ impl Default for BackupConfig {
             limit_upload_kib: 0,
             max_age_hours: 0,
             heartbeat_url_env: "AWXOPS_BACKUP_HEARTBEAT_URL".to_string(),
+            remind: true,
         }
     }
 }

@@ -47,7 +47,7 @@ pub struct SiteRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct NewSite {
     pub domain: String,
     pub slug: String,

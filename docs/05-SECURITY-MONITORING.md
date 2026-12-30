@@ -127,6 +127,7 @@ The command exits `7` if it finds a problem or can't finish a check, so a failed
 - **Vulnerabilities** (`[security].vulnerability_check`): looks up installed plugins and themes on [wpvulnerability.net](https://www.wpvulnerability.net/). It sends the slugs of plugins and themes, custom ones included, and the WordPress version, but never the site's name or plugin versions. As with any request, the service sees the server's IP address. The answers only produce alerts; they never install, update or remove anything. Vulnerable extensions are `critical`, abandoned ones `warn` and unused ones `info`. `awxops secure --vuln-check [<domain>]` does the same on demand.
 - **WordPress updates** for sites with `--auto-update`, after a backup, and with an alert if one fails.
 - **Operating system**: alerts about pending security updates and a needed restart. With automatic updates on, it waits 2 days for them. `stack install` and `sync` install `unattended-upgrades` and turn it on, unless the server explicitly has it turned off.
+- **Backups** (`[backup].remind`): what is still missing before the backups can save this server, once a week until it is done ([08 §7](08-BACKUPS.md)).
 - **Cloudflare addresses** for visitor IPs and `--cloudflare-only`.
 - **Daily summary** (`[security].daily_digest`, on by default): blocked requests, limited logins and failed SSH logins of the last 24 hours. It is sent once an alert channel is turned on.
 

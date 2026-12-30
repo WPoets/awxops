@@ -255,6 +255,10 @@ The `default` collection sets these for you, along with `SITE_URL` and `HOME_URL
 
 ## Security and monitoring
 
+### A site was hacked. What now?
+
+Don't clean it by hand: one overlooked file lets the intruder back in. Rebuild from a backup that is older than the first sign of the break-in, update what let them in, and change all passwords and keys. [After a break-in](08-BACKUPS.md#after-a-break-in) has the steps.
+
 ### How is the server secured, and what should I turn on myself?
 
 **On from the start:** a firewall that opens only SSH, HTTP and HTTPS, bans for repeated failed logins, limits on login attempts, blocked `xmlrpc.php`, and a separate Linux user for each site. Sites created since v0.2.0 also get a request filter, required two-factor login, read-only code, and no access to private networks. For older sites, see [USAGE §3.7](USAGE.md#37-security-hardening--monitoring).

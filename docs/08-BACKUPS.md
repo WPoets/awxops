@@ -463,7 +463,7 @@ For Deep Archive, the restore command starts a retrieval and returns a job ID. S
 On a fresh server, with the recovery kit:
 ```bash
 awxops stack install
-awxops backup recover --bucket=<b2-bucket> [--site=<domain>]
+awxops backup recover --bucket=<b2-bucket> [--site=<domain>] [--before=<date>] [--rotate-secrets]
 ```
 1. Sign in to the provider accounts as an administrator and create new restricted credentials for the fresh server.
 2. Install the same or a compatible version of `awxops` and the pinned restic version recorded in the recovery kit.
@@ -475,13 +475,25 @@ awxops backup recover --bucket=<b2-bucket> [--site=<domain>]
 Machine-specific tuning is recomputed, not restored. The old server must be off, or two servers will write to the same repository.
 
 ### After a break-in
-Don't restore with the hacked server's keys. From a clean machine with admin access:
-1. Disable the affected B2 keys, and stop the independent copy: `sudo systemctl disable --now awxops-copy.timer` on its machine. Without that timer it neither copies nor deletes anything.
-2. Review provider audit logs to determine when the intrusion began and which backups were changed.
-3. Remove the delete or hide markers and any newer object versions created during the intrusion.
-4. Recover onto a fresh server with new restricted keys, using `--before=<date>` set earlier than the break-in. If the backups in B2 are gone or can't be trusted, add `--from-copy` and use the independent copy. Inspect the sites before you point DNS at the server.
-5. Rotate backup encryption keys, WordPress salts, database passwords, administrator passwords and other secrets that the compromised server could read.
-6. Create fresh backups on the clean server and verify them before resuming automatic retention.
+Don't clean a hacked server: one overlooked file is enough to let the intruder back in. Rebuild it from a backup that is older than the break-in.
+
+1. **Protect the backups.** From a clean machine with admin access, disable the affected B2 keys. Stop the independent copy with `sudo systemctl disable --now awxops-copy.timer` on its machine. Without that timer it neither copies nor deletes anything.
+2. **Save the logs** of the hacked server before you switch it off ([05 §2.6](05-SECURITY-MONITORING.md#26-logs-after-a-break-in)).
+3. **Find the first sign of the break-in**, not the day you noticed it. Look for the oldest unexpected PHP file, unknown administrator, refused `sudo` or blocked injection in the logs. The provider's audit logs show which backups were changed. If you aren't sure, choose an earlier date: a backup that already holds the back door is worthless.
+4. In B2, remove the delete or hide markers and any newer object versions that were created during the break-in.
+5. **Rebuild on a fresh server**, with new restricted keys and only backups from before that date:
+   ```bash
+   sudo awxops stack install
+   sudo awxops backup recover --bucket=<b2-bucket> --before=2026-12-12 --rotate-secrets
+   ```
+   If the backups in B2 are gone or can't be trusted, add `--from-copy` and use the independent copy. Sites that were created after that date aren't rebuilt.
+6. **Close the hole**: `sudo awxops update --all-sites --core --plugins --themes`, then `sudo awxops secure --vuln-check` and `sudo awxops monitor audit`. The backup still has the old, vulnerable version. Do this before you point DNS at the server.
+7. **Replace what awxops can't.** `--rotate-secrets` changes database passwords, salts and administrator passwords, and deletes application passwords. It lists the names of other secrets in `wp-config.php`. API keys of payment, mail and storage plugins are in the database. If the intruder could have been root, also replace SSH keys, DNS and alert keys in `/etc/awxops`, and the TLS certificates.
+8. Create a new bucket with a new recovery kit, take fresh backups, and check them with `awxops backup verify`.
+
+Lost with this are the orders, comments and posts since the backup. To copy them by hand, unpack a newer backup with `backup restore <domain> --dest=b2 --target=<dir>` and take only data from it, never PHP files.
+
+**If only one site of a server was hacked**, and it has its own Linux user, `backup restore <domain> --dest=b2 --before=<date>` followed by `secure --rotate-secrets <domain>` is enough, unless there are signs that the intruder became root. When in doubt, rebuild.
 
 ## 7. Proof That It Works
 
@@ -498,6 +510,8 @@ Don't restore with the hacked server's keys. From a clean machine with admin acc
 | Freshness | Every monitor medium loop | A site's last `ok` run is older than its freshness threshold |
 | Heartbeat | After each scheduler pass | An outside service stops hearing from the server or from an individual site |
 
+- **A backup only counts after a restore of it was tested.** New sites are tested soon after their first backup. `backup status` and the nightly job name sites without a successful test in the last 45 days.
+- **Reminders until everything is done.** `stack install` and, once a week, the nightly job say what is missing: off-site backups, the confirmed recovery kit, the independent copy, or a tested restore. If you back up the server in another way, turn this off with `[backup] remind = false`.
 - Freshness threshold: the site's backup interval plus half that interval, with the added grace period limited to between 2 and 12 hours. A daily backup alerts after 36 hours; a 2-hour backup alerts after 4 hours. An explicit `max_age_hours` overrides this calculation for all sites.
 - Test restores of minimal WordPress backups also rebuild the omitted software from the inventory and verify that the resulting site is complete.
 - The scratch database is owned by a temporary user with rights to nothing else, and is dropped afterwards. The test is skipped, with a warning, if the disk lacks room. Retry skipped tests within 7 days and alert if the site still hasn't been tested.

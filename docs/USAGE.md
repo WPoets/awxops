@@ -446,6 +446,14 @@ sudo awxops backup restore example.com --dest=b2 --target=/root/look        # on
 ```
 **If the server is lost:** install awxops and its stack on a fresh server, create a new key, then run `sudo awxops backup recover --bucket=my-bucket` with the recovery kit at hand. Point DNS at the new server, then run `sudo awxops cron resume <domain>` for each site and `sudo systemctl enable --now awxops-backup.timer`.
 
+**If the server was hacked:** also rebuild it, but from a backup that is older than the first sign of the break-in, and change the passwords that the intruder could read. [After a break-in](08-BACKUPS.md#after-a-break-in) has every step.
+```bash
+sudo awxops backup recover --bucket=my-bucket --before=2026-12-12 --rotate-secrets
+sudo awxops secure --rotate-secrets [example.com]              # the same change of passwords on a server that stays
+```
+
+**Reminders.** Until off-site backups, the recovery kit, the independent copy and a tested restore are all in place, `awxops` reminds you after `stack install` and then weekly. Turn that off with `remind = false` under `[backup]` in `/etc/awxops/config.toml`.
+
 **Protect the backups from a hacked server.** Whoever takes over the server also has the key to its bucket, and can delete every backup. Backblaze keeps deleted files for 30 days only. A second machine that you trust, such as an office server, can keep an independent copy that the server can't reach. It needs Debian or Ubuntu and the `awxops` program, but not its stack:
 ```bash
 awxops backup copy b2-template                                 # 1. the keys and the bucket to create

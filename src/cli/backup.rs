@@ -67,9 +67,12 @@ pub enum BackupSubcommand {
         /// Only this site
         #[arg(long)]
         site: Option<String>,
-        /// Use backups from before this date, such as 2026-12-01
+        /// Use backups from before this date, such as 2026-12-01: after a break-in, before its first sign
         #[arg(long)]
         before: Option<String>,
+        /// Then change the database passwords, salts and administrator passwords of the sites
+        #[arg(long)]
+        rotate_secrets: bool,
     },
 }
 
@@ -139,7 +142,7 @@ pub enum CopySubcommand {
 pub struct RestoreArgs {
     pub domain: String,
     /// Local archive to restore; default: the newest
-    #[arg(long, conflicts_with_all = ["snapshot", "files", "db", "target", "force"])]
+    #[arg(long, conflicts_with_all = ["snapshot", "before", "files", "db", "target", "force"])]
     pub file: Option<String>,
     /// local or b2
     #[arg(long, default_value = "local")]
@@ -147,6 +150,9 @@ pub struct RestoreArgs {
     /// Off-site backup to restore, from `backup list --dest=b2`; default: the newest good one
     #[arg(long, value_name = "RUN_ID")]
     pub snapshot: Option<String>,
+    /// Off-site: the newest good backup from before this date, such as 2026-12-01
+    #[arg(long, value_name = "DATE", conflicts_with = "snapshot")]
+    pub before: Option<String>,
     /// Restore only the files
     #[arg(long, conflicts_with = "db")]
     pub files: bool,

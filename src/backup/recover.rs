@@ -14,6 +14,7 @@ use crate::config::{AwxConfig, CONFIG_PATH};
 use crate::db::{SiteRecord, StateDb, DB_PATH};
 use crate::error::{AwxError, Result};
 use crate::os::users::{ensure_site_tmp_permissions, ensure_site_user, require_root};
+use crate::security::rotate;
 use crate::site::harden;
 use crate::stack::db_tools::run_mariadb_admin_sql;
 use crate::util::output::OutputContext;
@@ -26,21 +27,32 @@ pub fn recover(
     from_copy: bool,
     only: Option<&str>,
     before: Option<&str>,
+    rotate_secrets: bool,
     global: &GlobalOpts,
     out: &mut OutputContext,
 ) -> Result<()> {
     super::validate_bucket(bucket)?;
     let before = before.map(parse_before).transpose()?;
-    if plan(
-        global,
-        out,
-        &[
-            &format!("open the backups in {bucket} with the password of the recovery kit"),
-            "restore /etc/awxops and the list of sites",
-            "restore each site's newest good backup",
-            "recreate users, databases, PHP pools and Nginx configuration",
-        ],
-    ) {
+    let mut steps = vec![
+        format!("open the backups in {bucket} with the password of the recovery kit"),
+        "restore /etc/awxops and the list of sites".to_string(),
+        match before {
+            Some(b) => format!(
+                "restore each site's newest good backup from before {} UTC",
+                b.format("%Y-%m-%d %H:%M")
+            ),
+            None => "restore each site's newest good backup".to_string(),
+        },
+        "recreate users, databases, PHP pools and Nginx configuration".to_string(),
+    ];
+    if rotate_secrets {
+        steps.push(
+            "change the database passwords, salts and administrator passwords of the sites"
+                .to_string(),
+        );
+    }
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    if plan(global, out, &steps) {
         return Ok(());
     }
     require_root()?;
@@ -90,7 +102,12 @@ pub fn recover(
     let _ = fs::remove_dir_all(work);
     fs::create_dir_all(work)?;
     fs::set_permissions(work, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    let res = rebuild(&o, &runs, server, only, from_copy, work, global, out);
+    let after = After {
+        from_copy,
+        rotate_secrets,
+        was_hacked: before.is_some(),
+    };
+    let res = rebuild(&o, &runs, server, only, &after, work, global, out);
     let _ = fs::remove_dir_all(work);
     res
 }
@@ -128,7 +145,7 @@ fn forget_keys() {
 }
 
 /// `2026-12-01`, or a full time.
-fn parse_before(v: &str) -> Result<DateTime<Utc>> {
+pub fn parse_before(v: &str) -> Result<DateTime<Utc>> {
     v.parse::<NaiveDate>()
         .ok()
         .and_then(|d| d.and_hms_opt(0, 0, 0))
@@ -137,13 +154,21 @@ fn parse_before(v: &str) -> Result<DateTime<Utc>> {
         .ok_or_else(|| AwxError::InvalidArgs(format!("'{v}' is not a date such as 2026-12-01")))
 }
 
+/// What the end of a recovery depends on.
+struct After {
+    from_copy: bool,
+    rotate_secrets: bool,
+    /// Older backups than the newest are chosen after a break-in
+    was_hacked: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild(
     o: &super::Offsite,
     runs: &[Run],
     server: &Run,
     only: Option<&str>,
-    from_copy: bool,
+    after: &After,
     work: &Path,
     global: &GlobalOpts,
     out: &mut OutputContext,
@@ -201,7 +226,7 @@ fn rebuild(
     copy_config(&work.join("etc/awxops"))?;
     let mut cfg = AwxConfig::load_default_path()?;
     cfg.backup.bucket = o.cfg.backup.bucket.clone();
-    if from_copy {
+    if after.from_copy {
         // New backups belong in a bucket of their own
         cfg.backup.enabled = false;
         cfg.backup.bucket = String::new();
@@ -232,18 +257,41 @@ fn rebuild(
             failed.push(format!("{}: {}", site.domain, full_message(&e)));
         }
     }
+    if after.rotate_secrets {
+        for site in sites.iter().filter(|s| s.db_name.is_some()) {
+            match rotate::rotate_site(site, &cfg, out) {
+                Ok(r) => rotate::report(&r, out),
+                Err(e) => failed.push(format!(
+                    "{}: secrets not changed: {}",
+                    site.domain,
+                    full_message(&e)
+                )),
+            }
+        }
+        rotate::remind(out);
+    }
     super::fail_if_any(&failed)?;
+    let check = if after.was_hacked {
+        "Look for traces of the break-in: sudo awxops monitor audit, and sudo awxops secure --vuln-check. Update what let the intruder in."
+    } else {
+        "Check each site, for example with an entry in your computer's hosts file."
+    };
+    let secrets = if after.was_hacked && !after.rotate_secrets {
+        " First change every password that the old server knew: sudo awxops secure --rotate-secrets"
+    } else {
+        ""
+    };
     super::answer(
         global,
         out,
         &format!(
             "Rebuilt {} site(s). Next:\n\
-             1. Check each site, for example with an entry in your computer's hosts file.\n\
-             2. Point DNS here.\n\
+             1. {check}\n\
+             2. Point DNS here.{secrets}\n\
              3. sudo awxops cron resume <domain> for each WordPress site.\n\
              4. {}",
             sites.len(),
-            if from_copy {
+            if after.from_copy {
                 "Off-site backups are off. Set them up again with a new bucket: awxops backup b2-template".to_string()
             } else {
                 format!("sudo systemctl enable --now {}", super::TIMER)

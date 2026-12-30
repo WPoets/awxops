@@ -566,6 +566,11 @@ fn install_stack(
             computed.tier_label, computed.ram_mb
         ));
     }
+    if full_install && cfg.backup.remind {
+        for step in crate::backup::missing(&cfg, &db, chrono::Utc::now()) {
+            out.warn(step);
+        }
+    }
     Ok(())
 }
 

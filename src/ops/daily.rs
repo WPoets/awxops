@@ -81,6 +81,7 @@ pub fn handle_daily(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> 
             "audit every WordPress site",
             "check that Awesome XP and Awesome Enterprise have no known holes",
             "look up installed WordPress software on wpvulnerability.net",
+            "check that the backups can save this server",
             "send alerts about what was found",
         ];
         out.print_dry_run(&steps.map(|s| PlanStep::Run {
@@ -121,6 +122,12 @@ pub fn handle_daily(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> 
     daily.first_party(&wordpress);
     if cfg.security.vulnerability_check {
         daily.vulnerabilities(&wordpress);
+    }
+    if cfg.backup.remind && !sites.is_empty() {
+        let missing = crate::backup::missing(&cfg, &db, daily.now);
+        let text = missing.join(" ");
+        let message = Some(text.as_str()).filter(|t| !t.is_empty());
+        daily.finding("backup_missing", "warn", "backup", message);
     }
     if cfg.security.daily_digest && crate::monitor::alerts::has_channel(&cfg) {
         let text = digest(&sites, daily.now);

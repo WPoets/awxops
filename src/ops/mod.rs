@@ -663,13 +663,15 @@ pub fn handle_backup(args: BackupArgs, global: &GlobalOpts, out: &mut OutputCont
         BackupSubcommand::Restore(args) => {
             let (domain, file) = (args.domain, args.file);
             if args.snapshot.is_some()
+                || args.before.is_some()
                 || args.files
                 || args.db
                 || args.target.is_some()
                 || args.force
             {
                 return Err(AwxError::InvalidArgs(
-                    "--snapshot, --files, --db, --target and --force need --dest=b2".to_string(),
+                    "--snapshot, --before, --files, --db, --target and --force need --dest=b2"
+                        .to_string(),
                 ));
             }
             if !global.dry_run {

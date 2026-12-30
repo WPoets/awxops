@@ -70,6 +70,7 @@ check "init" is $? 0
 check "kit is private" is "$(stat -c %a "$KIT")" 600
 check "kit has the password" grep -qF "$(cat /etc/awxops/secrets/backup-repo.key)" "$KIT"
 check "output has no password" fails grep -qF "$(cat /etc/awxops/secrets/backup-repo.key)" /tmp/init.out
+check "the nightly job looks at the backups" says "check that the backups can save" awxops --dry-run maintenance --daily
 check "status warns about the kit" says "recovery kit is not confirmed" awxops backup status
 check "kit can't be confirmed while it is here" fails awxops backup confirm-kit
 cp "$KIT" /tmp/kit-elsewhere; rm "$KIT"
@@ -122,6 +123,7 @@ good=$(newest id)
 wpa option update blogname Changed >/dev/null
 echo changed >"$UP/photo.txt"; echo later >"$UP/later.txt"
 check "needs a confirmation" fails awxops backup restore "$A" --dest=b2 </dev/null
+check "nothing is old enough" says "No good off-site backup" awxops -y backup restore "$A" --dest=b2 --before=2000-01-01
 check "restore to a folder" awxops backup restore "$A" --dest=b2 --target=/root/e2e-target
 check "folder has files and dump" test -s /root/e2e-target/db.sql -a -f /root/e2e-target/htdocs/wp-config.php
 check "cache was left out" test ! -e /root/e2e-target/htdocs/wp-content/cache/skipped
@@ -274,13 +276,38 @@ check "backups go on" awxops backup create --dest=b2
 check "with the same history" says "$good" awxops backup list "$A" --dest=b2
 check "audit is clean" awxops secure --wp-audit "$A"
 
+echo "== New secrets"
+conf=/var/www/$A/htdocs/wp-config.php
+secret() { grep -oP "define\(\s*'$1',\s*'\K[^']+" "$conf"; }
+answers() { curl -s -o /dev/null -w '%{http_code}' --resolve "$A:80:127.0.0.1" "http://$A/?nocache=$RANDOM"; }
+old_pass=$(secret DB_PASSWORD) old_key=$(secret AUTH_KEY) old_owner=$(stat -c %U:%G:%a "$conf")
+old_hash=$(wpa user get ops_e2e --field=user_pass)
+wpa user application-password create ops_e2e e2e --porcelain >/dev/null
+check "needs a confirmation" fails awxops secure --rotate-secrets "$A" </dev/null
+check "nothing changed yet" is "$(secret DB_PASSWORD)" "$old_pass"
+awxops -y secure --rotate-secrets "$A" >/tmp/rotate.out 2>&1
+check "rotate" is $? 0
+check "new database password" fails is "$(secret DB_PASSWORD)" "$old_pass"
+check "new salts" fails is "$(secret AUTH_KEY)" "$old_key"
+check "new administrator password" fails is "$(wpa user get ops_e2e --field=user_pass)" "$old_hash"
+check "no application passwords" is "$(wpa user application-password list ops_e2e --format=count)" 0
+check "the old password is refused" fails mariadb -u "$(secret DB_USER)" -p"$old_pass" -e 'SELECT 1'
+check "awxops knows the new one" grep -qF "$(secret DB_PASSWORD)" "/etc/awxops/secrets/$SA.toml"
+check "output has no password" fails grep -qF "$(secret DB_PASSWORD)" /tmp/rotate.out
+check "owner and mode stay" is "$(stat -c %U:%G:%a "$conf")" "$old_owner"
+check "WordPress answers" is "$(answers)" 200
+check "audit is clean" awxops secure --wp-audit "$A"
+old_pass=$(secret DB_PASSWORD)
+
 echo "== Lost server, and lost backups"
 lose_server
 rm -rf "$REPO"
 read_only "$COPY"
 check "the server's password doesn't open the copy" fails env AWXOPS_BACKUP_PASSWORD="$password" awxops -y backup recover --from-copy --bucket="$RO"
 check "and is not kept" test ! -e /etc/awxops/secrets/backup-repo.key
-check "recover from the copy" env AWXOPS_BACKUP_PASSWORD="$copy_password" awxops -y backup recover --from-copy --bucket="$RO"
+check "no backup is old enough" fails env AWXOPS_BACKUP_PASSWORD="$copy_password" awxops -y backup recover --from-copy --bucket="$RO" --before=2000-01-01
+check "recover from the copy" env AWXOPS_BACKUP_PASSWORD="$copy_password" awxops -y backup recover --from-copy --bucket="$RO" --before="$(date -d tomorrow +%F)" --rotate-secrets
+check "with new secrets" fails is "$(secret DB_PASSWORD)" "$old_pass"
 check "database" is "$(blogname)" Final
 check "files" is "$(cat "$UP/photo.txt")" final
 check "WordPress answers" is "$(curl -s -o /dev/null -w '%{http_code}' --resolve "$A:80:127.0.0.1" "http://$A/")" 200

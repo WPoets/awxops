@@ -283,6 +283,8 @@ target = ""                     # host:port
 ca_file = ""
 cert_file = ""
 key_file = ""
+access_logs = []                # ["all"] or domains whose access logs are sent too
+access_queries = false          # true sends complete URLs
 
 [backup]                        # off-site backups (08)
 enabled = false                 # set to true by `awxops backup init`

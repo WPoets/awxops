@@ -63,12 +63,16 @@ pub struct CloudflareRangesTemplate {
 #[template(path = "nginx/conf.d/02-awxops-security.conf.j2", escape = "none")]
 pub struct NginxSecurityTemplate {
     pub set_timeouts: bool,
+    pub forward_access: bool,
+    /// Regular expressions for domains; empty means every site
+    pub forward_sites: Vec<String>,
+    pub forward_queries: bool,
 }
 
 #[derive(Template)]
 #[template(path = "nginx/common/request-guard.conf.j2", escape = "none")]
 pub struct RequestGuardTemplate {
-    /// Security logs go to another server, so write a copy of the access logs for rsyslog
+    /// Access logs go to another server, so write a copy of them for rsyslog
     pub forward_access: bool,
 }
 
@@ -453,6 +457,7 @@ pub struct RsyslogForwardTemplate {
     pub port: u16,
     pub dir: String,
     pub client_cert: bool,
+    pub access: bool,
 }
 
 #[derive(Template)]

@@ -85,7 +85,7 @@ pub enum Commands {
     Clean(clean::CleanArgs),
 
     /// Server, SSH, backend, and WordPress hardening
-    Secure(secure::SecureArgs),
+    Secure(Box<secure::SecureArgs>),
 
     /// Non-interactive system updates and repository sync
     Maintenance(maintenance::MaintenanceArgs),

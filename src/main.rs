@@ -125,7 +125,7 @@ fn dispatch(cli: Cli, out: &mut OutputContext) -> error::Result<()> {
         Commands::Ssl(args) => stack::acme::handle_ssl(args, g, out),
         Commands::Cron(args) => site::handle_cron(args, g, out),
         Commands::Clean(args) => site::handle_clean(args, g, out),
-        Commands::Secure(args) => security::handle_secure(args, g, out),
+        Commands::Secure(args) => security::handle_secure(*args, g, out),
         Commands::Maintenance(args) => ops::handle_maintenance(args, g, out),
         Commands::Info(args) => ops::handle_info(args, g, out),
         Commands::Log(args) => ops::handle_log(args, g, out),

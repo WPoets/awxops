@@ -61,8 +61,8 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
     if let Some(ref domain) = args.reset_2fa {
         return reset_two_factor(domain, args.user.as_deref(), global, out);
     }
-    if let Some(ref target) = args.log_forward {
-        return handle_log_forward(target, &args, global, out);
+    if args.log_forward.is_some() || args.log_access.is_some() {
+        return handle_log_forward(&args, global, out);
     }
     if !global.dry_run {
         require_root()?;
@@ -361,47 +361,83 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
 }
 
 fn handle_log_forward(
-    target: &str,
     args: &SecureArgs,
     global: &GlobalOpts,
     out: &mut OutputContext,
 ) -> Result<()> {
+    let mut cfg = AwxConfig::load_default_path()?;
     let file = |f: &Option<String>| f.clone().unwrap_or_default();
-    let forward = if target == "off" {
-        None
-    } else {
-        let f = crate::config::LogForwardConfig {
-            target: target.to_string(),
-            ca_file: file(&args.log_ca),
-            cert_file: file(&args.log_cert),
-            key_file: file(&args.log_key),
-        };
-        log_forward::validate(&f)?;
-        Some(f)
+    let mut forward = match args.log_forward.as_deref() {
+        Some("off") => crate::config::LogForwardConfig::default(),
+        Some(target) => {
+            let f = crate::config::LogForwardConfig {
+                target: target.to_string(),
+                ca_file: file(&args.log_ca),
+                cert_file: file(&args.log_cert),
+                key_file: file(&args.log_key),
+                ..cfg.security.log_forward.clone()
+            };
+            log_forward::validate(&f)?;
+            f
+        }
+        None => cfg.security.log_forward.clone(),
     };
-    let action = match forward {
-        Some(_) => format!("Security logs are sent to {target} over TLS"),
-        None => "Security logs stay on this server".to_string(),
+    if let Some(ref access) = args.log_access {
+        if forward.target.is_empty() {
+            return Err(AwxError::InvalidArgs(
+                "--log-access needs a log server; set one with --log-forward <host:port> --log-ca <file>"
+                    .to_string(),
+            ));
+        }
+        let sites = if matches!(access.trim(), "off" | crate::config::ALL_SITES) {
+            Vec::new()
+        } else {
+            let sites = StateDb::open_default()?.list_sites()?;
+            sites.into_iter().map(|s| s.domain).collect()
+        };
+        forward.access_logs = log_forward::parse_access(access, &sites)?;
+        forward.access_queries = args.log_queries;
+    }
+    let action = if forward.target.is_empty() {
+        "Logs stay on this server".to_string()
+    } else {
+        let access = match &forward.access_logs[..] {
+            [] => "access logs stay on this server".to_string(),
+            sites => format!(
+                "with the access logs of {}, {} query strings",
+                if sites[0] == crate::config::ALL_SITES {
+                    "every site".to_string()
+                } else {
+                    sites.join(", ")
+                },
+                if forward.access_queries {
+                    "including"
+                } else {
+                    "without"
+                }
+            ),
+        };
+        format!(
+            "Security logs are sent to {} over TLS; {access}",
+            forward.target
+        )
     };
     if global.dry_run {
         out.print_dry_run(&[PlanStep::Run {
-            command: format!("configure rsyslog: {action}"),
+            command: format!("configure rsyslog and Nginx: {action}"),
         }]);
         return Ok(());
     }
     require_root()?;
-    match forward {
-        Some(ref f) => log_forward::enable(f)?,
-        None => log_forward::disable()?,
+    if args.log_forward.is_some() {
+        if forward.target.is_empty() {
+            log_forward::disable()?;
+        } else {
+            log_forward::enable(&forward)?;
+        }
     }
-    let mut cfg = AwxConfig::load_default_path()?;
-    cfg.security.log_forward = forward.unwrap_or_default();
-    cfg.save_to(Path::new(CONFIG_PATH))?;
-    // Nginx writes a copy of the access logs for rsyslog only while they are sent
-    if Path::new("/etc/nginx/nginx.conf").exists() {
-        crate::stack::ensure_waf_log()?;
-        crate::stack::apply_nginx_shared_configs(&cfg)?;
-    }
+    cfg.security.log_forward = forward;
+    log_forward::apply(&cfg)?;
     if global.json {
         out.print_json_ok(&serde_json::json!({ "actions": [action] }));
     } else {

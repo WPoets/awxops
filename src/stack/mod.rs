@@ -15,7 +15,7 @@ use crate::config::profile::{
     allocate_php_worker_budget, compute_profile, detect_hardware, ComputedProfile, ProfileName,
     ScalingOptions,
 };
-use crate::config::{AwxConfig, CONFIG_PATH};
+use crate::config::{AwxConfig, ALL_SITES, CONFIG_PATH};
 use crate::db::StateDb;
 use crate::error::{AwxError, Result};
 use crate::os::apt::{
@@ -1116,6 +1116,7 @@ pub fn stage_nginx_shared_configs(
         CloudflareRangesTemplate { ranges }.render()?,
         0o644,
     );
+    let forward = &cfg.security.log_forward;
     let own_timeouts = [
         "client_header_timeout",
         "client_body_timeout",
@@ -1128,6 +1129,13 @@ pub fn stage_nginx_shared_configs(
         NGINX_SECURITY_CONF,
         NginxSecurityTemplate {
             set_timeouts: !own_timeouts,
+            forward_access: forward.sends_access_logs(),
+            // A long domain is too much for the hash table of a `map`, so these aren't plain names
+            forward_sites: match &forward.access_logs[..] {
+                sites if sites.iter().any(|s| s == ALL_SITES) => Vec::new(),
+                sites => sites.iter().map(|s| s.replace('.', "\\.")).collect(),
+            },
+            forward_queries: forward.access_queries,
         }
         .render()?,
         0o644,
@@ -1135,7 +1143,7 @@ pub fn stage_nginx_shared_configs(
     tx.write_file(
         REQUEST_GUARD_CONF,
         RequestGuardTemplate {
-            forward_access: !cfg.security.log_forward.target.is_empty(),
+            forward_access: forward.sends_access_logs(),
         }
         .render()?,
         0o644,

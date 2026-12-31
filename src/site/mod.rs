@@ -1295,6 +1295,11 @@ fn site_delete(flags: SiteDeleteFlags, global: &GlobalOpts, out: &mut OutputCont
     github::remove_records(&db, &site)?;
     db.delete_site(&site.domain)?;
     db.set_cron_paused(&site.domain, false)?;
+    if let Err(e) = crate::security::log_forward::forget_site(&site.domain) {
+        out.warn(format!(
+            "The site is still listed under [security.log_forward] in /etc/awxops/config.toml: {e}"
+        ));
+    }
 
     // Rebalance remaining PHP pools; the site is already deleted so surface any failure clearly.
     let remaining = db.list_sites()?;

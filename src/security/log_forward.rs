@@ -6,7 +6,7 @@ use std::process::Command;
 
 use askama::Template;
 
-use crate::config::{AwxConfig, LogForwardConfig};
+use crate::config::{AwxConfig, LogForwardConfig, ALL_SITES, CONFIG_PATH};
 use crate::error::{AwxError, Result};
 use crate::os::systemd::restart;
 use crate::templates::RsyslogForwardTemplate;
@@ -55,6 +55,7 @@ fn render(f: &LogForwardConfig) -> Result<String> {
         port,
         dir: CERT_DIR.to_string(),
         client_cert: !f.cert_file.is_empty(),
+        access: f.sends_access_logs(),
     }
     .render()?)
 }
@@ -113,6 +114,60 @@ pub fn refresh() -> Result<()> {
     install(&text)
 }
 
+/// Read `--log-access`: `all`, `off`, or domains of this server.
+pub fn parse_access(value: &str, sites: &[String]) -> Result<Vec<String>> {
+    match value.trim() {
+        "off" => Ok(Vec::new()),
+        ALL_SITES => Ok(vec![ALL_SITES.to_string()]),
+        list => {
+            let mut chosen: Vec<String> = Vec::new();
+            for domain in list.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+                if !sites.iter().any(|s| s == domain) {
+                    return Err(AwxError::SiteNotFound(domain.to_string()));
+                }
+                if !chosen.iter().any(|c| c == domain) {
+                    chosen.push(domain.to_string());
+                }
+            }
+            if chosen.is_empty() {
+                return Err(AwxError::InvalidArgs(
+                    "--log-access needs `all`, `off` or a list of domains".to_string(),
+                ));
+            }
+            Ok(chosen)
+        }
+    }
+}
+
+/// Bring rsyslog and Nginx in line with a changed choice of access logs, and remember it.
+pub fn apply(cfg: &AwxConfig) -> Result<()> {
+    let f = &cfg.security.log_forward;
+    if !f.target.is_empty() && Path::new(CONF).exists() {
+        let text = render(f)?;
+        if fs::read_to_string(CONF)? != text {
+            install(&text)?;
+        }
+    }
+    cfg.save_to(Path::new(CONFIG_PATH))?;
+    if Path::new("/etc/nginx/nginx.conf").exists() {
+        crate::stack::ensure_waf_log()?;
+        crate::stack::apply_nginx_shared_configs(cfg)?;
+    }
+    Ok(())
+}
+
+/// A new site with the name of a deleted one must not be sent without being asked.
+pub fn forget_site(domain: &str) -> Result<()> {
+    let mut cfg = AwxConfig::load_default_path()?;
+    let logs = &mut cfg.security.log_forward.access_logs;
+    let before = logs.len();
+    logs.retain(|d| d != domain);
+    if logs.len() == before {
+        return Ok(());
+    }
+    apply(&cfg)
+}
+
 fn install(text: &str) -> Result<()> {
     let before = fs::read(CONF).ok();
     atomic_write_file(Path::new(CONF), text.as_bytes(), 0o644)?;
@@ -168,6 +223,21 @@ mod tests {
         f.cert_file = "/cert".into();
         let text = render(&f).unwrap();
         assert!(text.contains("KeyFile") && text.contains("StreamDriverPermittedPeers=\"a.com\""));
-        assert!(text.contains("queue.filename=\"awxops_access\""));
+        // Visits are only sent when asked for, and have a queue of their own
+        assert!(text.contains("awxops/awxops.log") && !text.contains("awxops_access"));
+        f.access_logs = vec!["all".into()];
+        assert!(render(&f)
+            .unwrap()
+            .contains("queue.filename=\"awxops_access\""));
+    }
+
+    #[test]
+    fn access_logs_are_chosen_per_site() {
+        let sites = ["a.com".to_string(), "b.com".to_string()];
+        let parse = |v| parse_access(v, &sites);
+        assert_eq!(parse("all").unwrap(), ["all"]);
+        assert!(parse("off").unwrap().is_empty());
+        assert_eq!(parse("b.com, a.com,b.com").unwrap(), ["b.com", "a.com"]);
+        assert!(parse("c.com").is_err() && parse(",").is_err());
     }
 }

@@ -83,7 +83,7 @@ pub struct SecureArgs {
     #[arg(long = "reset-2fa", value_name = "DOMAIN")]
     pub reset_2fa: Option<String>,
 
-    /// Send the security logs to another server's syslog over TLS; `off` stops it
+    /// Send the security logs and the awxops command log to another server's syslog over TLS; `off` stops it
     #[arg(long, value_name = "HOST:PORT")]
     pub log_forward: Option<String>,
 
@@ -98,6 +98,14 @@ pub struct SecureArgs {
     /// Private key of --log-cert
     #[arg(long, requires = "log_cert", value_name = "FILE")]
     pub log_key: Option<String>,
+
+    /// Also send the access logs of `all` sites, or of a list of domains; `off` keeps them here (the default)
+    #[arg(long, value_name = "all|off|DOMAIN[,DOMAIN...]")]
+    pub log_access: Option<String>,
+
+    /// With --log-access: send complete URLs. Query strings can contain password reset keys and tokens
+    #[arg(long, requires = "log_access")]
+    pub log_queries: bool,
 
     /// Fix site permissions (webroot user:user 2750/0640, wp-config.php 0600, tmp/, WP_TEMP_DIR, and Nginx group access)
     #[arg(long, num_args = 0..=1, default_missing_value = "")]

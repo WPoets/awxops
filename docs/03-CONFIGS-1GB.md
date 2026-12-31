@@ -434,8 +434,8 @@ server {
 **Request filter and limits**: `/etc/nginx/conf.d/02-awxops-security.conf` holds one `map` per filter rule, the rate-limit zones, the request size limits and the access rules, once for all sites (05 §1). Its comments explain each pattern. It also sets `client_header_timeout 15s`, `client_body_timeout 30s` and `send_timeout 30s`, unless `nginx.conf` or another file does. `/etc/nginx/common/request-guard.conf` applies it in every vhost, before the page cache and PHP:
 ```nginx
 access_log /var/log/awxops/waf/waf.log awxops_waf if=$awx_waf_action;
-# Only while `secure --log-forward` is on
-access_log /var/log/awxops/forward/access.log awxops_forward buffer=32k flush=5s if=$awx_access_log;
+# Only while `secure --log-access` is on
+access_log /var/log/awxops/forward/access.log awxops_forward buffer=32k flush=5s if=$awx_forward_log;
 
 if ($awx_origin_denied) { return 403; }
 if ($awx_login_denied) { return 403; }

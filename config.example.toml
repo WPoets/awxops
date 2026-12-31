@@ -88,6 +88,10 @@ target = ""
 ca_file = ""
 cert_file = ""
 key_file = ""
+# Also send access logs (`awxops secure --log-access`): ["all"] or domains; [] keeps them here
+access_logs = []
+# Complete URLs; query strings can contain password reset keys and tokens
+access_queries = false
 
 # Off-site backups. Set up with `awxops backup init`, which sets `enabled` and `bucket`.
 [backup]

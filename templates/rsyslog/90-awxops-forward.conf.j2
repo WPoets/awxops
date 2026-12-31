@@ -36,10 +36,12 @@ ruleset(name="awxops_forward") {
 
 input(type="imfile" File="/var/log/awxops/waf/waf.log" Tag="awxops-waf:" Severity="warning" Facility="local6" ruleset="awxops_forward")
 input(type="imfile" File="/var/log/awxops/monitor.log" Tag="awxops-monitor:" Severity="notice" Facility="local6" ruleset="awxops_forward")
+input(type="imfile" File="/var/log/awxops/awxops.log" Tag="awxops-command:" Severity="notice" Facility="local6" ruleset="awxops_forward")
 input(type="imfile" File="/var/log/fail2ban.log" Tag="fail2ban:" Severity="notice" Facility="local6" ruleset="awxops_forward")
 
 # Logins and sudo
 auth,authpriv.* call awxops_forward
+{%- if access %}
 
 # Visits, with queues of their own: a flood of them must not push out or hold up the logs above.
 # When the queue is full, new lines are dropped; the sites' own logs still have them.
@@ -47,3 +49,4 @@ ruleset(name="awxops_access" queue.type="LinkedList" queue.size="10000") {
 {%- call forward("awxops_access", "200m", 10) %}
 }
 input(type="imfile" File="/var/log/awxops/forward/access.log" Tag="awxops-access:" Severity="info" Facility="local6" ruleset="awxops_access")
+{%- endif %}

@@ -313,8 +313,22 @@ A hacker with root access can erase local logs, so copies on another server are 
 sudo awxops secure --log-forward logs.example.com:6514 --log-ca /root/ca.pem \
   --log-cert /root/web-01.pem --log-key /root/web-01.key
 ```
-- **Sent:** requests that the filter matched, `awxops` alerts, Fail2Ban bans, logins, `sudo` and polkit use, and the access logs of every site.
-- **Access logs contain visitors' IP addresses and complete URLs**, query strings included, because that is where an attack shows. The log server must be allowed to hold them. Nginx writes the copy to `/var/log/awxops/forward/access.log`, and only while forwarding is on.
+- **Sent:** requests that the filter matched, `awxops` alerts, the log of `awxops` commands with passwords left out, Fail2Ban bans, logins, and `sudo` and polkit use.
 - **Encrypted and checked in both directions:** TLS only. The other server must show a certificate for the given host name, signed by `--log-ca`. With `--log-cert` and `--log-key`, this server proves who it is; have the log server require that.
-- While the other server is away, up to 50 MB of security logs and 200 MB of access logs wait on disk. Beyond that, new lines are only kept on this server.
+- While the other server is away, up to 50 MB of logs wait on disk. Beyond that, new lines are only kept on this server.
 - `--log-forward=off` stops it.
+
+**Access logs** show when and how somebody got in, but stay on this server until you ask for them:
+```bash
+sudo awxops secure --log-access=all                          # every site, also those you create later
+sudo awxops secure --log-access=example.com,shop.example.com # only these
+sudo awxops secure --log-access=off
+```
+- **They are personal data:** visitors' IP addresses, browsers and the pages they opened. The log server must be allowed to hold them.
+- **Query strings are replaced by `?***`**, in URLs and in referrers, because they can contain password reset keys, tokens and search terms. An SQL injection is then only visible in the log of the request filter. Add `--log-queries` to send complete URLs.
+- Every line starts with `site=<domain>`. A site that you delete is taken off the list.
+- **Volume:** about 200 to 300 bytes per request, so 100,000 requests a day are 20 to 30 MB. Nginx writes a copy to `/var/log/awxops/forward/access.log`, which is rotated at 50 MB. While the other server is away, up to 200 MB more wait on disk.
+- They have a queue of their own. A flood of visits can fill it, but can't push out or delay the security logs above.
+- Error logs are never sent. PHP and plugins write anything into them, passwords included, so they can't be cleaned reliably.
+
+From v0.3.0 to v0.3.1, `--log-forward` always sent all access logs with complete URLs. This ends with the first `awxops sync` on v0.3.2, until you choose it with `--log-access`.

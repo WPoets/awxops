@@ -866,6 +866,24 @@ fn audit_dry_run_names_its_target() {
 }
 
 #[test]
+fn access_logs_need_a_log_server() {
+    let forward = ["--log-forward=logs.example.com:6514", "--log-ca=/ca.pem"];
+    let plan = |more: &[&str]| {
+        let args = [&["secure", "--dry-run", "--json"], &forward[..], more].concat();
+        dry_run_commands(&args).remove(0)
+    };
+    assert!(plan(&[]).ends_with("access logs stay on this server"));
+    assert!(plan(&["--log-access=all"]).ends_with("every site, without query strings"));
+    let complete = plan(&["--log-access=all", "--log-queries"]);
+    assert!(complete.ends_with("including query strings"));
+    for bad in [&["--log-access=all"][..], &["--log-queries"]] {
+        let mut cmd = awxops();
+        cmd.args(["secure", "--dry-run"]).args(bad);
+        cmd.assert().code(2);
+    }
+}
+
+#[test]
 fn the_server_audit_is_planned() {
     let plan = dry_run_commands(&["secure", "--host-audit", "--dry-run", "--json"]);
     assert!(plan[0].starts_with("compare SSH keys"), "{plan:?}");

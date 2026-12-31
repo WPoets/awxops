@@ -5,7 +5,7 @@ set $awx_php_found 0;
 access_log /var/log/awxops/waf/waf.log awxops_php if=$awx_php_log;
 {%- if forward_access %}
 # rsyslog sends these on; it can't read the sites' own folders
-access_log /var/log/awxops/forward/access.log awxops_forward buffer=32k flush=5s if=$awx_access_log;
+access_log /var/log/awxops/forward/access.log awxops_forward buffer=32k flush=5s if=$awx_forward_log;
 {%- endif %}
 
 if ($awx_origin_denied) { return 403; }

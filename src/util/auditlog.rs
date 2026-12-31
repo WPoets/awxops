@@ -44,9 +44,15 @@ fn write_cli_action(
 
 pub fn redact_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
+    let wp_value = wp_value(args);
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        if Some(i) == wp_value {
+            out.push("***".to_string());
+            i += 1;
+            continue;
+        }
         if let Some((flag, _)) = secret_assignment(arg) {
             out.push(format!("{flag}=***"));
             i += 1;
@@ -78,18 +84,31 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
 }
 
 fn secret_assignment(arg: &str) -> Option<(&str, &str)> {
-    for flag in [
-        "--pass",
-        "--password",
-        "--dbpass",
-        "--admin_password",
-        "--admin-password",
-    ] {
-        if let Some(rest) = arg.strip_prefix(&format!("{flag}=")) {
-            return Some((flag, rest));
-        }
+    let (flag, value) = arg.split_once('=')?;
+    let name = flag.strip_prefix("--")?.to_ascii_lowercase();
+    // Flags of awxops and of WP-CLI. `--app-passwords` is a setting.
+    let is_secret = ["pass", "secret", "token", "api-key", "api_key", "apikey"]
+        .iter()
+        .any(|w| name.contains(w))
+        && name != "app-passwords";
+    is_secret.then_some((flag, value))
+}
+
+/// Where WP-CLI takes a value without a flag, such as `config set <name> <value>`.
+fn wp_value(args: &[String]) -> Option<usize> {
+    let words: Vec<usize> = (1..args.len())
+        .filter(|i| !args[*i].starts_with('-'))
+        .collect();
+    let word = |n: usize| words.get(n).map_or("", |i| args[*i].as_str());
+    if word(0) != "wp" {
+        return None;
     }
-    None
+    let n = match (word(2), word(3)) {
+        ("config" | "option" | "transient", "set" | "add" | "update") => 5,
+        ("user" | "post" | "site", "meta") if matches!(word(4), "add" | "update") => 7,
+        _ => return None,
+    };
+    words.get(n).copied()
 }
 
 fn is_secret_flag(arg: &str) -> bool {
@@ -141,6 +160,35 @@ mod tests {
             redact_args(&auth),
             vec!["awxops", "secure", "--auth", "ops", "***"]
         );
+    }
+
+    #[test]
+    fn redacts_secrets_of_wp_cli_commands() {
+        for (cmd, want) in [
+            (
+                "awxops wp a.com -- config set API_X s3cret --type=constant",
+                "awxops wp a.com -- config set API_X *** --type=constant",
+            ),
+            (
+                "awxops wp a.com user update 1 --user_pass=s3cret",
+                "awxops wp a.com user update 1 --user_pass=***",
+            ),
+            (
+                "awxops --json wp a.com user meta update 1 key s3cret",
+                "awxops --json wp a.com user meta update 1 key ***",
+            ),
+            (
+                "awxops wp a.com option get x",
+                "awxops wp a.com option get x",
+            ),
+            (
+                "awxops site update a.com --app-passwords=off",
+                "awxops site update a.com --app-passwords=off",
+            ),
+        ] {
+            let args: Vec<String> = cmd.split(' ').map(String::from).collect();
+            assert_eq!(redact_args(&args).join(" "), want);
+        }
     }
 
     #[test]

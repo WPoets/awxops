@@ -249,6 +249,19 @@ pub struct LogForwardConfig {
     pub ca_file: String,
     pub cert_file: String,
     pub key_file: String,
+    /// Sites whose access logs are sent too: `all`, or domains
+    pub access_logs: Vec<String>,
+    /// With query strings, which can contain passwords and tokens
+    pub access_queries: bool,
+}
+
+/// Every site, those created later included.
+pub const ALL_SITES: &str = "all";
+
+impl LogForwardConfig {
+    pub fn sends_access_logs(&self) -> bool {
+        !self.target.is_empty() && !self.access_logs.is_empty()
+    }
 }
 
 /// Off-site backups. `awxops backup init` sets `enabled` and `bucket`.

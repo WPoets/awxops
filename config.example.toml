@@ -72,7 +72,7 @@ auto_update = []
 # The keys below are for the whole server.
 # Where sites with egress_filter may connect anyway, e.g. ["10.0.0.5:3306"]
 egress_allow = []
-# Audit every site at night and alert on new findings
+# Audit the server and every site at night, and alert on new findings
 scheduled_audit = true
 # Look up installed plugins and themes on wpvulnerability.net at night (sends their slugs and the
 # WordPress version, not the site's name)

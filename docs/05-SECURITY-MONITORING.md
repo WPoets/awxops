@@ -126,8 +126,24 @@ Runs every night and on demand, as root, without ClamAV's 1 GB RAM signature dat
 
 The command exits `7` if it finds a problem or can't finish a check, so a failed checksum download never looks like a clean site. An enabled file editor (`DISALLOW_FILE_EDIT`) is only noted.
 
+**The server itself** (`awxops secure --host-audit`, and every night): A hacker who became root often leaves a way back in outside the websites. The first audit accepts what it finds. After that, awxops reports what is new or changed until you accept it with `--host-audit --accept-changes`:
+
+| Checked | Where |
+| :--- | :--- |
+| SSH keys of every user, site users included, and SSH settings | `authorized_keys`, and other files that `sshd` is set to read; `/etc/ssh/sshd_config` |
+| Scheduled jobs | `/etc/crontab`, `/etc/anacrontab`, `/etc/cron.*`, and the crontabs of users |
+| Services, timers and drop-ins | `/etc/systemd/system`, `/etc/systemd/user`, `/usr/local/lib/systemd/system`, `/etc/init.d`, `/etc/rc.local` |
+| Rights | `/etc/sudoers` and `/etc/sudoers.d`; members of `sudo`, `docker`, `lxd` and other groups that lead to root |
+| Libraries that are loaded into every program | `/etc/ld.so.preload` |
+
+- **A second account with UID 0** is reported from the first audit on, until you accept it.
+- **No alerts about updates:** files that match what their Debian or Ubuntu package installed are left out, and so are new revisions of snaps. Changes that an `awxops` command makes are accepted automatically.
+- Findings name a file, user or key fingerprint, never what a file contains. A user who links `authorized_keys` to another file learns nothing.
+- A file that can't be read, or a damaged baseline, is reported and exits `7`.
+- **It doesn't see everything.** It doesn't check programs, kernel modules or files of packages that `dpkg` keeps no checksum for, and somebody who is root can also change the baseline in `/var/lib/awxops/baseline`. Send the logs to another server (§2.7) to keep evidence out of their reach.
+
 **The nightly job.** `awxops-daily.timer` runs `awxops maintenance --daily` at about 04:00:
-- **Audit** of every WordPress site (`[security].scheduled_audit`).
+- **Audit** of the server and of every WordPress site (`[security].scheduled_audit`).
 - **Our own software**: Awesome XP before `1.2.7`, the Awesome Enterprise library before `3.6.5`, and every version of the old Awesome Enterprise plugin have SQL injection holes that public databases don't list. awxops knows these versions and sends a critical alert. Plugins are recognised by their header, also in a renamed folder. The library is found through `AWESOME_PATH` in `wp-config.php`; its version comes from its changelog, and its module query is checked directly. A version that can't be read is reported, never assumed to be safe. This check asks no other service, so it also runs without `vulnerability_check`.
 - **Vulnerabilities** (`[security].vulnerability_check`): looks up installed plugins and themes on [wpvulnerability.net](https://www.wpvulnerability.net/). It sends the slugs of plugins and themes, custom ones included, and the WordPress version, but never the site's name or plugin versions. As with any request, the service sees the server's IP address. The answers only produce alerts; they never install, update or remove anything. Vulnerable extensions are `critical`, abandoned ones `warn` and unused ones `info`. `awxops secure --vuln-check [<domain>]` does the same on demand.
 - **WordPress updates** for sites with `--auto-update`, after a backup, and with an alert if one fails.
@@ -275,7 +291,7 @@ critical_mentions = [
 ### 2.5 CLI Observability Commands
 - `awxops monitor status` (or `--json`): Current health summary, RAM breakdown per stack service, SSL countdowns, recent alerts.
 - `awxops monitor top`: Live terminal dashboard (until Ctrl-C) showing CPU, RAM/ZRAM, Nginx req/s, FastCGI cache hit ratio, PHP-FPM active/queued workers, and MariaDB connections. Prints one sample with `--json` or when the output isn't a terminal.
-- `awxops monitor audit`: On-demand security & WP checksum audit across all sites.
+- `awxops monitor audit`: On-demand security & WP checksum audit across all sites. `awxops secure --host-audit` does the same for the server itself.
 - `awxops monitor test-alert`: Sends a synthetic alert to verify Telegram/Slack/Microsoft Teams/Webhook/SMTP delivery.
 
 ### 2.6 Logs After a Break-in

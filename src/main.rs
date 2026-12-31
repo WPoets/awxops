@@ -53,7 +53,11 @@ fn main() -> ExitCode {
         warnings: Vec::new(),
     };
 
-    let res = dispatch(parsed, &mut out);
+    let res = if changes_the_server(&parsed) {
+        security::host::accept_changes_of(|| dispatch(parsed, &mut out))
+    } else {
+        dispatch(parsed, &mut out)
+    };
     match res {
         Ok(()) => {
             util::auditlog::log_cli_action(&norm_args, 0, None);
@@ -75,6 +79,39 @@ fn main() -> ExitCode {
             util::auditlog::log_cli_action(&norm_args, code, Some(&e.to_string()));
             ExitCode::from(code as u8)
         }
+    }
+}
+
+/// Commands that add or change users, services or the SSH configuration. The audit of the server
+/// accepts what they did.
+fn changes_the_server(cli: &Cli) -> bool {
+    use cli::backup::{BackupSubcommand, CopySubcommand};
+    use cli::site::SiteSubcommand;
+    use cli::stack::StackSubcommand;
+    if cli.global.dry_run {
+        return false;
+    }
+    match &cli.command {
+        Commands::Stack(a) => !matches!(a.command, StackSubcommand::Status),
+        Commands::Site(a) => !matches!(
+            a.command,
+            SiteSubcommand::List
+                | SiteSubcommand::Info(_)
+                | SiteSubcommand::Show(_)
+                | SiteSubcommand::Edit(_)
+                | SiteSubcommand::Cd(_)
+        ),
+        Commands::Secure(a) => a.ssh || a.sshport.is_some() || a.harden.is_some(),
+        Commands::Maintenance(a) => !a.daily,
+        Commands::Backup(a) => match &a.command {
+            BackupSubcommand::Init { .. }
+            | BackupSubcommand::Restore(_)
+            | BackupSubcommand::Recover { .. } => true,
+            BackupSubcommand::Copy(c) => matches!(c.command, CopySubcommand::Init { .. }),
+            _ => false,
+        },
+        Commands::Tune(_) | Commands::Db(_) | Commands::Sync | Commands::Import(_) => true,
+        _ => false,
     }
 }
 

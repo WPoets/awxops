@@ -866,6 +866,18 @@ fn audit_dry_run_names_its_target() {
 }
 
 #[test]
+fn the_server_audit_is_planned() {
+    let plan = dry_run_commands(&["secure", "--host-audit", "--dry-run", "--json"]);
+    assert!(plan[0].starts_with("compare SSH keys"), "{plan:?}");
+    let accept = ["--host-audit", "--accept-changes"];
+    let plan = dry_run_commands(&[&["secure", "--dry-run", "--json"], &accept[..]].concat());
+    assert!(plan[0].starts_with("accept the current SSH keys"));
+    for bad in [&["--accept-changes"][..], &["--host-audit", "--wp-audit"]] {
+        awxops().arg("secure").args(bad).assert().code(2);
+    }
+}
+
+#[test]
 fn folders_are_scanned_for_suspicious_code() {
     let dir = tempfile::tempdir().unwrap();
     let scan = || {

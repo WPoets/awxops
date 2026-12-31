@@ -16,7 +16,7 @@ use crate::db::{SiteRecord, StateDb};
 use crate::error::Result;
 use crate::monitor::alerts::Alerter;
 use crate::os::users::require_root;
-use crate::security::{audit, first_party, vulns};
+use crate::security::{audit, first_party, host, vulns};
 use crate::util::output::{OutputContext, PlanStep};
 use crate::util::tx::atomic_write_file;
 
@@ -78,6 +78,7 @@ pub fn handle_daily(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> 
             "refresh Cloudflare's address ranges",
             "check for operating system security updates",
             "update the sites that have automatic updates, after a backup",
+            "audit the server's SSH keys, scheduled jobs, services and privileged users",
             "audit every WordPress site",
             "check that Awesome XP and Awesome Enterprise have no known holes",
             "look up installed WordPress software on wpvulnerability.net",
@@ -117,6 +118,8 @@ pub fn handle_daily(global: &GlobalOpts, out: &mut OutputContext) -> Result<()> 
     daily.system_updates();
     daily.site_updates(&wordpress);
     if cfg.security.scheduled_audit {
+        let found = host::audit(false, true).summary();
+        daily.finding("audit_host", "critical", "security", found.as_deref());
         daily.audits(&wordpress);
     }
     daily.first_party(&wordpress);

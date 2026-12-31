@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{ArgGroup, Args};
 
 #[derive(Debug, Args)]
+#[command(group(ArgGroup::new("audit").args(["wp_audit", "host_audit"])))]
 pub struct SecureArgs {
     /// Set/update HTTP Basic Auth for backend tools vhost (port 22222)
     #[arg(long, num_args = 2, value_names = ["USER", "PASS"])]
@@ -45,8 +46,13 @@ pub struct SecureArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub wp_audit: Option<String>,
 
-    /// With --wp-audit: accept the current wp-config.php, must-use plugins, drop-ins, administrators, other PHP files and suspicious code
-    #[arg(long, requires = "wp_audit")]
+    /// Compare the server's SSH keys, scheduled jobs, services and privileged users with the ones you accepted (exits 7 if it finds changes)
+    #[arg(long, conflicts_with = "wp_audit")]
+    pub host_audit: bool,
+
+    /// With --wp-audit: accept the current wp-config.php, must-use plugins, drop-ins, administrators, other PHP files and suspicious code.
+    /// With --host-audit: accept the current SSH keys, scheduled jobs, services and privileged users
+    #[arg(long, requires = "audit")]
     pub accept_changes: bool,
 
     /// With --wp-audit: look for suspicious code in every PHP file, not only in those that changed since the last audit

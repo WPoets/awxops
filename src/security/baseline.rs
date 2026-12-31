@@ -278,7 +278,7 @@ pub fn check_php(site: &SiteRecord, accept: bool) -> Result<Vec<String>> {
     Ok(found)
 }
 
-fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
+pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     let mut out = Vec::new();
     for (name, value) in new {
         match old.get(name) {
@@ -326,7 +326,7 @@ pub fn set_scanned(site: &SiteRecord, scanned: Scanned) -> Result<()> {
 
 /// What `now` should be compared with after awxops changed `before` into `after`: its own changes
 /// are accepted, and anything that already differed stays reported.
-fn merge(accepted: &Snapshot, before: &Snapshot, after: &Snapshot) -> Snapshot {
+pub fn merge(accepted: &Snapshot, before: &Snapshot, after: &Snapshot) -> Snapshot {
     let mut out = accepted.clone();
     let names = before.keys().chain(after.keys());
     for name in names {

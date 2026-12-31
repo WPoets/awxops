@@ -204,7 +204,7 @@ pub struct SecurityConfig {
 
     /// Where filtered sites may connect to anyway: `address:port` or `address`
     pub egress_allow: Vec<String>,
-    /// Nightly WordPress audit of every site
+    /// Nightly audit of the server and of every WordPress site
     pub scheduled_audit: bool,
     /// Look up installed plugins and themes on wpvulnerability.net every night
     pub vulnerability_check: bool,

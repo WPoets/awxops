@@ -2,6 +2,7 @@ pub mod audit;
 pub mod baseline;
 pub mod code_scan;
 pub mod first_party;
+pub mod host;
 pub mod log_forward;
 pub mod policy;
 pub mod raise;
@@ -41,6 +42,9 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
             full: args.full,
         };
         return audit::handle_audit(domain, options, global, out);
+    }
+    if args.host_audit {
+        return host::handle(args.accept_changes, global, out);
     }
     if let Some(ref folder) = args.scan_folder {
         return code_scan::handle_folder(folder, global, out);

@@ -273,7 +273,7 @@ egress_filter = true
 auto_update = []                # any of "core", "plugins", "themes"
 # The rest is for the whole server
 egress_allow = []               # "address" or "address:port" that filtered sites may reach anyway
-scheduled_audit = true          # nightly WordPress audit
+scheduled_audit = true          # nightly audit of the server and of every WordPress site
 vulnerability_check = true      # nightly lookup on wpvulnerability.net
 daily_digest = true             # daily summary, once an alert channel is on
 log_days = 90                   # access and error logs of the sites

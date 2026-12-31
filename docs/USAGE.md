@@ -295,6 +295,10 @@ sudo awxops secure --wp-audit example.com --accept-changes
 sudo awxops secure --wp-audit example.com --full
 sudo awxops secure --scan-folder /root/unpacked-backup
 
+# New SSH keys, cron jobs, services or administrators on the server itself; then accept those that are yours
+sudo awxops secure --host-audit
+sudo awxops secure --host-audit --accept-changes
+
 # Look up known vulnerabilities, outdated Awesome XP or Awesome Enterprise, abandoned and unused plugins (exits 7 if any is vulnerable)
 sudo awxops secure --vuln-check example.com
 
@@ -351,7 +355,7 @@ Each of these flags replaces the site's earlier list.
 
 **A plugin must write somewhere else?** With read-only code, PHP can write to uploads, cache folders and the folders of some known plugins. Add others with `--writable=wp-content/my-plugin-data`.
 
-**The nightly check** runs at about 04:00: WordPress audits, vulnerabilities, automatic updates, and operating system updates. Results go to your alert channels and `awxops monitor status`. Run it by hand with `sudo awxops maintenance --daily`.
+**The nightly check** runs at about 04:00: audits of the server and of every WordPress site, vulnerabilities, automatic updates, and operating system updates. Results go to your alert channels and `awxops monitor status`. Run it by hand with `sudo awxops maintenance --daily`.
 
 **Alerts.** Turn on a channel in `/etc/awxops/config.toml` and put its secret in `/etc/awxops/monitor.env` (mode `0600`). For Microsoft Teams, see [05 §2.4.1](05-SECURITY-MONITORING.md#241-microsoft-teams-adaptive-cards). Then:
 ```bash

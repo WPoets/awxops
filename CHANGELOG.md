@@ -2,6 +2,29 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [v0.3.2] - 2026-12-31
+
+**`stack install` works on new servers again.** In v0.3.0 and v0.3.1 it stopped with `unknown "awx_php_found" variable`. Servers that already had a site were not affected.
+
+**After upgrading, run `sudo awxops sync` once.** If you forward logs, the access logs of your sites are no longer sent after that. To keep sending them, run `sudo awxops secure --log-access=all`.
+
+This release was installed and tested on complete Ubuntu 22.04, 24.04 and 26.04 and Debian 12 and 13 servers, for amd64 and arm64. They ran in containers with 1 GB of RAM. Let's Encrypt certificates and real storage buckets were not part of that test.
+
+### What Changed
+- **`awxops secure --host-audit` finds ways back into the server**: SSH keys, scheduled jobs, systemd units, `sudo` rights and privileged users that are new or changed. It also runs every night, and alerts. The first run accepts what is there, except a second account with UID 0. Changes by awxops and by system updates raise no alarm. Accept your own with `--accept-changes`.
+- **The audit scans every changed PHP file for webshells**, not only those from the last 24 hours, and also notices files whose date was set back. The first nightly audit after the upgrade scans every PHP file once. `secure --wp-audit --full` does that at any time, and `secure --scan-folder <folder>` checks an unpacked backup before you restore it. Accept your own code with `--accept-changes`.
+- **`awxops secure --collect-evidence --output <file>`** saves processes, connections, ways back in, changed files, audit results and logs in one archive before you clean up a hacked server. It changes nothing else, and leaves out secrets and private keys. [08 §6](https://github.com/WPoets/awxops/blob/main/docs/08-BACKUPS.md#after-a-break-in) says when to use it.
+- **`secure --log-forward` sends access logs only when you ask for them**: `--log-access=all`, or a list of domains. Query strings, which can contain password reset keys and tokens, are left out unless you add `--log-queries`. The log of `awxops` commands is now forwarded, with passwords removed.
+- **Every change to awxops is tested on complete servers**: the whole stack is installed on every supported system and both architectures, with tests for caching, security rules, backups and an upgrade from Debian 12 to 13. A version that fails can't be released.
+
+### Fixes
+- **`stack install` works on a server without sites.** See above.
+- **An edited page is fresh at once.** Nginx could keep sending the old copy of a popular page for up to 60 seconds after the page cache was cleared. `sudo awxops sync` applies the fix to your sites.
+- **`secure --ssh` works on Ubuntu 24.04 before the first SSH login after a restart**, for example from your provider's web console. It stopped with `Missing privilege separation directory: /run/sshd`.
+- **A plugin of your own without a `Version:` line no longer fails the audit.** It is named as a plugin without official checksums, like your other plugins.
+- **More secrets are left out of the `awxops` command log**, such as values set with `awxops wp <domain> -- config set` and `option update`.
+- **A hacked site can't stop the audit** with a pipe or a huge file in place of `wp-config.php` or a drop-in.
+
 ## [v0.3.1] - 2026-12-30
 
 **After upgrading, run `sudo awxops sync` once** if you use Awesome Cache on Cloudflare: it updates the cache purge plugin of your existing `--wpfc` sites. **If a script of yours restores local backups, add `--yes` to it.**

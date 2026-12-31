@@ -497,7 +497,12 @@ fn parse_plugin_check(stdout: &str, stderr: &str) -> PluginCheck {
         .collect();
     let not_checked: Vec<String> = stderr
         .lines()
-        .filter_map(|l| l.split_once("of plugin ")?.1.split_once(','))
+        .filter_map(|l| {
+            let named = l
+                .split_once(" of plugin ")
+                .or_else(|| l.split_once("the version for plugin "))?;
+            named.1.split_once(',')
+        })
         .map(|(name, _)| name.trim().to_string())
         .collect();
     // `Success: Verified 3 of 3 plugins` or `Error: Only verified 2 of 3 plugins (1 failed)`
@@ -513,8 +518,11 @@ fn parse_plugin_check(stdout: &str, stderr: &str) -> PluginCheck {
             error: None,
         };
     }
-    // Plugins that WordPress.org doesn't know are a 404; anything else is a failed download
-    let unknown = stderr.matches("(HTTP code 404)").count();
+    // Plugins that WordPress.org doesn't know are a 404, except those that state no version.
+    // Anything else is a failed download.
+    let unknown = stderr.matches("(HTTP code 404)").count()
+        + stderr.matches("for version  of plugin ").count()
+        + stderr.matches("the version for plugin ").count();
     if not_checked.len() > unknown {
         return PluginCheck {
             error: Some("the checksums could not be downloaded".to_string()),
@@ -728,6 +736,18 @@ mod tests {
 
         let clean = parse_plugin_check("Success: Verified 3 of 3 plugins.", "");
         assert_eq!(clean.ok, Some(true));
+        // WordPress.org answers 434 to an empty version
+        for own in [
+            "Warning: Couldn't fetch response from https://downloads.wordpress.org/plugin-checksums/own/.json (HTTP code 434).\n\
+             Warning: Could not retrieve the checksums for version  of plugin own, skipping.\n\
+             Success: Verified 3 of 4 plugins (1 skipped).",
+            "Warning: Could not retrieve the version for plugin own, skipping.\n\
+             Success: Verified 3 of 4 plugins (1 skipped).",
+        ] {
+            let checked = parse_plugin_check("", own);
+            assert_eq!((checked.ok, checked.error), (Some(true), None));
+            assert_eq!(checked.not_checked, ["own"]);
+        }
         let offline = parse_plugin_check(
             "",
             "Warning: Could not retrieve the checksums for version 1.0 of plugin a, skipping.\n\

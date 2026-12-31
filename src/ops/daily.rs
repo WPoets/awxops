@@ -256,7 +256,12 @@ impl Daily<'_> {
                 ));
                 continue;
             };
-            let found = audit::summarize(&audit::audit_site(self.db, self.cfg, site, false));
+            let found = audit::summarize(&audit::audit_site(
+                self.db,
+                self.cfg,
+                site,
+                Default::default(),
+            ));
             self.finding(
                 &format!("audit_{}", site.domain),
                 "critical",

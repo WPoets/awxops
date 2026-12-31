@@ -3,8 +3,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
 
+use chrono::{Duration, Utc};
 use serde::Serialize;
 
 use crate::cli::GlobalOpts;
@@ -13,6 +13,7 @@ use crate::db::{SiteRecord, StateDb};
 use crate::error::{Result, AUDIT_PROBLEMS_EXIT_CODE};
 use crate::os::users::{require_root, run_as_user_any_status};
 use crate::security::baseline;
+use crate::security::code_scan::{Found, Scan};
 use crate::security::releases::{self, GithubCheck};
 use crate::site::harden;
 use crate::util::output::{OutputContext, PlanStep};
@@ -20,7 +21,6 @@ use crate::wp::{is_wordpress, require_wordpress};
 
 /// Paths listed per problem in text output. `--json` always lists them all.
 const MAX_LISTED: usize = 20;
-const RECENT: Duration = Duration::from_secs(86400);
 
 #[derive(Debug, Default, Serialize)]
 pub struct WpAuditSiteResult {
@@ -59,13 +59,26 @@ pub struct WpAuditSiteResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_error: Option<String>,
     pub suspicious_uploads: Vec<String>,
+    /// PHP files that run decoded text or visitor input
     pub recent_webshell_hits: Vec<String>,
+    /// Older files were already scanned; `None` if files of any age were
+    pub code_scanned_since: Option<String>,
+    /// Files and folders that could not be read
+    pub code_scan_errors: Vec<String>,
     pub world_writable_paths: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AuditOptions {
+    /// Record the current state as correct
+    pub accept_changes: bool,
+    /// Scan the code of files of any age, and the site's temporary folder
+    pub full: bool,
 }
 
 pub fn handle_audit(
     domain: Option<&str>,
-    accept_changes: bool,
+    options: AuditOptions,
     global: &GlobalOpts,
     out: &mut OutputContext,
 ) -> Result<()> {
@@ -89,7 +102,7 @@ pub fn handle_audit(
     };
     let results: Vec<WpAuditSiteResult> = sites
         .iter()
-        .map(|s| audit_site(&db, &cfg, s, accept_changes))
+        .map(|s| audit_site(&db, &cfg, s, options))
         .collect();
     let failed = results.iter().filter(|r| !r.ok).count();
 
@@ -185,17 +198,25 @@ fn print_result(site: &SiteRecord, r: &WpAuditSiteResult, out: &OutputContext) {
         "PHP files that belong to neither WordPress nor a plugin or theme",
         &r.unexpected_php,
     );
-    if !r.changed_since_accepted.is_empty() || !r.unexpected_php.is_empty() {
+    list("PHP files in uploads", &r.suspicious_uploads);
+    list("PHP files with suspicious code", &r.recent_webshell_hits);
+    list(
+        "Could not be scanned for suspicious code",
+        &r.code_scan_errors,
+    );
+    if [
+        &r.changed_since_accepted,
+        &r.unexpected_php,
+        &r.recent_webshell_hits,
+    ]
+    .iter()
+    .any(|l| !l.is_empty())
+    {
         out.info(format!(
-            "    Look at each of them first. If they are yours: sudo awxops secure --wp-audit {} --accept-changes",
+            "    Look at each file first. Accept those that are yours, changes and suspicious code included: sudo awxops secure --wp-audit {} --accept-changes",
             r.domain
         ));
     }
-    list("PHP files in uploads", &r.suspicious_uploads);
-    list(
-        "Suspicious code in PHP files changed in the last 24 hours",
-        &r.recent_webshell_hits,
-    );
     list("Writable by every user", &r.world_writable_paths);
     if !r.plugins_not_checked.is_empty() {
         out.info(format!(
@@ -212,8 +233,9 @@ pub fn audit_site(
     db: &StateDb,
     cfg: &AwxConfig,
     site: &SiteRecord,
-    accept_changes: bool,
+    options: AuditOptions,
 ) -> WpAuditSiteResult {
+    let accept_changes = options.accept_changes;
     let webroot = Path::new(&site.webroot);
     let wp_config = webroot.join("wp-config.php");
     let mode = fs::metadata(&wp_config)
@@ -272,10 +294,8 @@ pub fn audit_site(
     } else {
         &[]
     };
-    scan_webroot(webroot, webroot, skip, &mut r);
+    scan_code(site, options, skip, &mut r);
     r.suspicious_uploads.sort();
-    r.recent_webshell_hits.sort();
-    r.world_writable_paths.sort();
     r.ok = r.wp_config_mode_ok
         && r.core_checksums_ok == Some(true)
         && r.plugin_checksums_ok == Some(true)
@@ -286,8 +306,57 @@ pub fn audit_site(
         && r.baseline_error.is_none()
         && r.suspicious_uploads.is_empty()
         && r.recent_webshell_hits.is_empty()
+        && r.code_scan_errors.is_empty()
         && r.world_writable_paths.is_empty();
     r
+}
+
+/// Scan what changed since the last scan that finished and found nothing, or everything.
+fn scan_code(site: &SiteRecord, options: AuditOptions, skip: &[&str], r: &mut WpAuditSiteResult) {
+    let started = Utc::now();
+    let known = baseline::scanned(site);
+    // The margin is for a clock that was corrected. One that ran ahead says nothing.
+    let since = known
+        .at
+        .filter(|t| *t <= started && !options.full)
+        .map(|t| t - Duration::minutes(5));
+    let mut found = Found::default();
+    let scan = Scan {
+        since,
+        skip,
+        any_name: false,
+    };
+    scan.run(Path::new(&site.webroot), &mut found);
+    r.world_writable_paths = std::mem::take(&mut found.world_writable);
+    r.world_writable_paths.sort();
+    let tmp = format!("/var/www/{}/tmp", site.domain);
+    if options.full && Path::new(&tmp).exists() {
+        // An upload waits here under a name without an extension
+        let scan = Scan {
+            any_name: true,
+            ..Default::default()
+        };
+        scan.run(Path::new(&tmp), &mut found);
+    }
+    r.code_scanned_since = since.map(|t| t.to_rfc3339());
+    r.code_scan_errors = found.errors;
+    let mut accepted = known.accepted;
+    if options.accept_changes {
+        accepted.append(&mut found.suspicious);
+    } else {
+        found
+            .suspicious
+            .retain(|path, hash| accepted.get(path) != Some(hash));
+    }
+    r.recent_webshell_hits = found.suspicious.into_keys().collect();
+    // Otherwise the next audit looks at the same files again, so a finding stays until it is solved
+    let at = (r.recent_webshell_hits.is_empty() && r.code_scan_errors.is_empty())
+        .then_some(started)
+        .or(known.at);
+    if let Err(e) = baseline::set_scanned(site, baseline::Scanned { at, accepted }) {
+        r.code_scan_errors
+            .push(format!("the result could not be saved: {e}"));
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -476,7 +545,11 @@ pub fn summarize(r: &WpAuditSiteResult) -> Option<String> {
             &r.unexpected_php,
         ),
         ("PHP files in uploads", &r.suspicious_uploads),
-        ("suspicious new code", &r.recent_webshell_hits),
+        ("PHP files with suspicious code", &r.recent_webshell_hits),
+        (
+            "files that could not be scanned for suspicious code",
+            &r.code_scan_errors,
+        ),
         ("world-writable paths", &r.world_writable_paths),
     ] {
         if let Some(first) = items.first() {
@@ -595,109 +668,6 @@ fn scan_uploads_for_php(dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-/// Look for world-writable paths everywhere, and for webshell code outside `skip_code_scan`.
-fn scan_webroot(dir: &Path, webroot: &Path, skip_code_scan: &[&str], r: &mut WpAuditSiteResult) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let p = e.path();
-        // Like `lstat`: a symlink always has mode 0777, which says nothing about its target
-        let Ok(meta) = e.metadata() else { continue };
-        if meta.is_symlink() {
-            continue;
-        }
-        if meta.permissions().mode() & 0o002 != 0 {
-            r.world_writable_paths.push(p.display().to_string());
-        }
-        if meta.is_dir() {
-            scan_webroot(&p, webroot, skip_code_scan, r);
-            continue;
-        }
-        let skipped = p
-            .strip_prefix(webroot)
-            .is_ok_and(|rel| skip_code_scan.iter().any(|s| rel.starts_with(s)));
-        if skipped || !is_php_file(&p) || !is_recent(&meta) {
-            continue;
-        }
-        // Webshells often contain bytes that are not valid UTF-8
-        if fs::read(&p).is_ok_and(|b| looks_like_webshell(&String::from_utf8_lossy(&b))) {
-            r.recent_webshell_hits.push(p.display().to_string());
-        }
-    }
-}
-
-fn is_recent(meta: &fs::Metadata) -> bool {
-    // A time in the future (`Err`) is suspicious too, so it counts as recent
-    meta.modified().is_ok_and(|m| {
-        SystemTime::now()
-            .duration_since(m)
-            .map_or(true, |d| d < RECENT)
-    })
-}
-
-/// Whether the code runs text as PHP that it first decoded or took from the request.
-/// Many plugins use `eval` or a decoder on its own, so neither counts alone.
-fn looks_like_webshell(code: &str) -> bool {
-    let code = code.to_ascii_lowercase();
-    let found = call_args(&code, "eval").any(|arg| {
-        is_hidden_input(arg)
-            || first_variable(arg)
-                .is_some_and(|var| assigned_values(&code, var).any(is_hidden_input))
-    });
-    found
-}
-
-/// Whether an expression decodes text or reads the visitor's request.
-fn is_hidden_input(expr: &str) -> bool {
-    const DECODERS: [&str; 5] = [
-        "base64_decode",
-        "gzinflate",
-        "gzuncompress",
-        "gzdecode",
-        "str_rot13",
-    ];
-    const REQUEST: [&str; 4] = ["$_get", "$_post", "$_request", "$_cookie"];
-    DECODERS.iter().any(|d| call_args(expr, d).next().is_some())
-        || REQUEST.iter().any(|r| expr.contains(r))
-}
-
-/// For each call of the plain function `name` (not a method or a longer name ending in it),
-/// the rest of its statement.
-fn call_args<'a>(code: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
-    code.match_indices(name).filter_map(move |(i, _)| {
-        let before = code[..i].chars().next_back();
-        if before.is_some_and(|c| c.is_alphanumeric() || "_>:$".contains(c)) {
-            return None;
-        }
-        let arg = code[i + name.len()..].trim_start().strip_prefix('(')?;
-        Some(statement(arg))
-    })
-}
-
-fn statement(code: &str) -> &str {
-    code.split(';').next().unwrap_or(code)
-}
-
-/// The first variable in an expression, including its `$`.
-fn first_variable(expr: &str) -> Option<&str> {
-    let var = &expr[expr.find('$')?..];
-    let end = var[1..]
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .map_or(var.len(), |e| e + 1);
-    (end > 1).then(|| &var[..end])
-}
-
-/// Everything assigned to the variable `var` with `=` or `.=`.
-fn assigned_values<'a>(code: &'a str, var: &'a str) -> impl Iterator<Item = &'a str> {
-    code.match_indices(var).filter_map(move |(i, _)| {
-        let rest = code[i + var.len()..].trim_start();
-        let value = rest.strip_prefix('.').unwrap_or(rest).strip_prefix('=')?;
-        // `==` and `=>` are not assignments
-        (!value.starts_with(['=', '>'])).then(|| statement(value))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,30 +737,6 @@ mod tests {
     }
 
     #[test]
-    fn webshell_runs_decoded_or_requested_text() {
-        for bad in [
-            "<?php eval(base64_decode('eA=='));",
-            "<?php @EVAL ( gzinflate( str_rot13($x)));",
-            "<?php $b = '..'; $a = gzinflate($b); $c = 1; eval($a);",
-            "<?php $a .= base64_decode($b); eval('?>' . $a);",
-            "<?php eval($_POST['x']);",
-            "<?php $q=$_REQUEST['q'];eval($q);",
-        ] {
-            assert!(looks_like_webshell(bad), "{bad}");
-        }
-        for fine in [
-            "<?php $a = gzinflate($b);",
-            "<?php $redis->eval(base64_decode($lua)); medieval(base64_decode($x));",
-            // Expression evaluators next to unrelated decoding, as in awesome-xp and phpseclib
-            "<?php $r = '1+1'; $v = eval('return ' . $r . ';'); $t = base64_decode($x);",
-            "<?php if ($a == base64_decode($x)) { eval($a); }",
-            "<?php $ab = base64_decode($x); eval($a);",
-        ] {
-            assert!(!looks_like_webshell(fine), "{fine}");
-        }
-    }
-
-    #[test]
     fn file_edit_constant_must_be_active_and_true() {
         assert!(disallows_file_edit("define( 'DISALLOW_FILE_EDIT', true );"));
         assert!(!disallows_file_edit(
@@ -802,13 +748,11 @@ mod tests {
     }
 
     #[test]
-    fn scan_ignores_empty_index_files_symlinks_and_checked_core() {
+    fn uploads_may_have_empty_index_files_and_links() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let uploads = root.join("wp-content/uploads");
         fs::create_dir_all(uploads.join("plugin")).unwrap();
-        fs::create_dir(root.join("wp-includes")).unwrap();
-        let shell = "<?php eval(base64_decode('eA=='));";
         fs::write(uploads.join("index.php"), "<?php\n// Silence is golden.\n").unwrap();
         fs::write(
             uploads.join("plugin/index.php"),
@@ -816,12 +760,6 @@ mod tests {
         )
         .unwrap();
         fs::write(uploads.join("a.PHTML"), "x").unwrap();
-        fs::write(root.join("wp-includes/core.php"), shell).unwrap();
-        fs::write(
-            root.join("bad.php"),
-            [shell.as_bytes(), b"\xff\xfe"].concat(),
-        )
-        .unwrap();
         std::os::unix::fs::symlink(root, uploads.join("loop")).unwrap();
 
         let mut found = Vec::new();
@@ -829,22 +767,5 @@ mod tests {
         found.sort();
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].ends_with("a.PHTML") && found[1].ends_with("plugin/index.php"));
-
-        let mut r = WpAuditSiteResult::default();
-        scan_webroot(root, root, &["wp-admin", "wp-includes"], &mut r);
-        r.recent_webshell_hits.sort();
-        assert_eq!(
-            r.recent_webshell_hits.len(),
-            2,
-            "{:?}",
-            r.recent_webshell_hits
-        );
-        assert!(r.recent_webshell_hits[0].ends_with("bad.php"));
-        assert!(r.recent_webshell_hits[1].ends_with("uploads/plugin/index.php"));
-        assert!(
-            r.world_writable_paths.is_empty(),
-            "{:?}",
-            r.world_writable_paths
-        );
     }
 }

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::Args;
 
 #[derive(Debug, Args)]
@@ -43,9 +45,17 @@ pub struct SecureArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub wp_audit: Option<String>,
 
-    /// With --wp-audit: accept the current wp-config.php, must-use plugins, drop-ins, administrators and other PHP files
+    /// With --wp-audit: accept the current wp-config.php, must-use plugins, drop-ins, administrators, other PHP files and suspicious code
     #[arg(long, requires = "wp_audit")]
     pub accept_changes: bool,
+
+    /// With --wp-audit: look for suspicious code in every PHP file, not only in those that changed since the last audit
+    #[arg(long, requires = "wp_audit")]
+    pub full: bool,
+
+    /// Look for suspicious code in every PHP file of a folder, such as an unpacked backup (exits 7 if it finds any)
+    #[arg(long, value_name = "FOLDER")]
+    pub scan_folder: Option<PathBuf>,
 
     /// Give one older or imported WordPress site, or all, the protections that new sites start with
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "DOMAIN")]

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -45,6 +46,18 @@ struct Stored {
     /// PHP files outside WordPress, plugins and themes that the administrator accepted
     #[serde(default)]
     php: Snapshot,
+    #[serde(default)]
+    scanned: Scanned,
+}
+
+/// Where the scan for suspicious code (`code_scan`) got to.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scanned {
+    /// When the last scan started that finished and left nothing to look at
+    pub at: Option<DateTime<Utc>>,
+    /// Suspicious files that the administrator accepted, with a hash of their content
+    pub accepted: Snapshot,
 }
 
 fn path(site: &SiteRecord) -> PathBuf {
@@ -291,11 +304,23 @@ pub fn check(site: &SiteRecord, accept: bool) -> Result<Vec<String>> {
         _ => {
             let stored = Stored {
                 items: now,
-                php: old.unwrap_or_default().php,
+                ..old.unwrap_or_default()
             };
             save(site, &stored)?;
             Ok(Vec::new())
         }
+    }
+}
+
+pub fn scanned(site: &SiteRecord) -> Scanned {
+    load(site).map(|s| s.scanned).unwrap_or_default()
+}
+
+/// Without a baseline, which `check` makes, nothing is saved and the next scan covers everything.
+pub fn set_scanned(site: &SiteRecord, scanned: Scanned) -> Result<()> {
+    match load(site) {
+        Some(stored) => save(site, &Stored { scanned, ..stored }),
+        None => Ok(()),
     }
 }
 
@@ -448,7 +473,7 @@ mod tests {
     #[test]
     fn baselines_of_older_versions_are_read() {
         let old: Stored = serde_json::from_str(r#"{"items":{"wp-config.php":"1"}}"#).unwrap();
-        assert!(old.php.is_empty() && old.items.len() == 1);
+        assert!(old.php.is_empty() && old.items.len() == 1 && old.scanned.at.is_none());
     }
 
     #[test]

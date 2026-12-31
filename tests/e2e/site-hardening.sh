@@ -95,6 +95,23 @@ echo '<?php echo 3;' >$root/old/mine.php
 has "accepted file that changed" 'old/mine.php \(changed\)' "$(awxops --json secure --wp-audit $site)"
 rm -rf $root/old
 
+# Suspicious code in a plugin of ours, which has no checksums
+mkdir $root/wp-content/plugins/e2e-own
+own=$root/wp-content/plugins/e2e-own/e2e-own.php
+printf '<?php\n/* Plugin Name: E2E Own */\n' >$own
+awxops secure --fix-perms $site >/dev/null
+ok "plugin of our own" awxops secure --wp-audit $site
+echo 'eval(base64_decode("eA=="));' >>$own; touch -d '2020-01-01' $own
+has "backdated code" 'recent_webshell_hits": \[[^]]*e2e-own.php' "$(awxops --json secure --wp-audit $site)"
+has "it is reported again" 'recent_webshell_hits": \[[^]]*e2e-own.php' "$(awxops --json secure --wp-audit $site)"
+awxops secure --wp-audit $site --accept-changes >/dev/null
+ok "accepted code, full scan" awxops secure --wp-audit $site --full
+echo '<?php eval($_POST["x"]);' >/var/www/$site/tmp/phpE2E; touch -d '2020-01-01' /var/www/$site/tmp/phpE2E
+ok "tmp is not part of the nightly audit" awxops secure --wp-audit $site
+has "tmp is part of the full scan" 'tmp/phpE2E' "$(awxops --json secure --wp-audit $site --full)"
+awxops secure --scan-folder /var/www/$site/htdocs >/dev/null; has "exit code of the folder scan" 7 $?
+rm -rf $root/wp-content/plugins/e2e-own /var/www/$site/tmp/phpE2E
+
 # Accounts
 json=http://127.0.0.1/wp-json/wp/v2
 has "users endpoint" 404 "$(code $json/users)"

@@ -288,8 +288,12 @@ sudo awxops secure --wp-admin example.com --user=wpoetsops --pass='StrongPass!'
 sudo awxops secure --wp-audit example.com
 
 # Accept changes you made yourself to wp-config.php, must-use plugins, drop-ins or administrators,
-# and PHP files of your own that don't belong to WordPress, a plugin or a theme
+# PHP files of your own that don't belong to WordPress, a plugin or a theme, and code that only looks suspicious
 sudo awxops secure --wp-audit example.com --accept-changes
+
+# Look for suspicious code in every PHP file, whatever its age, or in a backup before you restore it
+sudo awxops secure --wp-audit example.com --full
+sudo awxops secure --scan-folder /root/unpacked-backup
 
 # Look up known vulnerabilities, outdated Awesome XP or Awesome Enterprise, abandoned and unused plugins (exits 7 if any is vulnerable)
 sudo awxops secure --vuln-check example.com

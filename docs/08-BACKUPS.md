@@ -479,7 +479,7 @@ Don't clean a hacked server: one overlooked file is enough to let the intruder b
 
 1. **Protect the backups.** From a clean machine with admin access, disable the affected B2 keys. Stop the independent copy with `sudo systemctl disable --now awxops-copy.timer` on its machine. Without that timer it neither copies nor deletes anything.
 2. **Save the logs** of the hacked server before you switch it off ([05 §2.6](05-SECURITY-MONITORING.md#26-logs-after-a-break-in)).
-3. **Find the first sign of the break-in**, not the day you noticed it. Look for the oldest unexpected PHP file, unknown administrator, refused `sudo` or blocked injection in the logs. The provider's audit logs show which backups were changed. If you aren't sure, choose an earlier date: a backup that already holds the back door is worthless.
+3. **Find the first sign of the break-in**, not the day you noticed it. Look for the oldest unexpected PHP file, unknown administrator, refused `sudo` or blocked injection in the logs. The provider's audit logs show which backups were changed. If you aren't sure, choose an earlier date: a backup that already holds the back door is worthless. To look into one first, unpack it with `backup restore <domain> --dest=b2 --before=<date> --target=<dir>` and run `sudo awxops secure --scan-folder <dir>`. It finds common webshells, but a clean result proves nothing.
 4. In B2, remove the delete or hide markers and any newer object versions that were created during the break-in.
 5. **Rebuild on a fresh server**, with new restricted keys and only backups from before that date:
    ```bash

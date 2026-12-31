@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod baseline;
+pub mod code_scan;
 pub mod first_party;
 pub mod log_forward;
 pub mod policy;
@@ -35,7 +36,14 @@ use crate::util::tx::{atomic_write_file, ConfigTransaction, ValidationTarget};
 pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputContext) -> Result<()> {
     if let Some(ref target) = args.wp_audit {
         let domain = Some(target.as_str()).filter(|d| !d.is_empty());
-        return audit::handle_audit(domain, args.accept_changes, global, out);
+        let options = audit::AuditOptions {
+            accept_changes: args.accept_changes,
+            full: args.full,
+        };
+        return audit::handle_audit(domain, options, global, out);
+    }
+    if let Some(ref folder) = args.scan_folder {
+        return code_scan::handle_folder(folder, global, out);
     }
     if let Some(ref target) = args.rotate_secrets {
         return rotate::handle(target, global, out);

@@ -54,7 +54,7 @@ pub fn handle_monitor(
         MonitorSubcommand::Top => monitor_top(global, out),
         MonitorSubcommand::Daemon => run_daemon(out),
         MonitorSubcommand::TestAlert => test_alert(global, out),
-        MonitorSubcommand::Audit => handle_audit(None, false, global, out),
+        MonitorSubcommand::Audit => handle_audit(None, Default::default(), global, out),
     }
 }
 

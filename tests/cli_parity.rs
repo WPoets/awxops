@@ -866,6 +866,26 @@ fn audit_dry_run_names_its_target() {
 }
 
 #[test]
+fn folders_are_scanned_for_suspicious_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let scan = || {
+        let mut cmd = awxops();
+        cmd.args(["--json", "secure", "--scan-folder"])
+            .arg(dir.path());
+        cmd.assert()
+    };
+    std::fs::write(dir.path().join("a.php"), "<?php echo 1;").unwrap();
+    scan().success();
+    std::fs::write(dir.path().join("b.php"), "<?php eval($_POST['x']);").unwrap();
+    scan().code(7).stdout(predicate::str::contains("b.php"));
+    awxops()
+        .args(["secure", "--scan-folder", "/does/not/exist"])
+        .assert()
+        .code(5);
+    awxops().args(["secure", "--full"]).assert().code(2);
+}
+
+#[test]
 fn import_from_wordops_stops_before_changing_anything() {
     // Without --ssh it would have to run on the WordOps server itself
     awxops()

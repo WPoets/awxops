@@ -57,6 +57,6 @@ ARM64 servers (AWS Graviton `t4g.micro` 1 GB, Hetzner `CAX11` Ampere, Oracle Clo
 | **Kernel / ZRAM** | `linux-modules-extra` / `zram` kernel module | **Preflight Check**: Minimal cloud ARM64 kernels (e.g., some container/custom VPS kernels) occasionally omit `zram.ko`. `awxops` tests `modprobe zram` first; if unavailable, it logs a warning and automatically expands the disk `/swapfile` from `1.5G` to `2G` as fallback instead of failing! |
 
 ### 2.3 ARM64 Verification Gate (CI & Test Matrix)
-Every `awxops` release must pass automated CI checks on **both `linux/amd64` and `linux/arm64`** (via GitHub Actions ARM64 runners or QEMU/Incus):
+Every `awxops` release must pass automated CI checks on **both `linux/amd64` and `linux/arm64`** (native GitHub Actions runners for each; [02 §5](02-ARCHITECTURE.md)):
 1. Cross-compile / native `cargo test` on `aarch64-unknown-linux-gnu`.
 2. Containerized `systemd` E2E test on every supported release (`arm64`) validating `stack install` (Nginx + PHP 8.4 + MariaDB + Redis), `site create --wpfc`, `X-Cache-Status: HIT`, Redis object cache Unix socket ping, and idle RAM `< 400 MB`.

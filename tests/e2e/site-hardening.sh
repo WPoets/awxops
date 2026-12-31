@@ -7,14 +7,23 @@ site=hard-e2e.test other=soft-e2e.test
 root=/var/www/$site/htdocs
 login_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d " \n")
 fail=0 total=0
-ok() { total=$((total + 1)); if "${@:2}" >/dev/null 2>&1; then :; else echo "FAIL $1"; fail=$((fail + 1)); fi; }
+ok() { total=$((total + 1)); if "${@:2}" >/tmp/e2e.out 2>&1; then :; else echo "FAIL $1"; tail -8 /tmp/e2e.out; fail=$((fail + 1)); fi; }
 no() { total=$((total + 1)); if "${@:2}" >/dev/null 2>&1; then echo "FAIL $1 (was possible)"; fail=$((fail + 1)); fi; }
 has() { total=$((total + 1)); [[ $3 =~ $2 ]] || { echo "FAIL $1: got '${3:0:200}', expected $2"; fail=$((fail + 1)); }; }
 wp() { awxops wp "$site" -- "$@" 2>/dev/null; }
 code() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 -H "Host: $site" "$@"; }
 
-for s in $site $other; do
-    awxops site create "$s" --wpfc --user=ops_e2e --email="ops@$s" --pass="$login_pw" >"/tmp/$s.log" 2>&1 || { cat "/tmp/$s.log"; exit 1; }
+# Awesome XP, which one part below needs, comes from GitHub with the default collection. GitHub answers
+# 60 lookups an hour for each address, and CI machines share theirs. Asking for the rest is free.
+collection=--collection=default
+left=$(curl -s --max-time 20 https://api.github.com/rate_limit | python3 -c 'import json, sys; print(json.load(sys.stdin)["rate"]["remaining"])' 2>/dev/null)
+if [[ ${left:-0} -lt 25 ]]; then
+    collection=
+    echo "SKIP the checks of plugins from GitHub: it answers only ${left:-0} more lookups from this address"
+fi
+for s in "$site $collection" $other; do
+    # shellcheck disable=SC2086 # a site and its option
+    awxops site create $s --wpfc --user=ops_e2e --email="ops@$site" --pass="$login_pw" >/tmp/site.log 2>&1 || { cat /tmp/site.log; exit 1; }
 done
 has "new sites share Redis" /run/redis/redis-server.sock "$(grep WP_REDIS_PATH $root/wp-config.php)"
 awxops site update $site --redis-isolation=on >/dev/null || exit 1
@@ -66,7 +75,7 @@ ok "option change" awxops wp $site -- option update blogdescription hello
 has "dashboard installs are off" 1 "$(wp eval 'echo defined("DISALLOW_FILE_MODS") && DISALLOW_FILE_MODS ? 1 : 0;')"
 ok "purge queue" awxops clean --queue $site
 
-# Awesome XP comes from GitHub with the default collection
+if [[ -n $collection ]]; then
 xp=$root/wp-content/plugins/awesome-xp
 ok "Awesome XP matches its release" awxops secure --wp-audit $site
 echo '// x' >>$xp/awesome-xp.php; echo '<?php' >$xp/core/x-e2e.php
@@ -78,6 +87,7 @@ has "old version is reported" 'Awesome XP 1.0.0' "$(awxops secure --vuln-check $
 ok "GitHub update" awxops update $site --plugins --no-backup
 no "GitHub plugin was not updated" grep -q 'Version: 1.0.0' $xp/awesome-xp.php
 ok "clean after the update" awxops secure --wp-audit $site
+fi
 
 # PHP files that belong to nothing
 ok "a new site has a clean audit" awxops secure --wp-audit $site
@@ -115,7 +125,8 @@ rm -rf $root/wp-content/plugins/e2e-own /var/www/$site/tmp/phpE2E
 # Accounts
 json=http://127.0.0.1/wp-json/wp/v2
 has "users endpoint" 404 "$(code $json/users)"
-has "author redirect" 404 "$(code "http://127.0.0.1/?author=1")"
+# The theme of the default collection answers 403 itself
+has "author redirect" "403|404" "$(code "http://127.0.0.1/?author=1")"
 has "author page" 200 "$(code http://127.0.0.1/author/ops_e2e/)"
 wp option update siteurl http://$site >/dev/null
 login() { # login <domain>: prints the dashboard's status and location
@@ -139,7 +150,7 @@ has "new administrator is reported" '"event":"created","user":"second"' "$(cat /
 
 # A site user that tries to become root
 runuser -u "$(stat -c %U /var/www/$site/tmp)" -- sudo -S true </dev/null >/dev/null 2>&1
-systemctl restart awxops-monitor; sleep 25
+sleep 2; systemctl restart awxops-monitor; sleep 25
 has "attempt to become root is reported" "critical.*$site .*was refused" "$(tail -20 /var/log/awxops/monitor.log)"
 
 # Turning it off gives the code back
@@ -150,11 +161,14 @@ no "mu-plugin stays" test -e $root/wp-content/mu-plugins/awxops-security.php
 has "home page afterwards" 200 "$(code http://127.0.0.1/)"
 has "shared object cache" Connected "$(wp redis status)"
 
-# Clones get their own Redis and code user
+# Clones get their own Redis and code user. With 1 GB of RAM there is room for two sites with their own user
+ok "delete $other" awxops site delete $other --no-prompt
 awxops site update $site --readonly-code=on --redis-isolation=on >/dev/null
 ok "clone" awxops site clone $site clone-e2e.test
 has "clone uses its own Redis" awx_clone "$(grep WP_REDIS_PATH /var/www/clone-e2e.test/htdocs/wp-config.php)"
 has "clone answers" 200 "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: clone-e2e.test' http://127.0.0.1/)"
+
+ok "delete the clone" awxops site delete clone-e2e.test --no-prompt
 
 # Hardening an older site that shares its Linux user
 awxops site create shared-e2e.test --wp --pool=shared --user=ops_e2e --email=ops@shared-e2e.test --pass="$login_pw" >/dev/null || fail=$((fail + 1))
@@ -173,7 +187,7 @@ for s in waf=block php-allowlist=block readonly-code=on egress-filter=on require
 has "hardened site answers" 200 "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: shared-e2e.test' "http://127.0.0.1/?x=2")"
 has "second run changes nothing" 'nothing to change' "$(awxops secure --harden shared-e2e.test)"
 
-for s in clone-e2e.test shared-e2e.test $site $other; do ok "delete $s" awxops site delete $s --no-prompt; done
+for s in shared-e2e.test $site; do ok "delete $s" awxops site delete $s --no-prompt; done
 no "users are left behind" sh -c 'getent passwd | grep -q "aw[xc]_.*e2e"'
 no "Redis is left behind" sh -c 'systemctl list-units --all "awxops-redis@*e2e*" --no-legend | grep -q active.*running'
 echo "$((total - fail)) of $total checks passed"

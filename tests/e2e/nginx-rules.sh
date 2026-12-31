@@ -85,8 +85,10 @@ check "400|401" "MCP request reaches WordPress" -X POST -H 'Content-Type: applic
 # Batches of REST requests need a login
 update --lock-batch-api=on
 batch='{"requests":[{"method":"POST","path":"/wp/v2/posts"}]}'
+# The request filter may already refuse the line break
 for u in /wp-json/batch/v1 "/?rest_route=/batch/v1" "/?rest_route=/batch/v1%0a"; do
-    check 401 "batch without a login $u" -X POST -H 'Content-Type: application/json' -d "$batch" "$b$u"
+    want=401; [[ $u == *%0a ]] && want='401|403'
+    check "$want" "batch without a login $u" -X POST -H 'Content-Type: application/json' -d "$batch" "$b$u"
 done
 update --lock-batch-api=off
 check 207 "batch lock turned off" -X POST -H 'Content-Type: application/json' -d "$batch" "$b/wp-json/batch/v1"

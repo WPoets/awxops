@@ -8,12 +8,29 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Nothing is released that didn't pass every test, on every supported system: ci.yml
+  tested:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check that CI passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+            --status success --json databaseId --jq length)
+          if [[ $passed == 0 ]]; then
+            echo "::error::CI has not passed for $GITHUB_SHA. Wait for it, then run this again."
+            exit 1
+          fi
+
   build:
+    needs: tested
     # The oldest supported glibc: a binary built on 24.04 doesn't start on Ubuntu 22.04 or Debian 12
     runs-on: ubuntu-22.04
     strategy:

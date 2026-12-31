@@ -183,8 +183,8 @@ chmod +x "$FAKE/mariadb"
 rm "$FAKE/mariadb-dump"
 PATH="$FAKE:$PATH" awxops -y backup restore "$A" --dest=b2 --snapshot="$good" >/dev/null 2>&1 &
 restore=$!
-for _ in $(seq 60); do pgrep -f 'sleep 60' >/dev/null && break; sleep 0.5; done
-{ kill -9 $restore; pkill -f 'sleep 60'; wait $restore; } 2>/dev/null
+for _ in $(seq 60); do pgrep -fx 'sleep 60' >/dev/null && break; sleep 0.5; done
+{ kill -9 $restore; pkill -fx 'sleep 60'; wait $restore; } 2>/dev/null
 check "visitors get 503 meanwhile" is "$(curl -s -o /dev/null -w '%{http_code}' --resolve "$A:80:127.0.0.1" "http://$A/?nocache=$RANDOM")" 503
 check "database is gone" is "$(mariadb -N "wp_$SA" -e 'SHOW TABLES')" ""
 check "the next pass undoes it" says "was undone" awxops backup run

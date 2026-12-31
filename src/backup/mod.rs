@@ -126,6 +126,11 @@ fn plan(global: &GlobalOpts, out: &mut OutputContext, steps: &[&str]) -> bool {
     global.dry_run
 }
 
+/// What to do about a pause, up to the command that ends it.
+const LOOK: &str = "Look into it, then run";
+/// The same for a site that lost or changed most of its data, which may be intentional.
+const ACCEPT: &str = "If you did not expect this, check the site first: you may need an old backup. If the change was intentional, accept it with";
+
 /// Show `text` to people, or `json` to programs.
 fn answer(global: &GlobalOpts, out: &mut OutputContext, text: &str, json: serde_json::Value) {
     if global.json {
@@ -585,12 +590,17 @@ impl Offsite {
             db_bytes: before.db_bytes,
         };
         if let Some(why) = policy::suspicious(old, size, unmodified) {
-            self.pause(key, &format!("{}: {why}", site.domain))?;
+            self.pause_with(key, &format!("{}: {why}", site.domain), ACCEPT)?;
         }
         Ok(())
     }
 
     fn pause(&self, key: &str, why: &str) -> Result<()> {
+        self.pause_with(key, why, LOOK)
+    }
+
+    /// `advice` leads up to the command that ends the pause.
+    fn pause_with(&self, key: &str, why: &str, advice: &str) -> Result<()> {
         if self.db.get_meta(&format!("backup_paused:{key}"))?.is_some() {
             return Ok(());
         }
@@ -602,7 +612,7 @@ impl Offsite {
         };
         self.alert(
             "critical",
-            &format!("Old backups are not deleted any more, because something looks wrong. {why}. Look into it, then run: sudo awxops backup resume{what}"),
+            &format!("Old backups are not deleted for now, because something looks wrong. {why}. {advice}: sudo awxops backup resume{what}"),
         );
         Ok(())
     }
@@ -1736,7 +1746,9 @@ fn resume(domain: Option<&str>, global: &GlobalOpts, out: &mut OutputContext) ->
         Some(d) => site_key(&o.db.get_site_required(d)?),
         None => SERVER.to_string(),
     };
-    o.db.delete_meta(&format!("backup_paused:{key}"))?;
+    let paused = format!("backup_paused:{key}");
+    let was_paused = o.db.get_meta(&paused)?.is_some();
+    o.db.delete_meta(&paused)?;
     if domain.is_none() {
         // A clock that was wrong left a time in the future
         if o.marked("backup_maintenance")
@@ -1745,12 +1757,12 @@ fn resume(domain: Option<&str>, global: &GlobalOpts, out: &mut OutputContext) ->
             o.mark("backup_maintenance", Utc::now())?;
         }
     }
-    answer(
-        global,
-        out,
-        &format!("Expired backups of {what} are deleted again."),
-        serde_json::json!({ "resumed": what }),
-    );
+    let text = if was_paused {
+        format!("Accepted. Backups of {what} expire on their normal schedule again.")
+    } else {
+        format!("The clean-up of backups of {what} was not paused, so there was nothing to accept.")
+    };
+    answer(global, out, &text, serde_json::json!({ "resumed": what }));
     Ok(())
 }
 

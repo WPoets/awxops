@@ -2,6 +2,11 @@
 
 All notable changes to `awxops` are documented in this file.
 
+## [Unreleased]
+
+### What Changed
+- **The backup warning about a site that lost or changed most of its data says how to accept the change** if it was intentional. `awxops backup resume` confirms that in clearer words, and says so if the site you name was not paused. The warnings about an independent copy and `awxops backup copy resume` do the same.
+
 ## [v0.3.2] - 2026-12-31
 
 **`stack install` works on new servers again.** In v0.3.0 and v0.3.1 it stopped with `unknown "awx_php_found" variable`. Servers that already had a site were not affected.

@@ -432,13 +432,18 @@ impl IndependentCopy {
     }
 
     fn pause(&self, why: &str) -> Result<()> {
+        self.pause_with(why, super::LOOK)
+    }
+
+    /// `advice` leads up to the command that ends the pause.
+    fn pause_with(&self, why: &str, advice: &str) -> Result<()> {
         if self.paused()?.is_some() {
             return Ok(());
         }
         self.db.set_meta(&self.key("paused"), why)?;
         self.alert(
             "critical",
-            &format!("old backups are not deleted from the copy any more, because something looks wrong: {why}. Look into it, then run on this machine: sudo awxops backup copy resume --name={}", self.name),
+            &format!("old backups are not deleted from the copy for now, because something looks wrong. {why}. {advice} (on this machine): sudo awxops backup copy resume --name={}", self.name),
         );
         Ok(())
     }
@@ -510,7 +515,7 @@ impl IndependentCopy {
         if last.is_some() {
             for r in new.iter().rev() {
                 if let Some(why) = shrunk(&r.id, &here, &here_all) {
-                    self.pause(&why)?;
+                    self.pause_with(&why, super::ACCEPT)?;
                 }
             }
         }
@@ -862,6 +867,7 @@ fn resume(name: Option<&str>, global: &GlobalOpts, out: &mut OutputContext) -> R
     }
     let c = IndependentCopy::open_one(name)?;
     let now = Utc::now();
+    let was_paused = c.paused()?.is_some();
     c.db.delete_meta(&c.key("paused"))?;
     // What is missing on the server until now has been looked at
     c.set_time("accepted", now)?;
@@ -870,15 +876,15 @@ fn resume(name: Option<&str>, global: &GlobalOpts, out: &mut OutputContext) -> R
             c.set_time(what, now)?;
         }
     }
-    answer(
-        global,
-        out,
-        &format!(
-            "Expired backups of {} are deleted from the copy again.",
-            c.settings.from
-        ),
-        serde_json::json!({ "resumed": c.name }),
-    );
+    let from = &c.settings.from;
+    let text = if was_paused {
+        format!("Accepted. Backups in the copy of {from} expire on their normal schedule again.")
+    } else {
+        format!(
+            "The clean-up of the copy of {from} was not paused, so there was nothing to accept."
+        )
+    };
+    answer(global, out, &text, serde_json::json!({ "resumed": c.name }));
     Ok(())
 }
 

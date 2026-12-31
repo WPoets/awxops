@@ -355,6 +355,10 @@ impl ConfigTransaction {
             validate_in_mount_ns(&staged_path, &live_path, &bin, &["-t"])?;
         }
         if needs_sshd {
+            // `sshd -t` needs it as well. With socket activation (Ubuntu 24.04), systemd makes it
+            // at the first login after a restart.
+            #[cfg(target_os = "linux")]
+            fs::create_dir_all("/run/sshd")?;
             validate_in_mount_ns(
                 &self.stage_dir.join("etc/ssh"),
                 Path::new("/etc/ssh"),

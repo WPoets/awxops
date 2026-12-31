@@ -896,6 +896,29 @@ fn the_server_audit_is_planned() {
 }
 
 #[test]
+fn collecting_evidence_is_planned() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("evidence.tar.gz");
+    let collect = |more: &[&str]| {
+        let mut cmd = awxops();
+        cmd.args(["secure", "--dry-run", "--collect-evidence", "example.com"]);
+        cmd.arg("--output").arg(&file).args(more);
+        cmd.assert()
+    };
+    collect(&["--since=2026-12-01", "--max-size=500M"])
+        .success()
+        .stdout(predicate::str::contains("the server and example.com"));
+    assert!(!file.exists());
+    collect(&["--since=yesterday"]).code(2);
+    collect(&["--max-size=big"]).code(2);
+    std::fs::write(&file, "").unwrap();
+    collect(&[]).code(2);
+    for bad in [&["--collect-evidence"][..], &["--output=/x.tar.gz"]] {
+        awxops().arg("secure").args(bad).assert().code(2);
+    }
+}
+
+#[test]
 fn folders_are_scanned_for_suspicious_code() {
     let dir = tempfile::tempdir().unwrap();
     let scan = || {

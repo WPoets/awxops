@@ -12,6 +12,7 @@ use crate::config::AwxConfig;
 use crate::db::StateDb;
 use crate::error::{AwxError, Result};
 use crate::os::users::require_root;
+use crate::security::host::read_limited;
 use crate::stack::stage_mariadb_config;
 use crate::util::output::OutputContext;
 use crate::util::tx::ConfigTransaction;
@@ -755,8 +756,8 @@ fn find_missing_wp_indexes(
 }
 
 pub fn detect_wp_table_prefix(webroot: &Path) -> Option<String> {
-    let wp_cfg = fs::read_to_string(webroot.join("wp-config.php")).ok()?;
-    for line in wp_cfg.lines() {
+    let wp_cfg = read_limited(&webroot.join("wp-config.php")).ok()?;
+    for line in String::from_utf8_lossy(&wp_cfg).lines() {
         let l = line.trim();
         if l.starts_with("$table_prefix") {
             if let Some(rest) = l.split('=').nth(1) {

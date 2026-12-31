@@ -63,6 +63,31 @@ pub struct SecureArgs {
     #[arg(long, value_name = "FOLDER")]
     pub scan_folder: Option<PathBuf>,
 
+    /// After a break-in: save processes, connections, changed files, logs and audit results of the server, and of one site or all, in one archive. Changes nothing else
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "DOMAIN", requires = "output")]
+    pub collect_evidence: Option<String>,
+
+    /// With --collect-evidence: the new .tar.gz file, outside the folders of the sites
+    #[arg(long, requires = "collect_evidence", value_name = "FILE")]
+    pub output: Option<PathBuf>,
+
+    /// With --collect-evidence: files and logs that changed since this day (default: 30 days ago)
+    #[arg(long, requires = "collect_evidence", value_name = "DATE")]
+    pub since: Option<String>,
+
+    /// With --collect-evidence: files and logs up to and including this day (default: today)
+    #[arg(long, requires = "collect_evidence", value_name = "DATE")]
+    pub until: Option<String>,
+
+    /// With --collect-evidence: leave out the oldest logs beyond this size before compression, such as 500M
+    #[arg(
+        long,
+        requires = "collect_evidence",
+        value_name = "SIZE",
+        default_value = "2G"
+    )]
+    pub max_size: String,
+
     /// Give one older or imported WordPress site, or all, the protections that new sites start with
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "DOMAIN")]
     pub harden: Option<String>,

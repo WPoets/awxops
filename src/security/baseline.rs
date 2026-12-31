@@ -11,13 +11,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::db::SiteRecord;
+use crate::error::AwxError;
 use crate::error::Result;
 use crate::security::audit::{is_empty_index, is_php_file};
+use crate::security::host::read_limited;
 use crate::site::harden::DATA_DIRS;
 use crate::util::tx::atomic_write_file;
 use crate::wp::SiteWp;
 
-const DIR: &str = "/var/lib/awxops/baseline";
+pub const DIR: &str = "/var/lib/awxops/baseline";
 
 /// Files WordPress loads by name on every request, outside core, plugins and themes.
 const FILES: [&str; 13] = [
@@ -81,7 +83,7 @@ fn add_dir(dir: &Path, webroot: &Path, out: &mut Snapshot) {
                     fs::read_link(&p).unwrap_or_default().display()
                 )
             } else {
-                hash(&fs::read(&p).unwrap_or_default())
+                hash(&read_limited(&p).unwrap_or_default())
             };
             out.insert(rel.display().to_string(), value);
         }
@@ -91,7 +93,7 @@ fn add_dir(dir: &Path, webroot: &Path, out: &mut Snapshot) {
 fn files(webroot: &Path) -> Snapshot {
     let mut out = Snapshot::new();
     for name in FILES {
-        if let Ok(bytes) = fs::read(webroot.join(name)) {
+        if let Ok(bytes) = read_limited(&webroot.join(name)) {
             out.insert(name.to_string(), hash(&bytes));
         }
     }
@@ -310,6 +312,16 @@ pub fn check(site: &SiteRecord, accept: bool) -> Result<Vec<String>> {
             Ok(Vec::new())
         }
     }
+}
+
+/// Like `check`, but without the administrators, which only the site's code can list, and without
+/// saving anything.
+pub fn check_files(site: &SiteRecord) -> Result<Vec<String>> {
+    let known = load(site)
+        .ok_or_else(|| AwxError::NotFound("nobody has accepted a state of this site yet".into()))?;
+    let mut items = known.items;
+    items.retain(|name, _| !name.starts_with("administrator "));
+    Ok(changes(&items, &files(Path::new(&site.webroot))))
 }
 
 pub fn scanned(site: &SiteRecord) -> Scanned {

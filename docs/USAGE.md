@@ -299,6 +299,9 @@ sudo awxops secure --scan-folder /root/unpacked-backup
 sudo awxops secure --host-audit
 sudo awxops secure --host-audit --accept-changes
 
+# After a break-in: save processes, connections, changed files and logs before you clean up. Changes nothing else
+sudo awxops secure --collect-evidence --output /root/evidence.tar.gz
+
 # Look up known vulnerabilities, outdated Awesome XP or Awesome Enterprise, abandoned and unused plugins (exits 7 if any is vulnerable)
 sudo awxops secure --vuln-check example.com
 

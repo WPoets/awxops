@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod baseline;
 pub mod code_scan;
+pub mod evidence;
 pub mod first_party;
 pub mod host;
 pub mod log_forward;
@@ -40,6 +41,7 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
         let options = audit::AuditOptions {
             accept_changes: args.accept_changes,
             full: args.full,
+            read_only: false,
         };
         return audit::handle_audit(domain, options, global, out);
     }
@@ -48,6 +50,9 @@ pub fn handle_secure(args: SecureArgs, global: &GlobalOpts, out: &mut OutputCont
     }
     if let Some(ref folder) = args.scan_folder {
         return code_scan::handle_folder(folder, global, out);
+    }
+    if let Some(ref target) = args.collect_evidence {
+        return evidence::handle(target, &args, global, out);
     }
     if let Some(ref target) = args.rotate_secrets {
         return rotate::handle(target, global, out);

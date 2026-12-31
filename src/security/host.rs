@@ -30,7 +30,7 @@ const MAX_FILE: u64 = 4 * 1024 * 1024;
 const FROM_PACKAGE: &str = "from a package";
 
 /// Files that start something or give rights, and folders full of them.
-const WATCHED: [&str; 19] = [
+pub const WATCHED: [&str; 19] = [
     "etc/crontab",
     "etc/anacrontab",
     "etc/cron.d",
@@ -172,7 +172,7 @@ fn unit_name(path: &str) -> Option<&str> {
 }
 
 /// Read a file that a user may have replaced: a pipe must not block, a device not fill the memory.
-fn read_limited(path: &Path) -> io::Result<Vec<u8>> {
+pub fn read_limited(path: &Path) -> io::Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -358,17 +358,7 @@ impl State {
 
     fn ssh_keys(&mut self, root: &Path, user: &str, uid: &str, home: &str, files: &[String]) {
         for pattern in files {
-            let name = pattern
-                .replace("%%", "\0")
-                .replace("%h", home)
-                .replace("%u", user)
-                .replace("%U", uid)
-                .replace('\0', "%");
-            let path = if name.starts_with('/') {
-                PathBuf::from(name)
-            } else {
-                Path::new(home).join(name)
-            };
+            let path = key_file(pattern, user, uid, home);
             let name = path.display().to_string();
             let name = name.trim_start_matches('/');
             // `sshd` follows links here, so the audit has to as well
@@ -446,8 +436,20 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+/// The file that a pattern of `sshd` stands for.
+pub fn key_file(pattern: &str, user: &str, uid: &str, home: &str) -> PathBuf {
+    let name = pattern
+        .replace("%%", "\0")
+        .replace("%h", home)
+        .replace("%u", user)
+        .replace("%U", uid)
+        .replace('\0', "%");
+    // An absolute name replaces the home folder
+    Path::new(home).join(name)
+}
+
 /// Where this server's `sshd` looks for keys.
-fn key_files() -> Vec<String> {
+pub fn key_files() -> Vec<String> {
     let config = Command::new("/usr/sbin/sshd")
         .arg("-T")
         .output()

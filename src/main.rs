@@ -53,6 +53,14 @@ fn main() -> ExitCode {
         warnings: Vec::new(),
     };
 
+    // It may change nothing but its archive, and the log is part of the evidence
+    let collects_evidence =
+        matches!(&parsed.command, Commands::Secure(a) if a.collect_evidence.is_some());
+    let log = |code: i32, error: Option<&str>| {
+        if !collects_evidence {
+            util::auditlog::log_cli_action(&norm_args, code, error);
+        }
+    };
     let res = if changes_the_server(&parsed) {
         security::host::accept_changes_of(|| dispatch(parsed, &mut out))
     } else {
@@ -60,7 +68,7 @@ fn main() -> ExitCode {
     };
     match res {
         Ok(()) => {
-            util::auditlog::log_cli_action(&norm_args, 0, None);
+            log(0, None);
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -76,7 +84,7 @@ fn main() -> ExitCode {
                 }
             }
             let code = e.exit_code();
-            util::auditlog::log_cli_action(&norm_args, code, Some(&e.to_string()));
+            log(code, Some(&e.to_string()));
             ExitCode::from(code as u8)
         }
     }

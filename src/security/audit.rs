@@ -14,6 +14,7 @@ use crate::error::{Result, AUDIT_PROBLEMS_EXIT_CODE};
 use crate::os::users::{require_root, run_as_user_any_status};
 use crate::security::baseline;
 use crate::security::code_scan::{Found, Scan};
+use crate::security::host::read_limited;
 use crate::security::releases::{self, GithubCheck};
 use crate::site::harden;
 use crate::util::output::{OutputContext, PlanStep};
@@ -74,7 +75,13 @@ pub struct AuditOptions {
     pub accept_changes: bool,
     /// Scan the code of files of any age, and the site's temporary folder
     pub full: bool,
+    /// Change nothing on the server: save nothing, download nothing, and don't run the site's code.
+    /// This leaves out the checksums and the list of administrators.
+    pub read_only: bool,
 }
+
+const NOT_READ_ONLY: &str =
+    "needs a download or the code of the site; not done while collecting evidence";
 
 pub fn handle_audit(
     domain: Option<&str>,
@@ -247,11 +254,29 @@ pub fn audit_site(
     } else {
         0o600
     };
-    let core = check_core_files(site);
-    let github = releases::check(db, cfg, site);
-    let mut plugins = check_plugin_files(site);
-    plugins.leave_out(&github);
-    let (changed, baseline_error) = match baseline::check(site, accept_changes) {
+    let (core, plugins, github) = if options.read_only {
+        let not_done = || Some(NOT_READ_ONLY.to_string());
+        let core = CoreCheck {
+            error: not_done(),
+            ..Default::default()
+        };
+        let plugins = PluginCheck {
+            error: not_done(),
+            ..Default::default()
+        };
+        (core, plugins, GithubCheck::default())
+    } else {
+        let github = releases::check(db, cfg, site);
+        let mut plugins = check_plugin_files(site);
+        plugins.leave_out(&github);
+        (check_core_files(site), plugins, github)
+    };
+    let compared = if options.read_only {
+        baseline::check_files(site)
+    } else {
+        baseline::check(site, accept_changes)
+    };
+    let (changed, baseline_error) = match compared {
         Ok(c) => (c, None),
         Err(e) => (
             Vec::new(),
@@ -268,8 +293,8 @@ pub fn audit_site(
         domain: site.domain.clone(),
         wp_config_mode_ok: mode == Some(expected_mode),
         wp_config_mode: mode.map(|m| format!("{m:04o}")),
-        disallow_file_edit: fs::read_to_string(&wp_config)
-            .is_ok_and(|text| disallows_file_edit(&text)),
+        disallow_file_edit: read_limited(&wp_config)
+            .is_ok_and(|text| disallows_file_edit(&String::from_utf8_lossy(&text))),
         core_checksums_ok: core.ok,
         core_file_issues: core.issues,
         core_check_error: core.error,
@@ -349,6 +374,9 @@ fn scan_code(site: &SiteRecord, options: AuditOptions, skip: &[&str], r: &mut Wp
             .retain(|path, hash| accepted.get(path) != Some(hash));
     }
     r.recent_webshell_hits = found.suspicious.into_keys().collect();
+    if options.read_only {
+        return;
+    }
     // Otherwise the next audit looks at the same files again, so a finding stays until it is solved
     let at = (r.recent_webshell_hits.is_empty() && r.code_scan_errors.is_empty())
         .then_some(started)

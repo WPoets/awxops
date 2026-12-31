@@ -150,6 +150,13 @@ impl StateDb {
         Self::open(Path::new(DB_PATH))
     }
 
+    /// For commands that may change nothing. Doesn't create or upgrade the database.
+    pub fn open_read_only() -> Result<Self> {
+        let conn =
+            Connection::open_with_flags(DB_PATH, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self { conn })
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         let db = Self { conn };

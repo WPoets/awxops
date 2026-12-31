@@ -4,7 +4,7 @@ mod b2;
 mod contents;
 mod copy;
 pub mod policy;
-mod recover;
+pub mod recover;
 mod restic;
 mod restore;
 

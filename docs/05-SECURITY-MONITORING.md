@@ -307,6 +307,28 @@ A break-in is often noticed weeks later, so the logs that show how it happened a
 - **Disk space:** a compressed access log takes roughly a tenth of its size. On a busy site with a small disk, lower `log_days`. Then delete older files yourself, because logrotate forgets about them.
 - **Every request is logged, except static files that were sent successfully.** Blocked and missing files are logged, and so is everything under `/css/` and `/js/`: Awesome Enterprise answers there with PHP.
 
+**Save the evidence first.** Processes and connections are gone after a restart, and cleaning up destroys the rest:
+```bash
+sudo awxops secure --collect-evidence --output /root/evidence.tar.gz                    # the server and all sites
+sudo awxops secure --collect-evidence example.com --since 2026-12-01 --output /root/evidence.tar.gz
+```
+
+| In the archive | Contents |
+| :--- | :--- |
+| `volatile/` | Running processes with their parents, users and programs, including programs that were deleted from disk; network connections; who is logged in; firewall rules, mounts, kernel modules, services and timers |
+| `persistence/` | Accounts and groups, `authorized_keys`, cron jobs, systemd units, `sudo` rights, SSH settings, and files that run at login. `index.jsonl` lists each with its dates and owner |
+| `changed/` | Files of the sites, and in `/tmp`, `/var/tmp`, `/dev/shm`, `/usr/local`, `/etc`, `/root` and `/home`, that changed in the given time: `mtime`, `ctime`, owner, mode and SHA-256. The files themselves aren't copied |
+| `audit/` | The audit of the server (§2.3), a scan of all PHP files of each site, and its administrators as the database lists them |
+| `logs/` | Logs of the sites, `awxops`, the request filter, Nginx, PHP, Fail2Ban, logins, `sudo` and `apt`, including rotated files |
+| `manifest.json` | awxops version, host name, start and end time, a SHA-256 for each file, and what could not be saved |
+
+- **It changes nothing but the archive.** It doesn't run any code of the sites and saves no audit results. That's why it can't compare WordPress and its plugins with their checksums: run `sudo awxops secure --wp-audit` afterwards.
+- **The archive is confidential.** Only root can read it (`0600`). Secrets in `/etc/awxops`, password hashes, private keys and the environment of processes are left out, but logs contain personal data, and commands and settings can contain passwords.
+- **Copy it to another computer** and note the SHA-256 that the command prints. Somebody with root access could change the archive on the server.
+- **Size:** at most 2 GB before compression, and never more than half of the free disk space. The newest logs come first. Logs that don't fit are listed; raise the limit with `--max-size=10G`, or choose a folder on another disk.
+- `--since` and `--until` select files by their dates. A log file is saved whole if it contains something from that time.
+- **It can't prove that a server is clean.** An intruder with root access can hide processes and change logs. Copies of the logs on another server (§2.7) can't be changed from here.
+
 ### 2.7 Sending Security Logs to Another Server
 A hacker with root access can erase local logs, so copies on another server are worth having. `awxops` uses the `rsyslog` that Ubuntu and Debian provide:
 ```bash

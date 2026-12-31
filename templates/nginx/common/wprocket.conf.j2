@@ -34,6 +34,8 @@ if ($rocket_skip = 1) {
 
 location / {
     try_files $rocket_uri $uri $uri/ /index.php?$args;
+    # Otherwise Nginx keeps the files of popular pages open, and sends them for 60 s after a purge
+    open_file_cache off;
     include /etc/nginx/snippets/security-headers.conf;
     add_header X-Cache-Status $rocket_status always;
 }

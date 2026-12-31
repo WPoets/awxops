@@ -230,6 +230,7 @@ location ~ \.php$ {
 
     # FastCGI Cache Directives
     fastcgi_cache WORDPRESS;
+    open_file_cache off;                        # otherwise Nginx sends a popular page for up to 60 s after it was purged
     fastcgi_cache_valid 200 301 302 24h;        # edited content is purged through the awxops queue (§2.6), so long-lived is safe
     fastcgi_cache_valid 404 1m;
     fastcgi_cache_bypass $skip_cache;

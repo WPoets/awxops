@@ -82,6 +82,7 @@ server {
         fastcgi_pass $awx_php_sock;
         fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
         fastcgi_cache WORDPRESS;
+        open_file_cache off;
         fastcgi_cache_valid 200 301 302 {{ custom_cache_200 }};
         fastcgi_cache_valid 404 {{ custom_cache_other }};
         fastcgi_cache_bypass $skip_cache;
@@ -161,6 +162,7 @@ server {
         fastcgi_pass $awx_php_sock;
         fastcgi_param PHP_ADMIN_VALUE $awx_php_admin_value;
         fastcgi_cache WORDPRESS;
+        open_file_cache off;
         fastcgi_cache_valid 200 301 302 {{ custom_cache_200 }};
         fastcgi_cache_valid 404 {{ custom_cache_other }};
         fastcgi_cache_bypass $skip_cache;

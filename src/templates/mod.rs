@@ -713,6 +713,33 @@ mod tests {
     /// Nginx refuses to start if a shared file reads a variable that no server sets, and a new
     /// server has no sites yet.
     #[test]
+    fn purged_pages_are_not_kept_open() {
+        for (name, text) in [
+            (
+                "wpfc",
+                include_str!("../../templates/nginx/common/wpfc.conf.j2"),
+            ),
+            (
+                "vhost",
+                include_str!("../../templates/nginx/sites/vhost-wp.conf.j2"),
+            ),
+            (
+                "wprocket",
+                include_str!("../../templates/nginx/common/wprocket.conf.j2"),
+            ),
+        ] {
+            let mut places = 0;
+            for location in text.split("location ").filter(|l| {
+                l.contains("fastcgi_cache WORDPRESS;") || l.contains("try_files $rocket_uri ")
+            }) {
+                places += 1;
+                assert!(location.contains("open_file_cache off;"), "{name}");
+            }
+            assert!(places > 0, "{name}");
+        }
+    }
+
+    #[test]
     fn the_default_server_sets_every_variable_of_the_shared_files() {
         let names = |text: &str, before: &str, after: &str| -> std::collections::BTreeSet<String> {
             text.split(before)

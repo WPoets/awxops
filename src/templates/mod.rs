@@ -710,6 +710,46 @@ pub fn render_site_vhost(
 mod tests {
     use super::*;
 
+    /// Nginx refuses to start if a shared file reads a variable that no server sets, and a new
+    /// server has no sites yet.
+    #[test]
+    fn the_default_server_sets_every_variable_of_the_shared_files() {
+        let names = |text: &str, before: &str, after: &str| -> std::collections::BTreeSet<String> {
+            text.split(before)
+                .skip(1)
+                .filter_map(|rest| {
+                    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+                    rest[end..]
+                        .starts_with(after)
+                        .then(|| rest[..end].to_string())
+                })
+                .collect()
+        };
+        let security = NginxSecurityTemplate {
+            set_timeouts: true,
+            forward_access: true,
+            forward_sites: vec![r"a\.test".to_string()],
+            forward_queries: false,
+        }
+        .render()
+        .unwrap();
+        let ranges = CloudflareRangesTemplate { ranges: vec![] }
+            .render()
+            .unwrap();
+        let default_server = DefaultServerTemplate { has_quic: true }.render().unwrap();
+
+        let mut known = names(&default_server, "set $", " ");
+        for text in [&security, &ranges] {
+            known.extend(names(text, " $", " {"));
+            known.extend(names(text, "?<", ">"));
+        }
+        let missing: Vec<String> = names(&security, "$", "")
+            .into_iter()
+            .filter(|v| v.starts_with("awx_") && !known.contains(v))
+            .collect();
+        assert_eq!(missing, Vec::<String>::new());
+    }
+
     #[test]
     fn both_wp_security_files_block_the_same_paths() {
         let locations = |admin_auth: bool| -> Vec<String> {

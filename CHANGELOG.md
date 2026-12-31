@@ -2,7 +2,7 @@
 
 All notable changes to `awxops` are documented in this file.
 
-## [Unreleased]
+## [v0.3.3] - 2026-12-31
 
 ### What Changed
 - **The backup warning about a site that lost or changed most of its data says how to accept the change** if it was intentional. `awxops backup resume` confirms that in clearer words, and says so if the site you name was not paused. The warnings about an independent copy and `awxops backup copy resume` do the same.
